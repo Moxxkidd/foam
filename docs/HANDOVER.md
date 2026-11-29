@@ -1453,3 +1453,15 @@ WP-13(整合)依赖全部
   - 有界视图（R20-A）：耗时 `22.413s`（-40.7%）、结束内存 `26.749 MB`（-86.9%）、峰值内存 `170.279 MB`（-40.1%）、DOM `202` 节点（`200` 受管块 + `3820` 归档）、输入延迟 `p50=78.433ms`（-87.0%）`/ p95=223.432ms`（-63.6%）。
 - 验证：失败对照（`_trim_mounted` 置空）捕获 `assert 520 == 200` 后还原通过；最终代码 `ruff check .` 与 `git diff --check` 全绿；沙盒外（macOS 标准沙盒拦截 setuid `/bin/ps` 影响既有 3 项 R13-C 用例）执行全量 `.venv/bin/python -m pytest -q` 通过 **`1033 passed, 41 skipped in 257.84s (0:04:17)`**（41 skip 为既有环境/opt-in，R20-A 零跳过）。
 - 下一步：按 [v0.3.0 清单](releases/v0.3.0.md) 既定序列推进 **R15**（新建/最近任务/恢复统一入口）与 **R16-A/B**（状态事件投影与确认/失败呈现）；根目录调试 zip 继续排除。
+
+
+## 当前状态（2026-11-29：R15 完成）
+
+- 已完成 v0.3.0 条目 **[R15](items/R15.md)**（`R15-A`/`R15-B`/`R15-C` 全部落地，核销 `R15-AC01`–`R15-AC07`）：
+  - **R15-A（只读任务发现与摘要）**：向上兼容扩展 [diagnostics.py](../src/foam/diagnostics.py) `StatusResult`（暴露 `targets` 与 `guard_mode`，在 `details` 附带 `meta_error`/`tail_error`）；新增 [tasks.py](../src/foam/tasks.py) `discover_tasks`/`inspect_task_entry`，仅扫描显式配置根目录深度 ≤1、拒绝 `$HOME`/根目录，复用 R13 只读 `collect_status`，损坏项单条诊断不阻断列表。
+  - **R15-B（共享恢复服务与 `--workdir` 统一）**：从 [cli.py](../src/foam/cli.py) 抽出无终端副作用 `prepare_resume`（覆盖链校验、R28 单写者锁、`reconcile_with_chain`、`scope_guard` sha256/摘要 drift 不可绕过拒绝、`target_only` 不伪装硬护栏恢复与 `BudgetLedger` 恢复）供 CLI 与 TUI 共用；CLI/TUI 均将 `--workdir` 统一为精确 engagement 目录、新增 `--workdir-parent` 作为父目录，对传入已有父目录/`engagements/` 的旧 TUI `--workdir` 用法给出中文迁移提示并退出码 `2` 拒绝（不悄悄换路径）；`build_resume_briefing` 与 TUI/CLI 恢复均明确告知旧 PTY/后台 job 已不存在。
+  - **R15-C（统一任务屏与严格只读结果入口）**：新增 [screens/tasks.py](../src/foam/tui/screens/tasks.py)（`TasksScreen` 明确区分新建/恢复/只读查看三按钮与快捷键，不将 Enter 绑定为隐式恢复；`TaskResultScreen` 经 `load_task_result_ro` 消费 `collect_status`/`open_index_ro`/脱敏凭证 `***`/摘要/笔记/时间线，零 `Engagement.open`/零锁/零 `probe_connection`/零 LLM，在线态严格以 R13 `liveness` 为准）；[app.py](../src/foam/tui/app.py)、[widgets.py](../src/foam/tui/widgets.py) 与 [styles.tcss](../src/foam/tui/styles.tcss) 接入 `/tasks`、`LandingScreen` `ctrl+t` 与 `TUIConfig(workdir, initial_screen)`。
+  - **测试与防回归**：新增 [test_tasks.py](../tests/test_tasks.py)（6 项端到端与边界回归）；因新增 `/tasks` 同步更新 [test_tui.py](../tests/test_tui.py) 补全候选数断言（11→12）。
+- 关键边界与限制：非 Linux 无 `/proc/locks` 佐证时列表的运行中提示依赖 R13 心跳 `liveness`，真实并发排斥统一由 R28 单写者锁保证；`LandingScreen` 保持 `80×30` 不裁切且不阻塞默认快速启动。
+- 验证：三项失败对照（绕过 `sha256` drift、在 `load_task_result_ro` 误调 `Engagement.open`、放行 `$HOME`）均捕获预期失败并还原；最终代码 `.venv/bin/ruff check .` 与 `git diff --check` 全绿、TUI/CLI 源码无硬编码大写品牌串；沙盒外全量 `.venv/bin/python -m pytest -q` 通过 **`1039 passed, 41 skipped in 261.58s`**。
+- 下一步：按 [v0.3.0 清单](releases/v0.3.0.md) 既定序列推进 **R16-A/B**（状态与过程事件投影及确认/失败呈现），随后接 **R17 → R16-C → R18 → R19 → R20-B/C**；根目录调试 zip 继续排除。

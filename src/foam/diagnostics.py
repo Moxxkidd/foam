@@ -153,6 +153,8 @@ class StatusResult:
     )
     next_action: str = ""
     details: dict[str, Any] = field(default_factory=dict)
+    targets: list[str] = field(default_factory=list)
+    guard_mode: str | None = None
 
     def __post_init__(self):
         for item in fields(self):
@@ -172,6 +174,8 @@ class StatusResult:
                 "liveness": self.liveness,
                 "objective": self.objective,
                 "scope": self.scope,
+                "targets": self.targets,
+                "guard_mode": self.guard_mode,
                 "created_at": self.created_at,
                 "closed_at": self.closed_at,
                 "last_activity": self.last_activity,
@@ -190,11 +194,20 @@ class StatusResult:
             f"活性:{self.liveness}",
             f"目标:{self.objective or '(未知)'}",
         ]
+        if self.targets:
+            lines.append(f"关注目标:{', '.join(self.targets)}")
+        guard_label = {
+            "scope_guard": "scope_guard(已启用参数级硬护栏)",
+            "target_only": "target_only(未启用参数级硬护栏)",
+        }.get(self.guard_mode or "", "unknown")
+        lines.append(f"护栏模式:{guard_label}")
         if self.scope:
             lines.append(
                 f"scope:{self.scope.get('source') or '(未知)'}"
                 f" sha256:{self.scope.get('sha256') or '(未知)'}"
             )
+        elif self.guard_mode == "target_only":
+            lines.append("scope:(未启用,target_only)")
         else:
             lines.append("scope:(未知)")
         lines.extend(
@@ -594,7 +607,12 @@ def collect_doctor(
     args: argparse.Namespace | None = None, *, dotenv=None
 ) -> DoctorResult:
     args = args or argparse.Namespace(
-        backend=None, model=None, base_url=None, profile=None, workdir=None
+        backend=None,
+        model=None,
+        base_url=None,
+        profile=None,
+        workdir=None,
+        workdir_parent=None,
     )
     config_backend, resolution = _config_and_backend_checks(args, dotenv or ([], []))
     online = (
@@ -606,11 +624,16 @@ def collect_doctor(
             message="未指定 --online;默认零网络",
         )
     )
+    workdir_arg = (
+        getattr(args, "workdir_parent", None)
+        or getattr(args, "workdir", None)
+        or "engagements"
+    )
     checks = (
         *_version_checks(),
         *config_backend,
         _tools_check(),
-        _workdir_check(Path(args.workdir or "engagements")),
+        _workdir_check(Path(workdir_arg)),
         _protected_check(),
         _stale_check(),
         online,
@@ -798,6 +821,51 @@ def collect_status(root: str | Path) -> StatusResult:
     objective = meta.get("objective")
     created_at = meta.get("created_at")
     closed_at = meta.get("closed_at")
+    targets: list[str] = []
+    if meta_error is None:
+        raw_targets = meta.get("targets")
+        if isinstance(raw_targets, list):
+            targets = [str(item).strip() for item in raw_targets if str(item).strip()]
+    if not targets:
+        for record in reversed(records):
+            if record.get("kind") != "target_declared":
+                continue
+            raw_targets = (record.get("payload") or {}).get("targets")
+            if isinstance(raw_targets, list):
+                targets = [
+                    str(item).strip() for item in raw_targets if str(item).strip()
+                ]
+            break
+
+    guard_mode: str | None = None
+    if meta_error is None:
+        raw_guard = meta.get("guard_mode")
+        if isinstance(scope_meta, dict):
+            guard_mode = "scope_guard"
+        elif raw_guard in ("scope_guard", "target_only"):
+            guard_mode = str(raw_guard)
+        else:
+            for record in reversed(records):
+                kind = record.get("kind")
+                if kind in ("scope_loaded", "scope_confirmed", "scope_updated"):
+                    guard_mode = "scope_guard"
+                    break
+                if kind == "target_declared":
+                    rec_mode = (record.get("payload") or {}).get("guard_mode")
+                    if rec_mode in ("scope_guard", "target_only"):
+                        guard_mode = str(rec_mode)
+                        break
+
+    details: dict[str, Any] = {
+        "identity_method": assessment["identity_method"],
+        "identity_note": assessment["identity_note"],
+        "lock": lock_evidence(root),
+    }
+    if meta_error is not None:
+        details["meta_error"] = meta_error
+    if tail_error is not None:
+        details["tail_error"] = tail_error
+
     return StatusResult(
         root=str(root),
         run_state=run_state,
@@ -811,9 +879,7 @@ def collect_status(root: str | Path) -> StatusResult:
         manifest=_manifest_exists(root),
         counts=_index_counts(root),
         next_action=_next_action(root, run_state),
-        details={
-            "identity_method": assessment["identity_method"],
-            "identity_note": assessment["identity_note"],
-            "lock": lock_evidence(root),
-        },
+        details=details,
+        targets=targets,
+        guard_mode=guard_mode,
     )

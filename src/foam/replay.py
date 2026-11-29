@@ -485,6 +485,10 @@ def build_resume_briefing(records: list[dict[str, Any]], *, recent_rounds: int) 
         "完整原始输出在 engagement 目录 outputs/(哈希见审计链,可用 read_output "
         "分页读取);工作笔记 ENGAGEMENT.md 已随 system 消息全量加载,以它为准。"
     )
+    lines.append(
+        "上次进程的远端/本地 PTY 会话与后台 job 已不存在(已随上次进程结束而不复存在,"
+        "不可恢复为在线状态);如需交互或后台任务请重新建立。"
+    )
     return "\n".join(lines)
 
 

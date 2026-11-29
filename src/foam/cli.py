@@ -115,7 +115,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
-import ipaddress
 import json
 import os
 import signal
@@ -172,14 +171,10 @@ from foam.guard.network import (
 from foam.guard.scope import GuardDecision, Scope, parse_scope, scope_payload
 from foam.replay import (
     build_report,
-    build_resume_briefing,
     chain_errors,
     find_chain_break,
     format_timeline,
     read_records,
-    recover_objective,
-    recover_scope_record,
-    recover_target_record,
 )
 from foam.runtime import RunRuntime, cleanup_warning_text, close_run
 from foam.state.files import (
@@ -189,6 +184,15 @@ from foam.state.files import (
     acquire_engagement_lock,
 )
 from foam.state.heartbeat import HeartbeatWriter
+from foam.tasks import (
+    DEFAULT_RECENT_ROUNDS,
+    ResumePreflightError,
+    ResumeRequest,
+    prepare_resume,
+    scope_from_cidr_targets,
+    validate_tui_workdir_args,
+    validate_workdir_pair,
+)
 from foam.tools.bash import TOOL_SCHEMAS as BASH_TOOL_SCHEMAS
 from foam.tools.bash import BashTool
 from foam.tools.execution import ToolExecutor
@@ -213,9 +217,6 @@ EXIT_KILLED = 130
 #: R09(verify,决策 1 冻结):证据不足或运行未完成(无 fail 但存在
 #: unknown/pending)。fail → EXIT_ERROR;run/resume/replay/report 不变。
 EXIT_UNKNOWN = 3
-
-#: resume 注入简报的「最近 N 轮」默认值。
-DEFAULT_RECENT_ROUNDS = 5
 
 BackendFactory = Callable[[argparse.Namespace], LLMBackend]
 
@@ -475,8 +476,13 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--workdir",
         default=None,
-        help="engagement 目录(默认 engagements/<日期>-<目标 slug>;"
+        help="精确 engagement 目录(默认由父目录按 <日期>-<目标 slug> 自动派生;"
         "已存在且参数一致时幂等复开)",
+    )
+    run.add_argument(
+        "--workdir-parent",
+        default=None,
+        help="存放多个 engagement 子目录的父目录(默认 engagements)",
     )
     _add_target_args(run)
     _add_backend_args(run)
@@ -550,6 +556,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--model", default=None)
     doctor.add_argument("--base-url", default=None)
     doctor.add_argument("--workdir", default=None)
+    doctor.add_argument("--workdir-parent", default=None)
 
     status = sub.add_parser(
         "status",
@@ -578,7 +585,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选:自然语言授权声明(在 TUI 中确认后启用参数级硬护栏)",
     )
     tui.add_argument("--objective", default="", help="可选:预填本次评估目标描述")
-    tui.add_argument("--workdir", default=None, help="engagement 目录(同 run)")
+    tui.add_argument(
+        "--workdir",
+        default=None,
+        help="精确 engagement 目录(同 run;多任务父目录请用 --workdir-parent)",
+    )
+    tui.add_argument(
+        "--workdir-parent",
+        default=None,
+        help="存放多个 engagement 子目录的父目录(默认 engagements)",
+    )
     _add_target_args(tui)
     _add_backend_args(tui)
     _add_loop_args(tui)
@@ -615,7 +631,16 @@ def _build_root_launch_parser() -> argparse.ArgumentParser:
         help="可选:自然语言授权声明",
     )
     parser.add_argument("--objective", default="", help="本次评估的目标描述")
-    parser.add_argument("--workdir", default=None, help="engagement 目录")
+    parser.add_argument(
+        "--workdir",
+        default=None,
+        help="精确 engagement 目录(多任务父目录请用 --workdir-parent)",
+    )
+    parser.add_argument(
+        "--workdir-parent",
+        default=None,
+        help="存放多个 engagement 子目录的父目录(默认 engagements)",
+    )
     _add_target_args(parser)
     _add_backend_args(parser)
     _add_loop_args(parser)
@@ -935,26 +960,10 @@ def _scope_from_cidr_targets(
     targets: Sequence[str],
 ) -> tuple[Scope, str, bytes, str]:
     """protected 无 --scope 时,要求 targets 全为 IP/CIDR 并编译边界(fail-closed)。"""
-    cleaned = [t.strip() for t in targets if t and t.strip()]
-    if not cleaned:
-        raise ConfigError(
-            "protected 模式必须通过 --scope/--scope-text 或 IP/CIDR 类型的 -t/--target "
-            "指定网络边界;拒绝启动且不回退 legacy"
-        )
-    cidr_lines: list[str] = []
-    for item in cleaned:
-        try:
-            net = ipaddress.ip_network(item, strict=False)
-        except ValueError:
-            raise ConfigError(
-                f"protected 模式仅接受 IP/CIDR 边界,无法将目标 {item!r} 转为 CIDR;"
-                "请改用 --scope 指定 CIDR 文件或改用 default(legacy)模式,不回退 legacy"
-            ) from None
-        cidr_lines.append(str(net))
-    canonical_text = "\n".join(cidr_lines) + "\n"
-    data = canonical_text.encode("utf-8")
-    digest = hashlib.sha256(data).hexdigest()
-    return parse_scope(canonical_text), "<targets>", data, digest
+    try:
+        return scope_from_cidr_targets(targets)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
 
 
 def _report_cleanup_pending(report: dict[str, Any]) -> None:
@@ -1247,7 +1256,9 @@ def _create_engagement(
             instruction=instruction,
             guard_mode=guard_mode,
         )
+    workdir_parent = getattr(args, "workdir_parent", None)
     return Engagement.create(
+        base_dir=Path(workdir_parent) if workdir_parent else Path("engagements"),
         objective=args.objective,
         scope_path=scope_path,
         scope_bytes=scope_bytes,
@@ -1336,9 +1347,12 @@ def _format_protected_boundary_error(exc: BoundaryError) -> str:
 
 async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) -> int:
     try:
+        validate_workdir_pair(
+            getattr(args, "workdir", None), getattr(args, "workdir_parent", None)
+        )
         _resolve_execution_mode(args)
         targets, instruction = _load_targets_and_instruction(args)
-    except ConfigError as exc:
+    except (ConfigError, ValueError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return EXIT_USAGE
     objective = _synthesize_objective(
@@ -1566,232 +1580,23 @@ async def _cmd_run_nl(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_objective(
-    args: argparse.Namespace, meta: dict[str, Any], records: list[dict[str, Any]]
-) -> str | None:
-    """objective 恢复顺序:--objective > engagement.json > 审计链 run_started。"""
-    if args.objective:
-        return args.objective
-    if meta.get("objective"):
-        return str(meta["objective"])
-    return recover_objective(records)
-
-
-def _resolve_scope(
-    args: argparse.Namespace, meta: dict[str, Any], records: list[dict[str, Any]]
-) -> tuple[Scope | None, str | None, bytes | None, str | None]:
-    """scope 恢复:--scope > engagement.json(sha256 对账) > 审计链(摘要对账)
-    > target_only(仅当显式为无 scope 的 Target 模式且非 protected 时放行)。
-    """
-    if args.scope:
-        data = Path(args.scope).read_bytes()
-        scope = parse_scope(data.decode("utf-8"))
-        return scope, str(args.scope), data, hashlib.sha256(data).hexdigest()
-
-    scope_meta = meta.get("scope")
-    if scope_meta:
-        path = Path(scope_meta["path"])
-        if not path.is_file():
-            raise ValueError(
-                f"engagement.json 记录的 scope 文件不存在:{path};"
-                "请用 --scope 显式指定(将重新记审计)"
-            )
-        data = path.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        if digest != scope_meta.get("sha256"):
-            raise ValueError(
-                f"scope 文件 {path} 与 engagement.json 记录的 sha256 不符"
-                "(文件已变更);如确为重新授权,请用 --scope 显式指定"
-            )
-        return parse_scope(data.decode("utf-8")), str(path), data, digest
-
-    record = recover_scope_record(records)
-    if record is None:
-        target_rec = recover_target_record(records)
-        is_target_only = (
-            meta.get("guard_mode") == "target_only" or target_rec is not None
-        )
-        if is_target_only:
-            targets = list(
-                meta.get("targets") or (target_rec or {}).get("targets") or []
-            )
-            if getattr(args, "execution_mode", "legacy") == "protected":
-                try:
-                    return _scope_from_cidr_targets(targets)
-                except ConfigError as exc:
-                    raise ValueError(str(exc)) from exc
-            return None, None, None, None
-        raise ValueError(
-            "无法确定 scope:无 engagement.json 记录且审计链无 scope 记录"
-            "(链上回退兼容 scope_loaded/scope_confirmed/scope_updated);"
-            "请用 --scope 显式指定"
-        )
-    path = Path(str(record.get("source") or ""))
-    if not path.is_file():
-        raise ValueError(f"审计链记录的 scope 文件不存在:{path};请用 --scope 显式指定")
-    data = path.read_bytes()
-    scope = parse_scope(data.decode("utf-8"))
-    summary = scope.summary()
-    mismatched = [
-        key
-        for key in ("cidrs", "hosts", "wildcards", "url_prefixes")
-        if summary[key] != list(record.get(key) or [])
-    ]
-    if mismatched:
-        raise ValueError(
-            f"scope 文件 {path} 的解析结果与审计链记录不符(字段 {mismatched});"
-            "如确为重新授权,请用 --scope 显式指定"
-        )
-    return scope, str(path), data, hashlib.sha256(data).hexdigest()
-
-
-def _resume_preflight(
-    args: argparse.Namespace,
-) -> (
-    tuple[
-        Engagement,
-        EngagementLock,
-        Scope | None,
-        str | None,
-        str | None,
-        str,
-        str,
-        int,
-        list[str],
-        str,
-    ]
-    | int
-):
-    """resume 的同步前置:目录/审计链校验、单写者锁、meta↔链对账、
-    objective/scope 恢复、legacy 修复。
-
-    成功返回 (engagement, lock, scope, scope_source, scope_digest, objective,
-    briefing, 历史记录数)——lock 已由本函数持有,调用方负责在所有退出路径
-    释放;失败打印明确报错、释放已取资源并返回退出码(小文件 IO 集中在此
-    同步函数,不进协程)。
-    """
-    root = Path(args.engagement_dir)
-    if not root.is_dir():
-        print(f"[错误] engagement 目录不存在:{root}", file=sys.stderr)
-        return EXIT_USAGE
-    audit_path = root / "audit.jsonl"
-    if not audit_path.is_file():
-        print(
-            f"[错误] 缺 audit.jsonl:{root} 不是可恢复的 engagement 目录"
-            "(审计链是 resume 的唯一可信史;缺它无法恢复)",
-            file=sys.stderr,
-        )
-        return EXIT_USAGE
-
-    problems = chain_errors(audit_path)
-    if problems:
-        brk = find_chain_break(audit_path)
-        print(
-            "[错误] 审计链校验未通过,拒绝 resume(完整性存疑的历史不能作为恢复基准):",
-            file=sys.stderr,
-        )
-        print(f"  {brk.describe() if brk else problems[0]}", file=sys.stderr)
-        print("  可用 `replay` 子命令查看断点前的记录。", file=sys.stderr)
-        return EXIT_ERROR
-    records = read_records(audit_path)
-
-    engagement: Engagement | None = None
-    lock: EngagementLock | None = None
-
-    def _abort(rc: int, message: str) -> int:
-        if lock is not None:
-            lock.release()
-        if engagement is not None:
-            engagement.close()
-        if message:
-            print(message, file=sys.stderr)
-        return rc
-
-    meta: dict[str, Any] = {}
-    metadata_path = root / "engagement.json"
-    if metadata_path.is_file():
-        try:
-            meta = json.loads(metadata_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            print(f"[错误] engagement.json 无法解析:{exc}", file=sys.stderr)
-            return EXIT_USAGE
-        # 目录完整性:有 engagement.json 严格校验
-        engagement = Engagement.open(root)
-        layout_problems = engagement.validate()
-        if layout_problems:
-            return _abort(
-                EXIT_USAGE,
-                "[错误] engagement 目录不完整:" + ";".join(layout_problems),
-            )
-        # R02:写者动作(对账重建/修订提交)前先取单写者锁(AC07)
-        lock = _acquire_lock_or_report(engagement)
-        if lock is None:
-            return _abort(EXIT_USAGE, "")
-        try:
-            # R02 恢复对账:marker 与链一致 → 接受;链领先(崩溃窗口)→ 从链
-            # 重建投影;截尾/分叉 → ValueError 明确拒绝(完整性存疑,归 1)
-            meta = engagement.reconcile_with_chain(records)
-        except ValueError as exc:
-            return _abort(EXIT_ERROR, f"[错误] {exc}")
-
-    objective = _resolve_objective(args, meta, records)
-    if not objective:
-        return _abort(
-            EXIT_USAGE,
-            "[错误] 无法确定 objective(无 engagement.json 且审计链无 "
-            "run_started);请用 --objective 显式给出",
-        )
+def _resume_preflight(args: argparse.Namespace):
+    """CLI resume 适配器:调用共享 ``foam.tasks.prepare_resume`` 并将错误落 stderr。"""
     try:
-        scope, scope_source, scope_bytes, scope_digest = _resolve_scope(
-            args, meta, records
-        )
-    except (OSError, ValueError) as exc:
-        return _abort(EXIT_USAGE, f"[错误] scope 恢复失败: {exc}")
-
-    if engagement is None:
-        # legacy 目录(无元数据):用恢复出的 objective/scope 走 create 幂等
-        # 补齐布局(不动任何已有文件;同一份字节绑进 meta 哈希)
-        try:
-            engagement = Engagement.create(
-                base_dir=root.parent if str(root.parent) else Path("."),
-                objective=objective,
-                scope_path=scope_source,
-                engagement_id=root.name,
-                scope_bytes=scope_bytes,
+        return prepare_resume(
+            ResumeRequest(
+                engagement_dir=args.engagement_dir,
+                scope=getattr(args, "scope", None),
+                objective=getattr(args, "objective", None),
+                execution_mode=getattr(args, "execution_mode", "legacy"),
+                recent_rounds=getattr(args, "recent_rounds", DEFAULT_RECENT_ROUNDS),
             )
-        except (OSError, ValueError) as exc:
-            return _abort(EXIT_USAGE, f"[错误] legacy 目录修复失败: {exc}")
-        lock = _acquire_lock_or_report(engagement)
-        if lock is None:
-            return _abort(EXIT_USAGE, "")
-    else:
-        # R02:legacy 目录在首次 R02 写(状态迁移/修订提交)前留升级前原文
-        # 备份(幂等;恢复失败的路径走不到这里,不留残迹)
-        engagement.backup_pre_r02()
-
-    # R02:resume 置 active(复开 closed 目录清 closed_at,re-finish 刷新)
-    engagement.mark_active()
-    target_rec = recover_target_record(records)
-    meta_after = engagement.metadata()
-    targets = list(
-        meta_after.get("targets") or (target_rec or {}).get("targets") or []
-    )
-    instruction = str(
-        meta_after.get("instruction") or (target_rec or {}).get("instruction") or ""
-    )
-    briefing = build_resume_briefing(records, recent_rounds=args.recent_rounds)
-    return (
-        engagement,
-        lock,
-        scope,
-        scope_source,
-        scope_digest,
-        objective,
-        briefing,
-        len(records),
-        targets,
-        instruction,
-    )
+        )
+    except ResumePreflightError as exc:
+        print(f"[错误] {exc.message}", file=sys.stderr)
+        for line in exc.details:
+            print(line, file=sys.stderr)
+        return exc.exit_code
 
 
 async def _cmd_resume(args: argparse.Namespace, backend_factory: BackendFactory) -> int:
@@ -1801,27 +1606,22 @@ async def _cmd_resume(args: argparse.Namespace, backend_factory: BackendFactory)
         print(f"[错误] {exc}", file=sys.stderr)
         return EXIT_USAGE
     resolve_backend_args(args)  # P1-1:与 run 同一条解析链,就地回填
-    prepared = _resume_preflight(args)
-    if isinstance(prepared, int):
-        return prepared
-    (
-        engagement,
-        lock,
-        scope,
-        scope_source,
-        scope_digest,
-        objective,
-        briefing,
-        record_count,
-        targets,
-        instruction,
-    ) = prepared
+    plan = _resume_preflight(args)
+    if isinstance(plan, int):
+        return plan
+    engagement = plan.engagement
+    lock = plan.lock
+    scope = plan.scope
+    scope_source = plan.scope_source
+    scope_digest = plan.scope_digest
+    objective = plan.objective
+    briefing = plan.briefing
+    record_count = plan.record_count
+    targets = plan.targets
+    instruction = plan.instruction
     runtime = _Runtime(engagement=engagement, lock=lock)
     driven = False
     try:
-        if scope is not None and scope_source is not None and scope_digest is not None:
-            # D6 写入点②:resume 对账完成,动态段幂等重写为恢复后 scope 的渲染。
-            _write_scope_section(engagement, scope, scope_source, scope_digest)
         try:
             backend = backend_factory(args)
             _save_profile_if_requested(args)  # 装配成功才落盘:坏配置/坏名不留痕
@@ -1830,14 +1630,14 @@ async def _cmd_resume(args: argparse.Namespace, backend_factory: BackendFactory)
             return EXIT_USAGE
         runtime.backend = backend
 
-        records = read_records(engagement.paths.audit_jsonl)
-        budget = _budget_from_args(args, records)
+        budget = _budget_from_args(args, plan.records)
         print(
             f"[resume] engagement={engagement.paths.root} backend={args.backend} "
             f"(历史 {record_count} 条审计记录,链完整;简报取最近 "
             f"{args.recent_rounds} 轮;{format_budget(budget.snapshot())})",
             flush=True,
         )
+        print(f"[resume] {plan.prior_sessions_note}", flush=True)
         try:
             _assemble_runtime(
                 args,
@@ -2065,9 +1865,12 @@ def _cmd_tui(args: argparse.Namespace) -> int:
         )
         return EXIT_USAGE
     try:
+        validate_tui_workdir_args(
+            getattr(args, "workdir", None), getattr(args, "workdir_parent", None)
+        )
         _resolve_execution_mode(args)
         targets, instruction = _load_targets_and_instruction(args)
-    except ConfigError as exc:
+    except (ConfigError, ValueError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return EXIT_USAGE
     args.targets = targets

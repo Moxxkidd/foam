@@ -115,12 +115,21 @@ from foam.runtime import RunRuntime, cleanup_warning_text, close_run
 from foam.state.files import (
     DEFAULT_ENGAGEMENTS_DIR,
     Engagement,
+    EngagementLock,
     EngagementLockedError,
     _default_engagement_id,
     _resolve_auto_engagement_id,
     acquire_engagement_lock,
 )
 from foam.state.heartbeat import HeartbeatWriter
+from foam.tasks import (
+    DEFAULT_RECENT_ROUNDS,
+    ResumePlan,
+    ResumePreflightError,
+    ResumeRequest,
+    prepare_resume,
+    validate_tui_workdir_args,
+)
 from foam.tools.bash import TOOL_SCHEMAS, BashTool
 from foam.tools.execution import ToolExecutor
 from foam.tools.session import TOOL_SCHEMAS as SESSION_TOOL_SCHEMAS
@@ -178,6 +187,7 @@ _CORRECTION_LABELS = {
 
 _HELP_TEXT = """斜杠命令(输入 / 有补全):
   /help     本帮助
+  /tasks    任务列表(新建/恢复/只读查看)
   /pause    暂停 agent(当前 turn 跑完后停住)
   /resume   继续运行
   /kill     kill switch(二次确认;杀活动 job、写审计)
@@ -232,6 +242,8 @@ class TUIConfig:
     model_label: str = ""
     execution_mode: str = "legacy"
     engagements_dir: str | Path = DEFAULT_ENGAGEMENTS_DIR
+    workdir: str | Path | None = None
+    initial_screen: str = "landing"
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS
     first_event_timeout: float = FIRST_EVENT_TIMEOUT_SECONDS
     max_rounds: int = 0
@@ -526,6 +538,7 @@ class LandingScreen(Screen):
     BINDINGS = [
         Binding("ctrl+c", "quit_landing", "Quit", show=False, priority=True),
         Binding("ctrl+q", "quit_landing", "Quit", show=False, priority=True),
+        Binding("ctrl+t", "open_tasks", "Tasks", show=False, priority=True),
         Binding("escape", "cancel_overlay", "Cancel", show=False),
     ]
 
@@ -579,9 +592,11 @@ class LandingScreen(Screen):
 
         keys = Text()
         keys.append("enter", style="bold #e6edf3")
-        keys.append(" launch   ", style="dim")
+        keys.append(" launch  ", style="dim")
+        keys.append("/tasks", style="bold #e6edf3")
+        keys.append(" recent  ", style="dim")
         keys.append("/model", style="bold #e6edf3")
-        keys.append(" switch   ", style="dim")
+        keys.append(" switch  ", style="dim")
         keys.append("ctrl+c", style="bold #e6edf3")
         keys.append(" quit", style="dim")
         self.query_one("#landing-keys", Static).update(keys)
@@ -691,6 +706,10 @@ class LandingScreen(Screen):
             return
         event.stop()
         raw = event.value.strip()
+        if raw in ("/tasks", "/recent") or raw.startswith("/tasks "):
+            event.input.value = ""
+            self.action_open_tasks()
+            return
         if raw == "/model" or raw.startswith("/model "):
             event.input.value = ""
             arg = raw[len("/model") :].strip()
@@ -718,6 +737,9 @@ class LandingScreen(Screen):
     def action_cancel_overlay(self) -> None:
         if self.tui._model_card is not None:
             self.tui.close_model_card()
+
+    def action_open_tasks(self) -> None:
+        self.app.run_worker(self.tui.open_tasks())
 
     def action_quit_landing(self) -> None:
         self.app.exit()
@@ -933,6 +955,8 @@ class MainScreen(Screen):
         loop = self.tui.active_loop
         if command == "/help":
             self.narrative.add_notice("help", _HELP_TEXT)
+        elif command in ("/tasks", "/recent"):
+            self.run_worker(self.tui.open_tasks())
         elif command == "/pause":
             if loop is None:
                 self.narrative.add_notice("info", "当前无活动 run")
@@ -1471,6 +1495,8 @@ class TuiApp(App[None]):
     # ---------- 屏幕流 ----------
 
     async def on_mount(self) -> None:
+        from foam.tui.screens.tasks import TasksScreen
+
         if not self.config.require_welcome:
             resolved = str(self.config.operator or "").strip()
             if not resolved:
@@ -1481,6 +1507,9 @@ class TuiApp(App[None]):
                 except Exception:
                     resolved = ""
             self.operator = resolved or "operator"
+            if self.config.initial_screen == "tasks":
+                await self.push_screen(TasksScreen(self.task_discovery_roots()))
+                return
             if self.config.show_landing:
                 await self.push_screen(LandingScreen())
                 return
@@ -1545,6 +1574,155 @@ class TuiApp(App[None]):
         self._main = MainScreen()
         await self.switch_screen(self._main)
 
+    def task_discovery_roots(self) -> list[Path]:
+        """仅返回显式配置的目录根(绝不扫描整个家目录)。"""
+        roots: list[Path] = []
+        seen: set[str] = set()
+        for candidate in (self.config.workdir, self.config.engagements_dir):
+            if not candidate:
+                continue
+            path = Path(candidate)
+            key = str(path)
+            if key not in seen:
+                seen.add(key)
+                roots.append(path)
+        return roots
+
+    def _resolve_new_engagement_target(
+        self,
+        objective: str,
+        *,
+        engagement_id: str | None = None,
+        force_parent: bool = False,
+    ) -> tuple[Path, str, Path]:
+        """解析新建任务的 ``(base_dir, engagement_id, root)``。"""
+        if (
+            self.config.workdir is not None
+            and not force_parent
+            and engagement_id is None
+        ):
+            root = Path(self.config.workdir)
+            base_dir = root.parent if str(root.parent) else Path(".")
+            return base_dir, root.name, root
+        base_dir = Path(self.config.engagements_dir)
+        resolved_id = engagement_id or _resolve_auto_engagement_id(base_dir, objective)
+        return base_dir, resolved_id, base_dir / resolved_id
+
+    async def open_tasks(self) -> None:
+        """打开新建/最近任务/恢复/只读查看统一入口屏(不影响运行中对话)。"""
+        from foam.tui.screens.tasks import TasksScreen
+
+        if any(isinstance(screen, TasksScreen) for screen in self.screen_stack):
+            return
+        self.close_model_card()
+        allow_writes = self.run_handle is None and not self.ceremony_running
+        await self.push_screen(
+            TasksScreen(
+                self.task_discovery_roots(),
+                allow_write_actions=allow_writes,
+            )
+        )
+
+    async def close_tasks_screen(self) -> None:
+        """退出任务列表屏返回上一屏(直接以任务屏启动时切迎宾屏或退出)。"""
+        from foam.tui.screens.tasks import TaskResultScreen, TasksScreen
+
+        while len(self.screen_stack) > 1 and isinstance(
+            self.screen, (TasksScreen, TaskResultScreen)
+        ):
+            if len(self.screen_stack) <= 2 and self._main is None:
+                if self.config.show_landing:
+                    await self.switch_screen(LandingScreen())
+                    return
+                self.exit()
+                return
+            await self.pop_screen()
+
+    async def _enter_main_screen(self) -> MainScreen:
+        """从任务屏或迎宾屏切换至主界面并等待挂载完成。"""
+        from foam.tui.screens.tasks import TaskResultScreen, TasksScreen
+
+        while len(self.screen_stack) > 2 and isinstance(
+            self.screen, (TasksScreen, TaskResultScreen)
+        ):
+            await self.pop_screen()
+        if self._main is None:
+            self._main = MainScreen()
+            await self.switch_screen(self._main)
+        elif self.screen is not self._main:
+            while len(self.screen_stack) > 1 and self.screen is not self._main:
+                if len(self.screen_stack) <= 2:
+                    await self.switch_screen(self._main)
+                    break
+                await self.pop_screen()
+        await self._main.mounted_event.wait()
+        return self._main
+
+    async def start_new_task_from_tasks(self) -> str | None:
+        """从任务列表选择「新建任务」进入空白主屏(不恢复任何旧任务)。"""
+        if self.run_handle is not None or self.ceremony_running:
+            return "当前会话已有运行中的任务;请先结束或退出后再新建任务"
+        main = await self._enter_main_screen()
+        main.refresh_header()
+        main.narrative.add_notice(
+            "info", "已进入新建任务模式;输入目标即可开始(/scope 可选启用护栏)"
+        )
+        main.input_dock.input_box.focus()
+        return None
+
+    async def resume_task_from_tasks(self, root: Path) -> str | None:
+        """从任务列表经共享 ``prepare_resume`` 恢复历史任务。"""
+        if self.run_handle is not None or self.ceremony_running:
+            return "当前会话已有运行中的任务;请先结束或退出后再恢复"
+        try:
+            plan = prepare_resume(
+                ResumeRequest(
+                    engagement_dir=root,
+                    execution_mode=self.config.execution_mode,
+                    recent_rounds=DEFAULT_RECENT_ROUNDS,
+                )
+            )
+        except ResumePreflightError as exc:
+            detail_lines = [exc.message, *(d.strip() for d in exc.details if d.strip())]
+            return "\n".join(detail_lines)
+
+        handed_off = False
+        try:
+            overrides: dict[str, Any] = {}
+            if self.config.max_context_tokens != DEFAULT_MAX_CONTEXT_TOKENS:
+                overrides["context"] = self.config.max_context_tokens
+            if self.config.max_total_tokens > 0:
+                overrides["total_tokens"] = self.config.max_total_tokens
+            if self.config.max_rounds > 0:
+                overrides["rounds"] = self.config.max_rounds
+            if self.config.max_wall_time > 0:
+                overrides["wall_time"] = self.config.max_wall_time
+            self._budget = BudgetLedger.from_records(
+                plan.records,
+                overrides=overrides,
+                operator=self.operator or "tui",
+            )
+            self.config.scope = plan.scope
+            self.config.scope_source = plan.scope_source or ""
+            self.config.scope_bytes = plan.scope_bytes
+            self.config.scope_text = None
+            self.config.targets = list(plan.targets)
+            self.config.instruction = plan.instruction
+            self.config.workdir = plan.engagement.paths.root
+            self._scope_frozen_via_nl = plan.scope_frozen_via_nl
+
+            main = await self._enter_main_screen()
+            main.refresh_header()
+            handed_off = True
+            if not self._start_resumed_run(plan):
+                return None
+            return None
+        except Exception as exc:
+            if not handed_off:
+                plan.lock.release()
+                plan.engagement.close()
+            return f"TUI 恢复切屏失败:{exc}"
+
     def _open_engagement_locked(
         self,
         objective: str,
@@ -1553,13 +1731,13 @@ class TuiApp(App[None]):
         scope_path: str | Path | None = None,
         scope_bytes: bytes | None = None,
         create: bool = False,
+        force_parent: bool = False,
     ) -> Engagement:
         """打开/创建目录并在后续审计或修订写入前取得同一单写者锁。"""
         held = self._engagement_lock
-        resolved_id = engagement_id or _resolve_auto_engagement_id(
-            self.config.engagements_dir, objective
+        base_dir, resolved_id, root = self._resolve_new_engagement_target(
+            objective, engagement_id=engagement_id, force_parent=force_parent
         )
-        root = Path(self.config.engagements_dir) / resolved_id
         if held is not None and held.path.parent.resolve() != root.resolve():
             raise RuntimeError("TUI 当前持有另一个 engagement 的写者锁")
         guard_mode = (
@@ -1569,7 +1747,7 @@ class TuiApp(App[None]):
         )
         if create:
             engagement = Engagement.create(
-                self.config.engagements_dir,
+                base_dir,
                 objective,
                 scope_path=scope_path,
                 engagement_id=resolved_id,
@@ -1582,7 +1760,7 @@ class TuiApp(App[None]):
             engagement = Engagement.open(root)
         else:
             engagement = Engagement.create(
-                self.config.engagements_dir,
+                base_dir,
                 objective,
                 scope_path=scope_path,
                 engagement_id=resolved_id,
@@ -1722,15 +1900,14 @@ class TuiApp(App[None]):
         main = self._main
         if scope is None or main is None:
             return
-        resolved_id = _resolve_auto_engagement_id(self.config.engagements_dir, text)
-        root = Path(self.config.engagements_dir) / resolved_id
+        _, resolved_id, root = self._resolve_new_engagement_target(text)
         existed = (root / "engagement.json").exists()
         engagement: Engagement
         sha256 = ""
         try:
             engagement = self._open_engagement_locked(
                 text,
-                engagement_id=resolved_id,
+                engagement_id=None if self.config.workdir is not None else resolved_id,
                 scope_path=self.config.scope_source,
             )
             if existed:
@@ -1821,13 +1998,12 @@ class TuiApp(App[None]):
         # meta 落盘口径(Gap B 收口):resolve 后绝对路径;审计/展示渠道仍用
         # config.scope_source as-given——meta_path 只是局部变量,不回写 config
         meta_path = str(Path(self.config.scope_source).resolve())
-        resolved_id = _resolve_auto_engagement_id(self.config.engagements_dir, text)
-        root = Path(self.config.engagements_dir) / resolved_id
+        _, resolved_id, root = self._resolve_new_engagement_target(text)
         existed = (root / "engagement.json").exists()
         try:
             engagement = self._open_engagement_locked(
                 text,
-                engagement_id=resolved_id,
+                engagement_id=None if self.config.workdir is not None else resolved_id,
                 scope_path=meta_path,
                 scope_bytes=data,
             )
@@ -1911,11 +2087,18 @@ class TuiApp(App[None]):
         engagement_id = (
             _default_engagement_id(f"scope-predeclare-{text}")
             if predeclare
-            else _default_engagement_id(text)
+            else (
+                None
+                if self.config.workdir is not None
+                else _default_engagement_id(text)
+            )
         )
         try:
             return self._open_engagement_locked(
-                text, engagement_id=engagement_id, scope_path=None
+                text,
+                engagement_id=engagement_id,
+                scope_path=None,
+                force_parent=predeclare,
             )
         except EngagementLockedError as exc:
             self._report_lock_failure(exc)
@@ -2146,28 +2329,23 @@ class TuiApp(App[None]):
 
     # ---------- run 生命周期(Q1:首条消息才启动) ----------
 
-    def start_run(self, objective: str) -> None:
-        """首条消息触发:建 engagement → 单写者锁 → 审计链 → 装配 loop。"""
-        if self.run_handle is not None or self._main is None:
-            return  # 单 run 会话:重复触发直接忽略
+    def _assemble_and_launch_run(
+        self,
+        *,
+        objective: str,
+        engagement: Engagement,
+        lock: EngagementLock | None,
+        append_file_confirm: bool,
+        resumed_plan: ResumePlan | None = None,
+    ) -> bool:
+        """新开与恢复共用的运行期装配与任务启动核心(不复制第三套装配逻辑)。"""
         main = self._main
-        scope_path_arg = (
-            self.config.scope_source
-            if self.config.scope is not None and self.config.scope_source
-            else None
-        )
-        try:
-            engagement = self._open_engagement_locked(
-                objective, scope_path=scope_path_arg, create=True
-            )
-        except EngagementLockedError as exc:
-            self._report_lock_failure(exc)
-            return
-        except (OSError, ValueError) as exc:
-            self._release_engagement_lock()
-            main.narrative.add_notice("error", f"engagement 创建失败:{exc}")
-            return
-        lock = self._engagement_lock
+        if main is None:
+            if lock is not None:
+                self._engagement_lock = lock
+                self._release_engagement_lock()
+            engagement.close()
+            return False
         audit: AuditLog | None = None
         try:
             engagement.set_operator(self.operator)
@@ -2217,10 +2395,10 @@ class TuiApp(App[None]):
             except Exception as close_exc:
                 cleanup_errors.append(f"engagement 关闭异常:{close_exc!r}")
             finally:
+                if lock is not None:
+                    self._engagement_lock = lock
                 self._release_engagement_lock()
-            cleanup_detail = (
-                ";".join(cleanup_errors) if cleanup_errors else ""
-            )
+            cleanup_detail = ";".join(cleanup_errors) if cleanup_errors else ""
             if isinstance(exc, BoundaryError):
                 remediation = (
                     f";处置:{protected_remediation(str(exc))}"
@@ -2236,8 +2414,10 @@ class TuiApp(App[None]):
                 main.narrative.add_notice(
                     "error", f"loop 装配失败:{exc!r};{cleanup_detail}"
                 )
-            return
+            return False
+
         self.engagement = engagement
+        self._engagement_lock = lock
         self._audit = audit
         self.run_handle = handle
         self._runtime = RunRuntime(
@@ -2253,7 +2433,7 @@ class TuiApp(App[None]):
             boundary=handle.boundary,
         )
         try:
-            if not self._scope_frozen_via_nl and self.config.scope is not None:
+            if append_file_confirm:
                 self._append_file_scope_confirm()
             main.statusbar.set_engagement(engagement.paths.root.name, self.operator)
             main.input_dock.input_box.placeholder = _PLACEHOLDER_RUNNING
@@ -2263,14 +2443,81 @@ class TuiApp(App[None]):
                     f"执行模式:protected boundary={handle.boundary.boundary_id} "
                     f"epoch={handle.boundary.epoch}",
                 )
+            if resumed_plan is not None:
+                if resumed_plan.scope is not None:
+                    sha12 = (resumed_plan.scope_digest or "")[:12]
+                    main.narrative.add_notice(
+                        "info",
+                        f"已恢复冻结 scope(guard_mode=scope_guard · "
+                        f"{len(resumed_plan.scope.rules)} 条规则 · "
+                        f"sha256:{sha12} · 来源:{resumed_plan.scope_source})",
+                    )
+                else:
+                    main.narrative.add_notice(
+                        "info",
+                        "已恢复目标模式(guard_mode=target_only · 未启用参数级硬护栏)",
+                    )
+                main.narrative.add_notice("info", resumed_plan.prior_sessions_note)
+                main.narrative.add_notice(
+                    "info",
+                    f"恢复继续运行:历史 {resumed_plan.record_count} 条审计记录"
+                    f"(简报取最近 {resumed_plan.recent_rounds} 轮)",
+                )
+                main.narrative.add_notice("objective", objective)
+                handle.loop.interject(resumed_plan.briefing)
         except Exception as exc:
             self.run_handle = None
             self._run_task = asyncio.create_task(
                 self._cleanup_resources(reason="装配失败")
             )
             main.narrative.add_notice("error", f"loop 装配失败:{exc!r}")
-            return
+            return False
         self._run_task = asyncio.create_task(self._run_to_end(handle, objective))
+        return True
+
+    def start_run(self, objective: str) -> None:
+        """首条消息触发:建 engagement → 单写者锁 → 审计链 → 装配 loop。"""
+        if self.run_handle is not None or self._main is None:
+            return  # 单 run 会话:重复触发直接忽略
+        main = self._main
+        scope_path_arg = (
+            self.config.scope_source
+            if self.config.scope is not None and self.config.scope_source
+            else None
+        )
+        try:
+            engagement = self._open_engagement_locked(
+                objective, scope_path=scope_path_arg, create=True
+            )
+        except EngagementLockedError as exc:
+            self._report_lock_failure(exc)
+            return
+        except (OSError, ValueError) as exc:
+            self._release_engagement_lock()
+            main.narrative.add_notice("error", f"engagement 创建失败:{exc}")
+            return
+        self._assemble_and_launch_run(
+            objective=objective,
+            engagement=engagement,
+            lock=self._engagement_lock,
+            append_file_confirm=(
+                not self._scope_frozen_via_nl and self.config.scope is not None
+            ),
+        )
+
+    def _start_resumed_run(self, plan: ResumePlan) -> bool:
+        """基于共享 preflight 产物启动恢复运行(经同一 RunRuntime 持有并释放锁)。"""
+        if self.run_handle is not None or self._main is None:
+            plan.lock.release()
+            plan.engagement.close()
+            return False
+        return self._assemble_and_launch_run(
+            objective=plan.objective,
+            engagement=plan.engagement,
+            lock=plan.lock,
+            append_file_confirm=False,
+            resumed_plan=plan,
+        )
 
     async def _run_to_end(self, handle: RunHandle, objective: str) -> None:
         fatal: str | None = None
@@ -2765,7 +3012,11 @@ def main(args) -> int:
 
     try:
         _resolve_execution_mode(args)
-    except ConfigError as exc:
+        exact_workdir, engagements_dir = validate_tui_workdir_args(
+            getattr(args, "workdir", None),
+            getattr(args, "workdir_parent", None),
+        )
+    except (ConfigError, ValueError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return EXIT_USAGE
 
@@ -2818,7 +3069,8 @@ def main(args) -> int:
             or ""
         ),
         execution_mode=args.execution_mode,
-        engagements_dir=getattr(args, "workdir", None) or DEFAULT_ENGAGEMENTS_DIR,
+        engagements_dir=engagements_dir,
+        workdir=exact_workdir,
         max_rounds=getattr(args, "max_rounds", 0) or 0,
         max_total_tokens=getattr(args, "max_total_tokens", 0) or 0,
         max_wall_time=getattr(args, "max_wall_time", 0) or 0,

@@ -509,3 +509,93 @@ LandingScreen {
 #input:focus {
     border: solid #56d4dd;
 }
+
+/* ---------- R15 任务中心与只读结果浏览 ---------- */
+
+TasksScreen, TaskResultScreen {
+    background: #0d1117;
+    padding: 1 2;
+}
+
+#tasks-shell, #result-shell {
+    width: 100%;
+    height: 1fr;
+}
+
+#tasks-header, #result-banner {
+    background: #161b22;
+    border: solid #38bdf8;
+    color: #e6edf3;
+    text-style: bold;
+    padding: 0 1;
+    height: auto;
+    margin-bottom: 1;
+}
+
+#tasks-warnings {
+    background: #2b1d0e;
+    border: solid #d29922;
+    color: #d29922;
+    padding: 0 1;
+    height: auto;
+    margin-bottom: 1;
+}
+
+#tasks-list {
+    height: 1fr;
+    min-height: 6;
+    max-height: 12;
+    background: #161b22;
+    border: solid #30363d;
+}
+
+#tasks-empty {
+    color: #8b949e;
+    padding: 1;
+    border: solid #30363d;
+    height: auto;
+}
+
+#tasks-detail-scroll {
+    height: 1fr;
+    min-height: 6;
+    border: solid #30363d;
+    background: #090d12;
+    padding: 0 1;
+    margin-top: 1;
+}
+
+#tasks-detail {
+    height: auto;
+    color: #e6edf3;
+}
+
+#tasks-feedback {
+    color: #f85149;
+    height: auto;
+    margin-top: 1;
+}
+
+#tasks-actions, #result-actions {
+    height: auto;
+    margin-top: 1;
+}
+
+#tasks-actions Button, #result-actions Button {
+    margin-right: 1;
+}
+
+#result-scroll {
+    height: 1fr;
+    border: solid #30363d;
+    background: #090d12;
+    padding: 0 1;
+}
+
+#result-meta, #result-chain, #result-findings, #result-summary, #result-timeline {
+    height: auto;
+    margin-bottom: 1;
+    border-bottom: solid #21262d;
+    padding-bottom: 1;
+    color: #e6edf3;
+}

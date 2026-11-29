@@ -1545,6 +1545,7 @@ class ModelPickerCard(Vertical):
 #: 斜杠命令表;描述进补全候选与 /help。
 SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/help", "命令与快捷键帮助"),
+    ("/tasks", "任务列表(新建/恢复/只读查看)"),
     ("/pause", "暂停 agent(turn 边界生效)"),
     ("/resume", "继续运行"),
     ("/kill", "kill switch(二次确认)"),
