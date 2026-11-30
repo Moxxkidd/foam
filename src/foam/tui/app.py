@@ -53,6 +53,7 @@ import getpass
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -97,6 +98,7 @@ from foam.agent.toolmap import render_tool_map, scan_tools
 from foam.config import get_profile, list_profiles, sanitize_url
 from foam.evidence import write_manifest
 from foam.guard.audit import (
+    KIND_FINDING_VERIFIED,
     KIND_MODEL_CHANGED,
     KIND_SCOPE_CONFIRMED,
     KIND_SCOPE_LOADED,
@@ -208,6 +210,8 @@ _CORRECTION_LABELS = {
 _HELP_TEXT = """斜杠命令(输入 / 有补全):
   /help     本帮助
   /tasks    任务列表(新建/恢复/只读查看)
+  /findings 只读成果与发现工作台([目标IP];支持过滤/分页/证据与复现查看)
+  /verify-finding  操作员核验发现/凭证(<vuln|cred>:<ID> [说明];仅活动持锁会话可用)
   /pause    暂停 agent(当前 turn 跑完后停住)
   /resume   继续运行
   /finish   正常结束当前任务([--grace 秒] [原因];停新派发并出结项摘要)
@@ -1104,6 +1108,16 @@ class MainScreen(Screen):
             self.narrative.add_notice("help", _HELP_TEXT)
         elif command in ("/tasks", "/recent"):
             self.run_worker(self.tui.open_tasks())
+        elif command == "/findings":
+            parts = raw.split(maxsplit=1)
+            host_filter = parts[1].strip() if len(parts) > 1 else ""
+            self.run_worker(
+                self.tui.open_current_result(initial_host_filter=host_filter)
+            )
+        elif command == "/verify-finding":
+            parts = raw.split(maxsplit=1)
+            argument = parts[1].strip() if len(parts) > 1 else ""
+            self._handle_verify_finding_command(argument)
         elif command == "/pause":
             if loop is None:
                 self.narrative.add_notice("info", "当前无活动 run")
@@ -1257,6 +1271,76 @@ class MainScreen(Screen):
                 f"已请求正常结束:停止新工具与模型派发,在途动作宽限 {grace:g}s"
                 " 后自动收割(紧急强杀请按 Ctrl-X 两次)",
             )
+
+    def _handle_verify_finding_command(self, argument: str) -> None:
+        """/verify-finding <vuln|cred>:<ID> [说明]:持锁活动会话的受控 operator 核验。"""
+        app = self.tui
+        if app.runtime_closed or (
+            app.run_handle is not None and app.active_loop is None
+        ):
+            self.narrative.add_notice(
+                "info",
+                "当前任务已结束(只读终态);不可再修改 verification_status",
+            )
+            return
+        if app.engagement is None or app._audit is None or app.active_loop is None:
+            self.narrative.add_notice(
+                "info",
+                "当前尚无活动任务或未持单写者锁;"
+                "仅可在运行中持锁会话执行 /verify-finding",
+            )
+            return
+        parts = argument.strip().split(maxsplit=1)
+        if not parts or ":" not in parts[0]:
+            self.narrative.add_notice(
+                "error", "用法:/verify-finding <vuln|cred>:<ID> [核验说明]"
+            )
+            return
+        raw_kind, raw_id = parts[0].split(":", 1)
+        kind = {
+            "vuln": "vuln",
+            "vulns": "vuln",
+            "cred": "cred",
+            "creds": "cred",
+        }.get(raw_kind.strip().lower(), "")
+        try:
+            db_id = int(raw_id.strip())
+        except ValueError:
+            db_id = 0
+        if not kind or db_id <= 0:
+            self.narrative.add_notice(
+                "error", "用法:/verify-finding <vuln|cred>:<正整数ID> [核验说明]"
+            )
+            return
+        note = parts[1].strip() if len(parts) > 1 else ""
+        try:
+            res = app.engagement.index.verify_finding(kind, db_id, status="verified")
+            app._audit.append(
+                KIND_FINDING_VERIFIED,
+                {
+                    "record_id": res["record_id"],
+                    "kind": res["kind"],
+                    "db_id": res["db_id"],
+                    "host": res["host"],
+                    "summary": res["summary"],
+                    "old_status": res["old_status"],
+                    "new_status": res["new_status"],
+                    "source": "operator",
+                    "operator": app.operator,
+                    "note": note,
+                },
+            )
+        except (KeyError, ValueError, OSError, sqlite3.Error) as exc:
+            self.narrative.add_notice("error", f"人工核验失败:{exc}")
+            return
+        self.run_worker(self.refresh_panels())
+        note_suffix = f" ({note})" if note else ""
+        self.narrative.add_notice(
+            "success",
+            f"已核验 {res['record_id']} ({res['host']} {res['summary']}): "
+            f"{res['old_status']} → {res['new_status']} · 操作员 {app.operator}"
+            f"{note_suffix}(已写审计链)",
+        )
 
     def _handle_model_command(self, argument: str) -> None:
         """/model 处理:裸命令打开交互选择器,带参切换模型 ID 或 @profile。"""
@@ -1880,8 +1964,13 @@ class TuiApp(App[None]):
             )
         )
 
-    async def open_current_result(self) -> None:
-        """从主界面一键打开当前 engagement 的 R15/R17 统一只读成果屏。"""
+    async def open_current_result(
+        self,
+        *,
+        initial_category: str = "vulns",
+        initial_host_filter: str = "",
+    ) -> None:
+        """从主界面一键打开当前 engagement 的 R15/R17 统一只读成果与发现工作台。"""
         from foam.tui.screens.tasks import TaskResultScreen
 
         if self.engagement is None:
@@ -1897,6 +1986,8 @@ class TuiApp(App[None]):
             TaskResultScreen(
                 self.engagement.paths.root,
                 back_label="返回主界面 [Esc]",
+                initial_category=initial_category,
+                initial_host_filter=initial_host_filter,
             )
         )
 

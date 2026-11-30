@@ -1583,6 +1583,8 @@ class ModelPickerCard(Vertical):
 SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/help", "命令与快捷键帮助"),
     ("/tasks", "任务列表(新建/恢复/只读查看)"),
+    ("/findings", "只读成果与发现工作台(过滤/证据/复现)"),
+    ("/verify-finding", "操作员确认发现/凭证为 verified(落审计链)"),
     ("/pause", "暂停 agent(turn 边界生效)"),
     ("/resume", "继续运行"),
     ("/finish", "正常结束当前任务(停派发并出结项摘要)"),

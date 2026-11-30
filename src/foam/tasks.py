@@ -13,16 +13,16 @@ import hashlib
 import ipaddress
 import json
 import os
-import sqlite3
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from foam.agent.prompts import render_scope_section
 from foam.diagnostics import StatusResult, collect_status
-from foam.evidence import EXTERNAL_ANCHOR_NOTE, open_index_ro
+from foam.evidence import EXTERNAL_ANCHOR_NOTE
+from foam.findings import query_findings_ro
 from foam.guard.scope import Scope, parse_scope
 from foam.replay import (
     build_resume_briefing,
@@ -743,6 +743,8 @@ class TaskResultSnapshot:
     vulns: tuple[dict[str, Any], ...] = ()
     creds: tuple[dict[str, Any], ...] = ()
     loot: tuple[dict[str, Any], ...] = ()
+    category_totals: dict[str, int] = field(default_factory=dict)
+    verification_summary: dict[str, dict[str, int]] = field(default_factory=dict)
     index_available: bool = False
     summary_name: str = ""
     summary_text: str = ""
@@ -750,13 +752,6 @@ class TaskResultSnapshot:
     timeline_lines: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     prior_sessions_note: str = PRIOR_SESSIONS_GONE_NOTE
-
-
-def _ro_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    try:
-        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-    except sqlite3.Error:
-        return set()
 
 
 def _truncate_text(text: str, limit: int) -> str:
@@ -768,7 +763,7 @@ def _truncate_text(text: str, limit: int) -> str:
 def load_task_result_ro(
     root: str | Path, *, max_timeline: int = 40, max_text_chars: int = 12000
 ) -> TaskResultSnapshot:
-    """严格只读加载 engagement 结果:不调 Engagement.open/Lock,不改写任何文件。"""
+    """严格只读加载 engagement 结果:统一复用 R17 只读查询底座,零写入/零写锁。"""
     eng_root = Path(root)
     status = collect_status(eng_root)
     warnings: list[str] = []
@@ -801,69 +796,35 @@ def load_task_result_ro(
         except (ValueError, KeyError, TypeError) as exc:
             warnings.append(f"时间线渲染失败:{exc}")
 
+    # R17-A 反向收口:统一消费 foam.findings.query_findings_ro,去除重复手写 SQL
+    vulns_page = query_findings_ro(eng_root, category="vulns", limit=100, offset=0)
+    index_available = vulns_page.index_available
     hosts: list[dict[str, Any]] = []
     vulns: list[dict[str, Any]] = []
     creds: list[dict[str, Any]] = []
     loot: list[dict[str, Any]] = []
-    index_available = False
-
-    conn = open_index_ro(eng_root / "index.sqlite")
-    if conn is not None:
-        index_available = True
-        try:
-            host_map: dict[int, str] = {}
-            if _ro_table_columns(conn, "hosts"):
-                for row in conn.execute(
-                    "SELECT id, ip, hostname, last_seen FROM hosts ORDER BY id DESC"
-                ).fetchall():
-                    item = dict(row)
-                    host_map[int(item["id"])] = str(item.get("ip") or "")
-                    if len(hosts) < 100:
-                        hosts.append(item)
-
-            vuln_cols = _ro_table_columns(conn, "vulns")
-            if vuln_cols:
-                sql = (
-                    "SELECT id, host_id, kind, title, confidence, "
-                    "verification_status, evidence_path FROM vulns "
-                    "ORDER BY id DESC LIMIT 100"
-                    if "verification_status" in vuln_cols
-                    else "SELECT id, host_id, kind, title, confidence, "
-                    "evidence_path FROM vulns ORDER BY id DESC LIMIT 100"
-                )
-                for row in conn.execute(sql).fetchall():
-                    item = dict(row)
-                    item["host"] = host_map.get(item.get("host_id") or -1, "")
-                    item.setdefault("verification_status", "unknown")
-                    vulns.append(item)
-
-            cred_cols = _ro_table_columns(conn, "creds")
-            if cred_cols:
-                # 严格不在只读界面取出口令明文,统一用掩码占位展示
-                sql = (
-                    "SELECT id, host_id, username, source, verification_status "
-                    "FROM creds ORDER BY id DESC LIMIT 100"
-                    if "verification_status" in cred_cols
-                    else "SELECT id, host_id, username, source "
-                    "FROM creds ORDER BY id DESC LIMIT 100"
-                )
-                for row in conn.execute(sql).fetchall():
-                    item = dict(row)
-                    item["host"] = host_map.get(item.get("host_id") or -1, "")
-                    item["masked_value"] = "***"
-                    item.setdefault("verification_status", "unknown")
-                    creds.append(item)
-
-            if _ro_table_columns(conn, "loot"):
-                for row in conn.execute(
-                    "SELECT id, path, kind, note, size_bytes, ts "
-                    "FROM loot ORDER BY id DESC LIMIT 100"
-                ).fetchall():
-                    loot.append(dict(row))
-        except sqlite3.Error as exc:
-            warnings.append(f"只读索引查询失败:{exc}")
-        finally:
-            conn.close()
+    category_totals = dict(vulns_page.category_totals)
+    verification_summary: dict[str, dict[str, int]] = {}
+    if index_available:
+        hosts_page = query_findings_ro(eng_root, category="hosts", limit=100, offset=0)
+        creds_page = query_findings_ro(eng_root, category="creds", limit=100, offset=0)
+        loot_page = query_findings_ro(eng_root, category="loot", limit=100, offset=0)
+        hosts = [dict(item.raw) for item in hosts_page.items]
+        vulns = [dict(item.raw) for item in vulns_page.items]
+        creds = [dict(item.raw) for item in creds_page.items]
+        loot = [dict(item.raw) for item in loot_page.items]
+        verification_summary = {
+            "vulns": dict(vulns_page.verification_breakdown),
+            "creds": dict(creds_page.verification_breakdown),
+        }
+        for page in (vulns_page, hosts_page, creds_page, loot_page):
+            for warn in page.warnings:
+                if warn not in warnings:
+                    warnings.append(warn)
+    else:
+        for warn in vulns_page.warnings:
+            if "只读索引不可用" not in warn and warn not in warnings:
+                warnings.append(warn)
 
     summary_name = ""
     summary_text = ""
@@ -900,6 +861,8 @@ def load_task_result_ro(
         vulns=tuple(vulns),
         creds=tuple(creds),
         loot=tuple(loot),
+        category_totals=category_totals,
+        verification_summary=verification_summary,
         index_available=index_available,
         summary_name=summary_name,
         summary_text=summary_text,

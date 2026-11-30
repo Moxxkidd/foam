@@ -140,6 +140,10 @@ def _relocate(root: Path, recorded: str) -> tuple[str, Path] | None:
     return None
 
 
+#: R17 公开只读路径归位别名（兼容既有 `_relocate` 内部调用）。
+relocate_engagement_path = _relocate
+
+
 # ---------------------------------------------------------------------------
 # run 配对(manifest 绑定与 verify coverage 共用)
 # ---------------------------------------------------------------------------

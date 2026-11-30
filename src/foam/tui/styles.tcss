@@ -632,9 +632,11 @@ TasksScreen, TaskResultScreen {
 
 #result-scroll {
     height: 1fr;
+    min-height: 6;
     border: solid #30363d;
     background: #090d12;
     padding: 0 1;
+    margin-top: 1;
 }
 
 #result-meta, #result-chain, #result-findings, #result-summary, #result-timeline {
@@ -643,4 +645,101 @@ TasksScreen, TaskResultScreen {
     border-bottom: solid #21262d;
     padding-bottom: 1;
     color: #e6edf3;
+}
+
+/* ---------- R17 统一成果与发现工作台 ---------- */
+
+.compact-btn {
+    height: 1;
+    min-width: 6;
+    border: none;
+    padding: 0 1;
+    margin-right: 1;
+    background: #21262d;
+    color: #e6edf3;
+}
+
+.compact-btn.active {
+    background: #1f6feb;
+    color: #ffffff;
+    text-style: bold;
+}
+
+#findings-toolbar, #findings-pager {
+    height: auto;
+    margin-bottom: 0;
+}
+
+#filter-host {
+    width: 22;
+    height: 1;
+    border: none;
+    background: #161b22;
+    color: #e6edf3;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+#findings-page-info {
+    width: 1fr;
+    height: auto;
+    color: #8b949e;
+    padding: 0 1;
+}
+
+#findings-workbench {
+    height: 2fr;
+    min-height: 12;
+    margin-top: 0;
+}
+
+#findings-list-pane {
+    width: 1fr;
+    height: 100%;
+    border: solid #30363d;
+    background: #161b22;
+    margin-right: 1;
+}
+
+#findings-list {
+    height: 1fr;
+    background: #161b22;
+}
+
+#findings-empty {
+    color: #d29922;
+    padding: 1;
+    height: auto;
+}
+
+#findings-detail-pane {
+    width: 2fr;
+    height: 100%;
+    border: solid #30363d;
+    background: #090d12;
+    padding: 0 1;
+}
+
+#finding-detail {
+    height: auto;
+    color: #e6edf3;
+}
+
+#finding-detail-actions {
+    height: auto;
+    margin-top: 1;
+    margin-bottom: 1;
+}
+
+#finding-evidence-preview {
+    height: auto;
+    border-top: solid #21262d;
+    padding-top: 1;
+    color: #a5d6ff;
+}
+
+#finding-feedback {
+    height: auto;
+    color: #3fb950;
+    margin-top: 1;
 }

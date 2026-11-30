@@ -66,6 +66,8 @@ KIND_SESSION_PROMPT = "session_prompt"
 KIND_TARGET_DECLARED = "target_declared"
 # 2026-11-24 TUI `/model` 运行期切换模型/profile 事件。
 KIND_MODEL_CHANGED = "model_changed"
+# R17: 持锁活动会话中操作员人工核验发现/凭证状态事件(严禁模型直接写 verified)。
+KIND_FINDING_VERIFIED = "finding_verified"
 
 KNOWN_KINDS = frozenset(
     {
@@ -84,6 +86,7 @@ KNOWN_KINDS = frozenset(
         KIND_SESSION_PROMPT,
         KIND_TARGET_DECLARED,
         KIND_MODEL_CHANGED,
+        KIND_FINDING_VERIFIED,
     }
 )
 

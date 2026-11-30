@@ -32,6 +32,7 @@ from foam.guard.audit import (
     KIND_EXEC_DENIED,
     KIND_EXEC_REQUEST,
     KIND_EXEC_RESULT_META,
+    KIND_FINDING_VERIFIED,
     KIND_KILL_SWITCH,
     KIND_LLM_EXCHANGE_META,
     KIND_MODEL_CHANGED,
@@ -297,6 +298,14 @@ def format_record(record: dict[str, Any]) -> str:
         profile = payload.get("profile")
         suffix = f" (profile={profile})" if profile else ""
         return head + f"模型切换:{old_p}/{old_m} → {new_p}/{new_m}{suffix}"
+    if kind == KIND_FINDING_VERIFIED:
+        record_id = payload.get("record_id") or "?"
+        old_s = payload.get("old_status") or "unknown"
+        new_s = payload.get("new_status") or "verified"
+        operator = payload.get("operator") or "operator"
+        note = str(payload.get("note") or "").strip()
+        suffix = f" · {note}" if note else ""
+        return head + f"操作员核验:{record_id} {old_s}→{new_s} by {operator}{suffix}"
     # 未知 kind(KNOWN_KINDS 允许后续 WP 扩展):通用摘要,不炸。
     summary = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return head + f"{kind}:{_clip(summary)}"

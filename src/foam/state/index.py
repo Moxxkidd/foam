@@ -775,6 +775,66 @@ class Index:
             )
             return int(row["id"]), False
 
+    def verify_finding(
+        self,
+        kind: str,
+        record_id: int,
+        *,
+        status: str = "verified",
+    ) -> dict[str, Any]:
+        """受控操作员核验入口(R17):仅供持单写者锁会话的显式 /verify-finding 调用。
+
+        模型登记路径(add_vuln/add_cred/state_add_*)仍严格拒绝 verified;本方法仅
+        更新 ``vulns`` 或 ``creds`` 既有行的 ``verification_status``,绝不返回凭证
+        明文。
+        """
+        kind_map = {"vuln": "vuln", "vulns": "vuln", "cred": "cred", "creds": "cred"}
+        norm_kind = kind_map.get(kind.strip().lower(), "")
+        if not norm_kind:
+            raise ValueError(f"不支持的核验类型 {kind!r};仅支持 vuln / cred")
+        if status not in VERIFICATION_STATES:
+            raise ValueError(
+                f"无效核验状态 {status!r};可选:{sorted(VERIFICATION_STATES)}"
+            )
+        table = "vulns" if norm_kind == "vuln" else "creds"
+        with self._write_tx():
+            if table == "vulns":
+                row = self._conn.execute(
+                    "SELECT v.id, v.kind, v.title, v.verification_status, "
+                    "h.ip AS host_ip FROM vulns v "
+                    "JOIN hosts h ON h.id = v.host_id WHERE v.id = ?",
+                    (record_id,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT c.id, c.username, c.verification_status, "
+                    "h.ip AS host_ip FROM creds c "
+                    "JOIN hosts h ON h.id = c.host_id WHERE c.id = ?",
+                    (record_id,),
+                ).fetchone()
+            if row is None:
+                raise KeyError(f"未找到 {norm_kind}:{record_id}")
+            old_status = str(row["verification_status"] or "unknown")
+            # table 来自上方固定映射 ("vulns" | "creds")
+            self._conn.execute(
+                f"UPDATE {table} SET verification_status = ? WHERE id = ?",  # noqa: S608
+                (status, record_id),
+            )
+            summary = (
+                f"{row['kind']}:{row['title']}"
+                if norm_kind == "vuln"
+                else str(row["username"])
+            )
+            return {
+                "record_id": f"{norm_kind}:{record_id}",
+                "kind": norm_kind,
+                "db_id": int(record_id),
+                "host": str(row["host_ip"] or ""),
+                "summary": summary,
+                "old_status": old_status,
+                "new_status": status,
+            }
+
     def add_loot(
         self,
         path: str,
