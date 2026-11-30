@@ -38,6 +38,11 @@ from foam import __app_name__
 from foam.agent.scope_compiler import ScopeCompilation
 from foam.tui.banner import render_animated_wordmark
 from foam.tui.bridge import tool_call_display
+from foam.tui.status_model import (
+    RunViewSnapshot,
+    format_sidebar_activity_lines,
+    status_bar_badge,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1090,6 +1095,7 @@ class SidebarPane(VerticalScroll):
         self.phase = ""
         self.targets: list[str] = []
         self.instruction = ""
+        self.status_snapshot: RunViewSnapshot | None = None
         self.counts: dict[str, int] = {}
         self.jobs: list[dict[str, Any]] = []
         self.sessions: list[dict[str, Any]] = []
@@ -1099,6 +1105,8 @@ class SidebarPane(VerticalScroll):
         yield Static(Text("—", style="dim"), id="side-model")
         yield Static("目标", classes="side-title")
         yield Static(Text("—", style="dim"), id="side-targets")
+        yield Static("运行态", classes="side-title")
+        yield Static(Text("○ 待机", style="dim"), id="side-activity")
         yield Static("阶段", classes="side-title")
         yield Static(Text("—", style="dim"), id="side-phase")
         yield Static("索引", classes="side-title")
@@ -1151,6 +1159,17 @@ class SidebarPane(VerticalScroll):
         self.query_one("#side-phase", Static).update(
             Text(phase or "—", style="bold cyan")
         )
+
+    def set_activity(self, snapshot: RunViewSnapshot) -> None:
+        """按只读事件投影刷新侧栏「运行态」区块(不含无依据百分比)。"""
+        self.status_snapshot = snapshot
+        lines = format_sidebar_activity_lines(snapshot)
+        text = Text()
+        for index, (line, style) in enumerate(lines):
+            if index:
+                text.append("\n")
+            text.append(line, style=style)
+        self.query_one("#side-activity", Static).update(text)
 
     def set_counts(self, counts: dict[str, int]) -> None:
         self.counts = dict(counts)
@@ -1228,13 +1247,17 @@ class SidebarPane(VerticalScroll):
 #: idle = loop 待命态(WP-09 更正当:终答后等插话续段);run 前的初始
 #: 状态在 compose 里写死「待机」,不走本表——两者文案有意区分。
 _STATUS_STYLES: dict[str, tuple[str, str]] = {
+    "standby": ("○ 待机", "dim"),
     "idle": ("○ 待命", "dim"),
     "running": ("● 运行中", "green"),
     "paused": ("⏸ 已暂停", "yellow"),
+    "closing": ("⏳ 收尾中", "yellow"),
     "stopped": ("■ 预算停止", "yellow"),
     "killed": ("■ 已 kill", "red"),
+    "cancelled": ("■ 已取消", "red"),
     "finished": ("✓ 已完成", "cyan"),
     "error": ("✗ 出错", "red"),
+    "unknown": ("◌ unknown", "dim"),
 }
 
 
@@ -1268,6 +1291,12 @@ class StatusBar(Horizontal):
     def set_status(self, status: str) -> None:
         self.status = status
         label, style = _STATUS_STYLES.get(status, (status, "dim"))
+        self.query_one("#sb-right", Static).update(Text(label, style=style))
+
+    def set_projection(self, snapshot: RunViewSnapshot) -> None:
+        """按 R16 状态投影更新顶栏右区短标签。"""
+        self.status = snapshot.run_state
+        label, style = status_bar_badge(snapshot)
         self.query_one("#sb-right", Static).update(Text(label, style=style))
 
 
@@ -1304,8 +1333,9 @@ class ScopeConfirmCard(Vertical):
     - 关闭后由主界面留通知块摘要(仪式 worker 负责)。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, guard_context: str = "") -> None:
         super().__init__(id="scopecard")
+        self._guard_context = guard_context
         self._ready = False
         self._compiling = True
         self._attempts = 0
@@ -1315,6 +1345,9 @@ class ScopeConfirmCard(Vertical):
 
     def compose(self):
         yield Static("", id="scope-card-title", markup=False)
+        ctx = Static(self._guard_context, id="scope-card-context", markup=False)
+        ctx.display = bool(self._guard_context)
+        yield ctx
         yield Static("", id="scope-card-body", markup=False)
         yield Static("", id="scope-card-status", markup=False)
         with Horizontal(id="scope-card-buttons"):
@@ -1370,6 +1403,9 @@ class ScopeConfirmCard(Vertical):
         if not self._ready or self._pruning:
             return
         title = self.query_one("#scope-card-title", Static)
+        ctx_widget = self.query_one("#scope-card-context", Static)
+        ctx_widget.update(self._guard_context)
+        ctx_widget.display = bool(self._guard_context)
         body = self.query_one("#scope-card-body", Static)
         status = self.query_one("#scope-card-status", Static)
         body.set_class(False, "scope-empty", "scope-error")

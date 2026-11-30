@@ -378,6 +378,14 @@ class LoopObserver:
     def on_compressed(self, info: dict[str, Any]) -> None:
         pass
 
+    def on_pause_requested(self, requested: bool, reason: str = "") -> None:
+        """暂停申请或取消暂停申请(到达 turn 边界前仍保持当前运行状态)。"""
+        pass
+
+    def on_activity(self, kind: str, detail: dict[str, Any]) -> None:
+        """执行子阶段只读活动通知(model/waiting_input/closing),不改持久状态。"""
+        pass
+
 
 # ---------------------------------------------------------------------------
 # 运行结果与单轮产出
@@ -553,6 +561,11 @@ class AgentLoop:
         return self._status
 
     @property
+    def pause_requested(self) -> bool:
+        """是否已申请在下一 turn 边界暂停(尚在运行中亦可能为 True)。"""
+        return self._pause_requested
+
+    @property
     def messages(self) -> list[Message]:
         return list(self._messages)
 
@@ -567,11 +580,16 @@ class AgentLoop:
 
     def pause(self) -> None:
         """请求暂停:当前 turn 跑完后停在下一边界。"""
-        self._pause_requested = True
+        if not self._pause_requested:
+            self._pause_requested = True
+            self._emit_pause_requested(True, "operator_pause")
 
     def resume(self) -> None:
+        was_requested = self._pause_requested
         self._pause_requested = False
         self._wake.set()
+        if was_requested and self._status != "paused":
+            self._emit_pause_requested(False, "operator_resume")
 
     def expand_budget(self, dimension: str, value: Any) -> dict[str, Any] | None:
         change = self._budget.change_limit(
@@ -732,6 +750,13 @@ class AgentLoop:
         钉死 job_exit* < run_finished;未消费完的事件登记 pending(AC06)。
         """
         self._dispatch_stopped = True
+        self._emit_activity(
+            "closing",
+            {
+                "target_status": result.status,
+                "reason": result.error or result.stop_reason or "",
+            },
+        )
         cleanup = self._cleanup_report
         if cleanup is None:
             cleanup = await self._reap_shielded()
@@ -898,6 +923,14 @@ class AgentLoop:
         malformed: MalformedToolCallError | None = None
         outcome = "completed"
         try:
+            self._emit_activity(
+                "model",
+                {
+                    "attempt": attempt,
+                    "round": self._rounds + 1,
+                    "request_id": request_id,
+                },
+            )
             agen = self._backend.chat(self._messages, self._registry.specs())
             iterator = agen.__aiter__()
             first = True
@@ -1223,6 +1256,14 @@ class AgentLoop:
                 "pattern_kind": event.get("prompt_type"),
                 "transcript_offset": event.get("offset"),
                 "prompt_text": clipped.decode("utf-8", errors="ignore"),
+                "hint": event.get("hint"),
+            },
+        )
+        self._emit_activity(
+            "waiting_input",
+            {
+                "session_id": session_id,
+                "pattern_kind": event.get("prompt_type"),
                 "hint": event.get("hint"),
             },
         )
@@ -1855,3 +1896,13 @@ class AgentLoop:
         if status != self._status:
             self._status = status
             self._observer.on_status(status)
+
+    def _emit_pause_requested(self, requested: bool, reason: str) -> None:
+        handler = getattr(self._observer, "on_pause_requested", None)
+        if handler is not None:
+            handler(requested, reason)
+
+    def _emit_activity(self, kind: str, detail: dict[str, Any]) -> None:
+        handler = getattr(self._observer, "on_activity", None)
+        if handler is not None:
+            handler(kind, detail)

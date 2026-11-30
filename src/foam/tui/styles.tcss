@@ -389,6 +389,15 @@ LandingScreen {
     height: auto;
 }
 
+#scope-card-context {
+    color: #d29922;
+    background: #161b22;
+    border-left: solid #d29922;
+    padding: 0 1;
+    margin-top: 1;
+    height: auto;
+}
+
 #scope-card-body {
     color: #e6edf3;
     background: #161b22;

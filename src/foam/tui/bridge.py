@@ -19,6 +19,8 @@
 - ``on_retry`` → :class:`RetryMsg`(后端重试,警告块)
 - ``on_compressed`` → :class:`CompressedMsg`(context 压缩留痕)
 - ``on_phase`` → :class:`PhaseMsg`(阶段分隔条 + 侧栏)
+- ``on_pause_requested`` → :class:`PauseRequestedMsg`(暂停申请/取消,未到边界)
+- ``on_activity`` → :class:`ActivityMsg`(模型请求/会话待输入/收尾等只读活动)
 """
 
 from __future__ import annotations
@@ -137,6 +139,24 @@ class PhaseMsg(Message):
         self.phase = phase
 
 
+class PauseRequestedMsg(Message):
+    """暂停申请或取消(尚未到达 turn 边界,不得提前显示已暂停)。"""
+
+    def __init__(self, requested: bool, reason: str = "") -> None:
+        super().__init__()
+        self.requested = requested
+        self.reason = reason
+
+
+class ActivityMsg(Message):
+    """执行只读活动变化(model / waiting_input / closing)。"""
+
+    def __init__(self, kind: str, detail: dict[str, Any]) -> None:
+        super().__init__()
+        self.kind = kind
+        self.detail = detail
+
+
 def tool_call_display(name: str, arguments: dict[str, Any]) -> str:
     """工具卡的一行展示:run_command 显示命令本体,其余工具显示紧凑参数。
 
@@ -201,3 +221,9 @@ class TuiObserver(LoopObserver):
 
     def on_phase(self, phase: str) -> None:
         self._target.post_message(PhaseMsg(phase))
+
+    def on_pause_requested(self, requested: bool, reason: str = "") -> None:
+        self._target.post_message(PauseRequestedMsg(requested, reason))
+
+    def on_activity(self, kind: str, detail: dict[str, Any]) -> None:
+        self._target.post_message(ActivityMsg(kind, dict(detail)))

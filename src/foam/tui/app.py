@@ -138,11 +138,13 @@ from foam.tools.state import TOOL_SCHEMAS as STATE_TOOL_SCHEMAS
 from foam.tools.state import StateTool
 from foam.tui.banner import render_wordmark
 from foam.tui.bridge import (
+    ActivityMsg,
     CompressedMsg,
     CorrectionMsg,
     GuardMsg,
     JobExitMsg,
     NarrativeMsg,
+    PauseRequestedMsg,
     PhaseMsg,
     RetryMsg,
     StatusMsg,
@@ -150,6 +152,14 @@ from foam.tui.bridge import (
     ToolCallMsg,
     ToolResultMsg,
     TuiObserver,
+    tool_call_display,
+)
+from foam.tui.status_model import (
+    ConfirmationOverlay,
+    RunStatusProjection,
+    build_scope_guard_context,
+    format_failure_recovery_notice,
+    format_status_report,
 )
 from foam.tui.widgets import (
     AnimatedWordmark,
@@ -163,6 +173,7 @@ from foam.tui.widgets import (
     SidebarPane,
     StatusBar,
     WelcomeBanner,
+    summarize_result,
 )
 
 #: 侧栏自动隐藏阈值(D3:终端宽度 <110 列时默认隐藏,F2 唤出)。
@@ -768,6 +779,7 @@ class MainScreen(Screen):
     def __init__(self) -> None:
         super().__init__()
         self.mounted_event = asyncio.Event()
+        self.status_projection = RunStatusProjection()
         self._kill_armed = False
         self._kill_timer = None
         self._sidebar_override: bool | None = None  # None=按宽度自动(D3)
@@ -795,6 +807,8 @@ class MainScreen(Screen):
         )
         self.narrative.mount(banner)
         self.refresh_header()
+        self.status_projection.mark_standby()
+        self._sync_status_views()
         self.input_dock.input_box.focus()
         if config.scope_text and config.scope is None and not app.ceremony_running:
             app.start_scope_ceremony(config.scope_text, mode="predeclare")
@@ -841,8 +855,19 @@ class MainScreen(Screen):
 
     # ---------- loop 事件渲染(契约:bridge 消息 → 部件) ----------
 
+    def _sync_status_views(self) -> None:
+        if not self.is_mounted:
+            return
+        snap = self.status_projection.snapshot()
+        try:
+            self.statusbar.set_projection(snap)
+            self.sidebar.set_activity(snap)
+        except NoMatches:
+            pass
+
     def on_status_msg(self, msg: StatusMsg) -> None:
-        self.statusbar.set_status(msg.status)
+        self.status_projection.apply_status(msg.status)
+        self._sync_status_views()
         # WP-09 更正当:placeholder 随 loop 状态切换(待命↔活动);终态文案
         # 由 on_run_finished_msg 一次落定,这里不碰。
         if msg.status == "idle":
@@ -850,19 +875,37 @@ class MainScreen(Screen):
         elif msg.status == "running":
             self.input_dock.input_box.placeholder = _PLACEHOLDER_RUNNING
 
+    def on_pause_requested_msg(self, msg: PauseRequestedMsg) -> None:
+        self.status_projection.apply_pause_requested(msg.requested, msg.reason)
+        self._sync_status_views()
+
+    def on_activity_msg(self, msg: ActivityMsg) -> None:
+        self.status_projection.apply_activity(msg.kind, msg.detail)
+        self._sync_status_views()
+
     def on_narrative_msg(self, msg: NarrativeMsg) -> None:
+        # R16-AC05: 模型正文只追加叙述流,绝不触碰 status_projection
         self.narrative.feed_text(msg.text)
 
     def on_thinking_msg(self, msg: ThinkingMsg) -> None:
+        # R16-AC05: 模型思考只进折叠思考块,绝不触碰 status_projection
         self.narrative.feed_thinking(msg.text)
 
     def on_tool_call_msg(self, msg: ToolCallMsg) -> None:
         self.narrative.open_card(msg.name, msg.arguments)
+        self.status_projection.apply_tool_call(
+            msg.name,
+            msg.arguments,
+            summary=tool_call_display(msg.name, msg.arguments),
+        )
+        self._sync_status_views()
 
     def on_guard_msg(self, msg: GuardMsg) -> None:
         if not msg.allowed:
             # 护栏拒绝(Q2 自动展开);结果随后到,卡片自带拒绝原因
             self.narrative.mark_pending_denied()
+            self.status_projection.apply_guard_denied(msg.violations, msg.reason)
+            self._sync_status_views()
 
     def on_tool_result_msg(self, msg: ToolResultMsg) -> None:
         card = self.narrative.close_card(msg.name, msg.result)
@@ -870,6 +913,11 @@ class MainScreen(Screen):
             self.narrative.add_notice(
                 "error", f"收到无对应卡片的工具结果:{msg.name}(契约外序列)"
             )
+        _marker, _tone, summary, _expand = summarize_result(msg.name, msg.result)
+        self.status_projection.apply_tool_result(
+            msg.name, msg.result, summary=summary
+        )
+        self._sync_status_views()
         self.run_worker(self.refresh_panels())
 
     def on_job_exit_msg(self, msg: JobExitMsg) -> None:
@@ -902,6 +950,8 @@ class MainScreen(Screen):
         self.narrative.add_notice(
             "retry", f"后端第 {msg.attempt} 次重试:{msg.error[:160]}"
         )
+        self.status_projection.apply_retry(msg.attempt, msg.error)
+        self._sync_status_views()
 
     def on_compressed_msg(self, msg: CompressedMsg) -> None:
         info = msg.info
@@ -918,10 +968,21 @@ class MainScreen(Screen):
     def on_phase_msg(self, msg: PhaseMsg) -> None:
         self.narrative.add_phase(msg.phase)
         self.sidebar.set_phase(msg.phase)
+        self.status_projection.apply_phase(msg.phase, source="ENGAGEMENT.md")
+        self._sync_status_views()
 
     def on_run_finished_msg(self, msg: RunFinishedMsg) -> None:
+        app = self.tui
+        engagement_dir = str(app.engagement.paths.root) if app.engagement else ""
         if msg.result is not None:
             result = msg.result
+            self.status_projection.apply_run_finished(
+                status=result.status,
+                stop_reason=result.stop_reason or "",
+                error=result.error or "",
+                fatal=msg.fatal or "",
+            )
+            self._sync_status_views()
             label = {
                 "finished": "已完成",
                 "stopped": "预算停止(目标未完成)",
@@ -938,9 +999,35 @@ class MainScreen(Screen):
             )
             if result.error:
                 self.narrative.add_notice("error", f"run 结束原因:{result.error}")
+            if result.status != "finished":
+                recovery = format_failure_recovery_notice(
+                    status=result.status,
+                    stop_reason=result.stop_reason or "",
+                    error=result.error or "",
+                    fatal=msg.fatal or "",
+                    engagement_dir=engagement_dir,
+                    index_counts=app._last_index_counts,
+                    manifest_info=app._last_manifest_info,
+                )
+                self.narrative.add_notice(
+                    "error" if result.status == "error" else "info",
+                    recovery,
+                )
         else:
-            self.statusbar.set_status("error")
+            self.status_projection.apply_run_finished(
+                status="error",
+                fatal=msg.fatal or "",
+            )
+            self._sync_status_views()
             self.narrative.add_notice("error", f"run 异常终止:{msg.fatal}")
+            recovery = format_failure_recovery_notice(
+                status="error",
+                fatal=msg.fatal or "",
+                engagement_dir=engagement_dir,
+                index_counts=app._last_index_counts,
+                manifest_info=app._last_manifest_info,
+            )
+            self.narrative.add_notice("error", recovery)
         self.input_dock.input_box.placeholder = _PLACEHOLDER_ENDED
         self.run_worker(self.refresh_panels())
 
@@ -960,12 +1047,28 @@ class MainScreen(Screen):
         elif command == "/pause":
             if loop is None:
                 self.narrative.add_notice("info", "当前无活动 run")
+            elif loop.status == "paused":
+                self.narrative.add_notice(
+                    "info", "当前已处于暂停状态(输入 /resume 或 Ctrl-P 恢复)"
+                )
+            elif loop.pause_requested:
+                self.narrative.add_notice(
+                    "info",
+                    "已处于暂停申请中(等待当前 turn 边界生效,不会停止工具网络)",
+                )
             else:
                 loop.pause()
-                self.narrative.add_notice("info", "已请求暂停(当前 turn 跑完后停住)")
+                self.narrative.add_notice(
+                    "info",
+                    "已请求暂停(当前 turn 与在途工具继续跑完后停在边界,"
+                    "不会停止工具网络)",
+                )
         elif command == "/resume":
             if loop is None:
                 self.narrative.add_notice("info", "当前无活动 run")
+            elif loop.pause_requested and loop.status != "paused":
+                loop.resume()
+                self.narrative.add_notice("info", "已取消暂停申请,继续运行")
             else:
                 loop.resume()
                 self.narrative.add_notice("info", "已请求继续")
@@ -1236,39 +1339,39 @@ class MainScreen(Screen):
     def _show_status(self) -> None:
         app = self.tui
         handle = app.run_handle
-        lines = [
-            f"呼号 {app.operator} · 后端 {app.backend_label}",
-            f"状态 {self.statusbar.status}",
-        ]
         used = None
+        engagement_root: str | None = None
+        counts = app._last_index_counts
+        verification = app._last_verification_summary
         if handle is not None:
             loop = handle.loop
             used = estimate_tokens(loop.messages)
-            lines.append(
-                f"context 估算 {used}/{app._budget.limits.context_tokens} tokens"
-            )
             engagement = handle.engagement or app.engagement
             if engagement is not None:
-                lines.append(f"engagement {engagement.paths.root}")
-                counts = None
+                engagement_root = str(engagement.paths.root)
                 if not app.runtime_closed:
                     # R03:收口后不再触碰索引(Engagement.index 懒加载会重开连接)
-                    try:
-                        counts = engagement.index.counts()
-                    except (OSError, RuntimeError, ValueError):
-                        counts = None
-                if counts:
-                    lines.append(
-                        "索引 "
-                        + " · ".join(
-                            f"{name} {counts[name]}"
-                            for name in ("hosts", "ports", "creds", "vulns")
-                        )
-                    )
-        else:
-            lines.append("run 未开始(首条消息为 objective)")
-        lines.append("预算 " + format_budget(app._budget.snapshot(context_tokens=used)))
-        self.narrative.add_notice("info", "\n".join(lines))
+                    counts = app._capture_index_snapshot(engagement)
+                    verification = app._last_verification_summary
+        elif app.engagement is not None:
+            engagement_root = str(app.engagement.paths.root)
+        guard_mode = "scope_guard" if app.config.scope is not None else "target_only"
+        budget_text = format_budget(app._budget.snapshot(context_tokens=used))
+        report = format_status_report(
+            operator=app.operator,
+            backend_label=app.backend_label,
+            snap=self.status_projection.snapshot(),
+            guard_mode=guard_mode,
+            execution_mode=app.config.execution_mode,
+            budget_text=budget_text,
+            context_used=used,
+            context_limit=app._budget.limits.context_tokens,
+            engagement_root=engagement_root,
+            index_counts=counts,
+            verification_summary=verification,
+            has_run=handle is not None,
+        )
+        self.narrative.add_notice("info", report)
 
     # ---------- 侧栏显隐(D3) ----------
 
@@ -1328,7 +1431,7 @@ class MainScreen(Screen):
             self.tui.close_model_card()
 
     def action_pause_toggle(self) -> None:
-        """Ctrl-P:暂停/继续切换(以 loop 当前状态为准)。"""
+        """Ctrl-P:暂停/取消申请/继续切换(以 loop 当前状态为准)。"""
         loop = self.tui.active_loop
         if loop is None:
             self.narrative.add_notice("info", "当前无活动 run")
@@ -1336,9 +1439,15 @@ class MainScreen(Screen):
         if loop.status == "paused":
             loop.resume()
             self.narrative.add_notice("info", "已请求继续")
+        elif loop.pause_requested:
+            loop.resume()
+            self.narrative.add_notice("info", "已取消暂停申请,继续运行")
         else:
             loop.pause()
-            self.narrative.add_notice("info", "已请求暂停(当前 turn 跑完后停住)")
+            self.narrative.add_notice(
+                "info",
+                "已请求暂停(当前 turn 与在途工具继续跑完后停在边界,不会停止工具网络)",
+            )
 
     # ---------- 侧栏轮询(D2/D3) ----------
 
@@ -1357,16 +1466,18 @@ class MainScreen(Screen):
         if handle.sessions is not None:
             try:
                 data = await handle.sessions.session_list()
-                self.sidebar.set_sessions(data.get("sessions", []))
+                entries = data.get("sessions", [])
+                self.sidebar.set_sessions(entries)
+                self.status_projection.apply_sessions_snapshot(entries)
+                self._sync_status_views()
             except (OSError, RuntimeError):
                 pass
         engagement = handle.engagement or app.engagement
         if engagement is not None and not app.runtime_closed:
             # R03:收口后不再触碰索引(Engagement.index 懒加载会重开连接)
-            try:
-                self.sidebar.set_counts(engagement.index.counts())
-            except (OSError, RuntimeError, ValueError):
-                pass
+            counts = app._capture_index_snapshot(engagement)
+            if counts is not None:
+                self.sidebar.set_counts(counts)
         try:
             used = estimate_tokens(handle.loop.messages)
             self.sidebar.set_budget(used, app._budget.limits.context_tokens)
@@ -1422,6 +1533,9 @@ class TuiApp(App[None]):
         self._retired_backends: list[LLMBackend] = []
         self._cached_remote_models: tuple[str, ...] | None = None
         self._launching = False
+        self._last_index_counts: dict[str, int] | None = None
+        self._last_verification_summary: dict[str, dict[str, int]] | None = None
+        self._last_manifest_info: dict[str, Any] | None = None
         self._recent_models: list[str] = []
         initial_model = self._current_model_id()
         if initial_model:
@@ -1491,6 +1605,32 @@ class TuiApp(App[None]):
     def scope_frozen_via_nl(self) -> bool:
         """本会话的 scope 是否经 NL 仪式冻结(/scope 状态机分支依据)。"""
         return self._scope_frozen_via_nl
+
+    def _capture_index_snapshot(
+        self, engagement: Engagement
+    ) -> dict[str, int] | None:
+        """同步采集并缓存当前索引计数与事实/线索分层(仅在收口前调用)。"""
+        try:
+            counts = engagement.index.counts()
+            verification: dict[str, dict[str, int]] = {}
+            for kind in ("vulns", "creds"):
+                tally = {"verified": 0, "unverified": 0, "unknown": 0}
+                offset = 0
+                while True:
+                    page = engagement.index.query(kind, limit=500, offset=offset)
+                    rows = page.get("rows") or []
+                    for row in rows:
+                        status = str(row.get("verification_status") or "unknown")
+                        tally[status if status in tally else "unknown"] += 1
+                    if not page.get("truncated") or not rows:
+                        break
+                    offset += len(rows)
+                verification[kind] = tally
+        except (OSError, RuntimeError, ValueError):
+            return self._last_index_counts
+        self._last_index_counts = counts
+        self._last_verification_summary = verification
+        return counts
 
     # ---------- 屏幕流 ----------
 
@@ -2121,8 +2261,9 @@ class TuiApp(App[None]):
             return
         audit: AuditLog | None = None
         own_audit = False
-        card = ScopeConfirmCard()
+        card: ScopeConfirmCard | None = None
         card_mounted = False
+        overlay_active = False
         guard_released = False  # 冻结落账即提前释放守卫;finally 不再代清
         try:
             if mode == "update":
@@ -2143,6 +2284,19 @@ class TuiApp(App[None]):
                 audit = AuditLog(engagement.paths.audit_jsonl)
                 own_audit = True
 
+            current_sha = None
+            if mode == "update" and self.config.scope is not None:
+                current_sha = (engagement.metadata().get("scope") or {}).get("sha256")
+                if current_sha is None:
+                    current_sha = hashlib.sha256(
+                        render_canonical_rules(self.config.scope.rules).encode("utf-8")
+                    ).hexdigest()
+            guard_banner, guard_posture = build_scope_guard_context(
+                mode=mode,
+                scope=self.config.scope if mode == "update" else None,
+                scope_sha256=current_sha,
+            )
+            card = ScopeConfirmCard(guard_context=guard_banner)
             main.narrative.mount_scope_card(card)
             card_mounted = True
 
@@ -2153,6 +2307,16 @@ class TuiApp(App[None]):
             compilation: ScopeCompilation | None = None
             while True:
                 card.set_compiling()
+                overlay_active = True
+                main.status_projection.apply_confirmation(
+                    ConfirmationOverlay(
+                        active=True,
+                        kind="scope",
+                        stage="compiling",
+                        guard_posture=guard_posture,
+                    )
+                )
+                main._sync_status_views()
                 try:
                     compilation = await compile_scope(
                         text,
@@ -2169,9 +2333,27 @@ class TuiApp(App[None]):
                     )
                     attempts += 1
                     card.update_compilation(compilation, attempts)
+                    main.status_projection.apply_confirmation(
+                        ConfirmationOverlay(
+                            active=True,
+                            kind="scope",
+                            stage="ready",
+                            guard_posture=guard_posture,
+                        )
+                    )
+                    main._sync_status_views()
                 except ScopeCompileError as exc:
                     attempts += 1
                     card.update_error(str(exc), attempts)
+                    main.status_projection.apply_confirmation(
+                        ConfirmationOverlay(
+                            active=True,
+                            kind="scope",
+                            stage="error",
+                            guard_posture=guard_posture,
+                        )
+                    )
+                    main._sync_status_views()
                 except ValueError:
                     # 第二轮对抗审查修复:update 仪式编译在途(含修正重编译)
                     # 期间 run 终态化——_run_to_end 已关闭共享审计句柄,
@@ -2262,6 +2444,10 @@ class TuiApp(App[None]):
             self._ceremony = None
             self._ceremony_action = None
             guard_released = True
+            if overlay_active:
+                overlay_active = False
+                main.status_projection.apply_confirmation(None)
+                main._sync_status_views()
             summary = (
                 f"scope 已确认冻结:{len(compilation.rules)} 条规则 · "
                 f"canonical sha256:{frozen_sha[:12]}"
@@ -2302,7 +2488,11 @@ class TuiApp(App[None]):
                     )
             if mode != "update" and self.run_handle is None:
                 self._release_engagement_lock()
-            if card_mounted:
+            if overlay_active:
+                overlay_active = False
+                main.status_projection.apply_confirmation(None)
+                main._sync_status_views()
+            if card_mounted and card is not None:
                 await card.remove()
             if not guard_released:
                 # 守卫已在冻结落账时提前释放:此处不得代清——卡移除 await
@@ -2346,6 +2536,9 @@ class TuiApp(App[None]):
                 self._release_engagement_lock()
             engagement.close()
             return False
+        self._last_index_counts = None
+        self._last_verification_summary = None
+        self._last_manifest_info = None
         audit: AuditLog | None = None
         try:
             engagement.set_operator(self.operator)
@@ -2408,11 +2601,14 @@ class TuiApp(App[None]):
                 main.narrative.add_notice(
                     "error",
                     f"protected 执行边界创建失败:{exc};未回退 legacy"
-                    f"{remediation};{cleanup_detail}",
+                    f"{remediation};{cleanup_detail}"
+                    " · 可选操作: /tasks 查看任务,或修复边界后重试",
                 )
             else:
                 main.narrative.add_notice(
-                    "error", f"loop 装配失败:{exc!r};{cleanup_detail}"
+                    "error",
+                    f"loop 装配失败:{exc!r};{cleanup_detail}"
+                    " · 可选操作: /tasks 查看已有任务,修复参数后重发",
                 )
             return False
 
@@ -2530,6 +2726,9 @@ class TuiApp(App[None]):
             fatal = repr(exc)
         self._final_result = result
         self._fatal = fatal
+        if self.engagement is not None and not self.runtime_closed:
+            # R03/R16-B:收口关闭 SQLite 前最后采样一次索引计数,供终态恢复面板展示
+            self._capture_index_snapshot(self.engagement)
         # R03 真实 run 终态才收口(结构边界:idle-wake 待命不到这里,不收割):
         # D4 finished 置 closed(与 CLI 对齐;stopped/killed/error 保持 active)→
         # 统一 close_run(收割已在 loop 终态面完成,此处幂等空转 + 关索引/
@@ -2565,6 +2764,11 @@ class TuiApp(App[None]):
             if written is not None and self._main is not None:
                 json_path, md_path, manifest = written
                 chain_ok = manifest["chain"]["verify"]
+                self._last_manifest_info = {
+                    "manifest_name": json_path.name,
+                    "summary_name": md_path.name,
+                    "chain_ok": bool(chain_ok),
+                }
                 self._main.narrative.add_notice(
                     "info",
                     f"结项证据已生成:{json_path.name}(结项页 {md_path.name})· "
