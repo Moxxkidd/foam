@@ -1474,3 +1474,20 @@ WP-13(整合)依赖全部
   - **R16-B（确认与失败呈现）**：[widgets.py](../src/foam/tui/widgets.py) `ScopeConfirmCard` 新增 `#scope-card-context` 横幅，[styles.tcss](../src/foam/tui/styles.tcss) 配置双通道警示样式；`TuiApp._scope_ceremony()` 按 `scope_guard` 热换（明示既有规则条数、短 `sha256` 与旧范围仍在执行直至确认换代）及 `target_only` 首次启用（明示尚未启用参数级硬护栏、确认冻结后生效）叠加 `ConfirmationOverlay` 且保留 `#side-activity` 工具活动可见与实时更新；`MainScreen.on_run_finished_msg` 与装配失败路径使用 `format_failure_recovery_notice` 展示已保全产物（任务目录、`audit.jsonl`、`ENGAGEMENT.md`、`index.sqlite`、`manifest`/`summary` 及链校验）与可执行后续操作（`/status`、`/tasks`、`foam verify`、`foam resume`、`--max-*`）；`MainScreen._sync_status_views()` 增加卸载 `NoMatches` 防护。
   - **测试与验证**：新增 [test_status_projection.py](../tests/test_status_projection.py)（7 项单测与 TUI/loop 集成）；先测红灯基线（`ModuleNotFoundError: No module named 'foam.tui.status_model'`），后执行 3 项失败对照（边界前早显 `paused`、确认卡漏传前态横幅、模型文本覆盖状态）均捕获预期失败并还原；`ruff check .`、`git diff --check` 与 `src/foam/tui/` 品牌串排查全绿；沙盒外全量 `.venv/bin/python -m pytest -q` 通过 **`1046 passed, 41 skipped in 270.48s`**。
 - 下一步：按 [v0.3.0 清单](releases/v0.3.0.md) 既定序列推进 **R17**（发现、证据与复现浏览），完成后开展 **R16-C** 3 位非开发者理解验收；根目录调试 zip 继续排除。
+
+
+## 当前状态（2026-11-30：路线图去重瘦身与 R16–R32 战力重排）
+
+- 用户审阅重复建设、`1+1 ≫ 2` 效能及 `R31` 护栏交互零打扰评估后，批准落地 [路线图与 R16–R32 去重瘦身及战力重排方案](reviews/2026-11-30-roadmap-and-r16-r32-optimization.md)（基线 `0886c3f`；本次仅做纯文档与契约对齐，未改产品代码，未重跑产品 pytest，最新产品实测基线保持 `0886c3f` 的沙盒外 `1046 passed, 41 skipped`）。
+- **核心去重与瘦身定案**：
+  1. **结果消费层合一**：[R18](items/R18.md) 瘦身为 S/M 级（仅做 `AgentLoop.finish` + `/finish` + 终态一键导航，复用 R09 `summary-*.md` 与 `R16-B` 异常恢复提示）；[R17](items/R17.md) 抽出单一只读成果查询底座反向收口 `tasks.py:load_task_result_ro` 的 `LIMIT 100` 查询，原地升级 `TaskResultScreen` 为统一「成果与发现工作台」（供 `/tasks`、运行期 `/findings`、`R18` 终态跳转共用），并在持锁活动会话补受控 operator 确认命令以闭环悬空的 `verified` 状态；[R24](items/R24.md) 锁定单文件零依赖静态 HTML 导出（`R24-B` 本地 HTTP Viewer 移入 [暂缓](releases/deferred.md)）。
+  2. **人工验收解耦**：`R16-C`、`R17-C`、`R19-C` 的真人理解度/查找走查与真实终端中文 IME 测试合并为 **[v0.3.0](releases/v0.3.0.md) 发布前单次集中实机与试用总验收门**，不再逐条阻塞代码分片合入。
+  3. **低 ROI 项收敛**：[R20](items/R20.md) `R20-C` 收窄为 `ENOSPC`/超大输出韧性与万级事件最终复核；[R21](items/R21.md) 补 `ClaudeBackend` 思考流并收敛为 CLI `--fallback-profile`；[R23](items/R23.md) 瘦身为 S 级 `R23-A`（`R23-B` 磁盘缓存与 `R23-C` 批量 `--version` 子进程移入暂缓）。
+- **面向 `1+1 ≫ 2` 的战力补强与波次重排（[v0.4.0](releases/v0.4.0.md) / [路线图 §15](roadmap/2026-09-25-release-roadmap.md)）**：
+  - 新增 **[R31](items/R31.md)**（S 级：`scope_guard` 下 `session_open` 参数级护栏对齐，**严禁检 `session_send`**，默认 `target_only` 零打扰，单写 `session_op(outcome="denied")`）；
+  - 将 **[R22](items/R22.md)**（更新 R29-B 真 Kali 2025.3 可用事实，扩充 SQLMap 向导与现代多工具场景）与 `R31` 前移至 v0.4.0 首位先行，重建真实作战反馈环；
+  - 新增 **[R32](items/R32.md)**（M 级：`ffuf`/`nuclei`/`netexec` 解析扩编 + 上下文压缩 `≤1.5 KiB` 结构化事实锚点）；
+  - 解除死锁拆分 **[R30](items/R30.md)**：`R30-A`（受控源 IP 入站回连白名单）与 `R30-B`（冻结期精确域名→IP 绑定确认）解冻入 v0.4.0，`R30-C`（`CAP_NET_RAW`）继续暂缓。
+- **下一步入口**：
+  - **v0.3.0 立即执行序列**：先推进 **[R18](items/R18.md)**（`R18-A` `AgentLoop.finish` + `/finish` 幂等收尾 → `R18-B` 终态四维状态与跳转 `TaskResultScreen`），随后依次推进 **`R17` → `R19-A/B` → `R20-B/C` → `v0.3.0` 集中真机 IME / 3 人试用总验收**。
+  - **工作区卫生边界**：根目录既有未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 保持不动且继续排除在所有 `git add` 之外。

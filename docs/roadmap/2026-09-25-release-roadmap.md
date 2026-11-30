@@ -4,7 +4,7 @@
 
 配套：[代码与用户体验评估报告](../reviews/2026-09-25-repository-and-ux-assessment.md)。
 
-状态：**版本目标与功能方案仍为建议，未开始产品修复。** 2026-09-26 用户批准开发制度改为「版本 → R 条目 → 按需分片」，按 AGENTS.md §7 执行，不再新增 WP。R01–R27 为稳定需求编号。近期排期见[首个维护版清单](../releases/v0.1.2.md)，R01–R27 开发规格已编写，见[开发文档索引](../items/README.md)；实施前评审对应条目，新增条目使用 [R 模板](../items/TEMPLATE.md)。2026-11-12 当前性注记：R01–R12 已完成、v0.1.3 已发布，本文 §1–§12 为 2026-09-25 时点表述；最新排期调整、新增 R28–R30 与运行状态契约见 §13。
+状态：**版本目标与功能方案仍为建议，未开始产品修复。** 2026-09-26 用户批准开发制度改为「版本 → R 条目 → 按需分片」，按 AGENTS.md §7 执行，不再新增 WP。R01–R27 为稳定需求编号。近期排期见[首个维护版清单](../releases/v0.1.2.md)，R01–R27 开发规格已编写，见[开发文档索引](../items/README.md)；实施前评审对应条目，新增条目使用 [R 模板](../items/TEMPLATE.md)。2026-11-12 当前性注记：R01–R12 已完成、v0.1.3 已发布，本文 §1–§12 为 2026-09-25 时点表述；排期调整、新增 R28–R30 与运行状态契约见 §13。2026-11-30 当前性注记：R01–R15、R20-A、R16-A/B、R28–R29 已完成（v0.2.0 已发布），针对 R16–R32 的去重瘦身与 `1+1 ≫ 2` 战力重排以最新 §15 为准。
 
 ## 1. 目标、约束与取舍
 
@@ -375,3 +375,27 @@ R15 增加 R28，任务列表复用 R13 status；R16-A/B 不再依赖 R15；R18�
 
 - **修订 §11 用户验收任务 #1（第一次启动）**：试用者验收覆盖「默认 Target+Instruction 直入」与「显式 `--scope` / `/scope` 确认」两条路径；不恢复阻塞式呼号迎宾门（呼号维持自动解析并在 `/status`/`/help` 说明审计用途）；所有试用者须能准确区分「未启用参数级硬护栏（Target+Instruction）」与「已冻结 scope 硬护栏」，不得误认授权状态。
 - **R15–R20 契约修订索引**：详见各条目文档 §2.1 与 §7——[R15](../items/R15.md)（`LandingScreen` 协同、`StatusResult` 向上兼容扩展、`--workdir` 精确/父目录参数、公共恢复 preflight）、[R16](../items/R16.md)（`pause_requested`/等待原因投影、双模式 `/scope` 仪式提示、移除正则纠正后基线）、[R17](../items/R17.md)（强制 `open_index_ro()`、无 `severity` 列显式标 `unknown`、补齐只读筛选与 `_relocate` 复用）、[R18](../items/R18.md)（`wait_on_finish=True` 下新增 `AgentLoop.finish()`/`/finish` 正常结束路径）、[R19](../items/R19.md)（不恢复阻塞式呼号门、覆盖 `LandingScreen` 与 `MainScreen` 双输入及 80/110/160 列布局）、[R20](../items/R20.md)（不违背思考明文不落盘红线、R20-A 性能基线锚定 `d13ecbc`）。
+
+## 15. 2026-11-30 路线图去重瘦身与 1+1≫2 战力重排修订（基线 `0886c3f`）
+
+依据 [路线图与 R16–R32 去重瘦身及战力重排评估](../reviews/2026-11-30-roadmap-and-r16-r32-optimization.md)（纯文档修订，不改写 §1–§14 历史时点表述）。截至 `0886c3f`，`R15`、`R20-A` 与 `R16-A/B` 均已落地。为消除跨条目重复建设并对齐 [AGENTS.md](../../AGENTS.md) §1（`1+1 ≫ 2`）核心目标，用户批准执行以下优化定案：
+
+### 15.1 新增与调整条目
+
+| 条目 | 内容与边界 | 版本去向 |
+|---|---|---|
+| [R31](../items/R31.md) | `session_open` 参数级 scope 护栏对齐（S）：仅 `scope_guard` 下校验 `session_open`、**严禁检 `session_send`**、默认 `target_only` 零打扰、单写 `session_op(outcome="denied")` | [v0.4.0](../releases/v0.4.0.md)（首位先行） |
+| [R32](../items/R32.md) | 现代高频工具（`ffuf`/`nuclei`/`netexec`）解析扩编与上下文压缩结构化事实锚定（M，锚点 `≤1.5 KiB` 且口令掩码） | [v0.4.0](../releases/v0.4.0.md) |
+| [R30](../items/R30.md) | 解除死锁拆分：`R30-A`（受控源 IP 入站回连白名单）与 `R30-B`（冻结期精确域名→IP 绑定确认）解冻纳入 v0.4.0；`R30-C`（`CAP_NET_RAW`）保持暂缓 | `R30-A/B` → [v0.4.0](../releases/v0.4.0.md)；`R30-C` → [暂缓](../releases/deferred.md) |
+
+### 15.2 既有条目去重与裁剪摘要
+
+1. **统一结果消费与 `verified` 闭环（[R17](../items/R17.md) / [R18](../items/R18.md) / [R24](../items/R24.md)）**：`R17` 抽出单一只读成果查询底座反向替换 `tasks.py:load_task_result_ro` 的 `LIMIT 100` 查询，原地升级 `TaskResultScreen` 为统一成果与发现工作台（不另建孤立屏幕），并在持锁活动会话提供受控 operator 确认命令闭环 `verified` 状态；`R18` 瘦身为 S/M 级（仅做 `AgentLoop.finish` + `/finish` + 终态一键跳转统一工作台）；`R24` 锁定单文件零依赖静态 HTML 导出（`R24-B` 本地 HTTP Viewer 移入暂缓）。
+2. **解耦人工验收阻塞门（`R16-C` / `R17-C` / `R19-C`）**：各代码与 Textual `pilot` 分片独立合入，将 3 位非开发者理解/查找走查与真实终端中文 IME 验证合并为 **[v0.3.0](../releases/v0.3.0.md) 发布前单次集中实机与试用总验收门**。
+3. **收窄低 ROI 范围（[R20](../items/R20.md) / [R21](../items/R21.md) / [R23](../items/R23.md)）**：`R20-C` 去重聚焦 `ENOSPC`/超大输出韧性与万级事件最终复核；`R21` 吸收 `/model @profile` 与 `probe_connection()`，补齐 `ClaudeBackend` 思考流并收敛为 CLI `--fallback-profile`；`R23` 瘦身为 S 级 `R23-A`（`R23-B` 磁盘缓存与 `R23-C` 批量 `--version` 子进程移入暂缓）。
+
+### 15.3 最新执行序列
+
+- **v0.3.0 剩余序列**：`R18 → R17 → R19-A/B → R20-B/C → v0.3.0 集中真机 IME / 3 人试用总验收门`。
+- **v0.4.0 序列**：`R31 → R22（真 Kali 实弹基线前移） → (R21 ∥ R23-A) → R32 → R30-A/B`。
+- **v0.4.x 按需可选**：`R24-A/C`（单文件脱敏 HTML 导出）。
