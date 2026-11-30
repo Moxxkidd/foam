@@ -176,7 +176,12 @@ from foam.replay import (
     format_timeline,
     read_records,
 )
-from foam.runtime import RunRuntime, cleanup_warning_text, close_run
+from foam.runtime import (
+    RunRuntime,
+    cleanup_warning_text,
+    close_run,
+    merge_cleanup_reports,
+)
 from foam.state.files import (
     Engagement,
     EngagementLock,
@@ -1202,7 +1207,10 @@ async def _drive(
         # R03 统一关闭面:收割→state→engagement→审计最后→后端→放锁;
         # 修复旧 finally 先关审计后收割的倒挂;幂等(装配失败路径由命令层调)
         report = await close_run(runtime, run_id="cli", reason="run 收尾")
-        _report_cleanup_pending(report)
+        merged_cleanup = merge_cleanup_reports(
+            result.cleanup if result is not None else None, report
+        )
+        _report_cleanup_pending(merged_cleanup)
         # R09:终态证据 manifest(close_run 之后,纯读源;不反转退出码)
         _write_terminal_evidence(runtime)
 
@@ -1211,8 +1219,12 @@ async def _drive(
         if result.budget is not None
         else f"tokens 输入 {result.input_tokens} / 输出 {result.output_tokens}"
     )
+    goal_status = "unfinished" if result.status == "stopped" else "unknown"
     print(
-        f"\n[run {result.status}] {result.rounds} 轮\n[budget] {budget_text}",
+        f"\n[run {result.status}] {result.rounds} 轮 · "
+        f"goal_status={goal_status} · "
+        f"cleanup_status={merged_cleanup['cleanup_status']}\n"
+        f"[budget] {budget_text}",
         flush=True,
     )
     if result.error:

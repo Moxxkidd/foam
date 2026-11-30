@@ -421,9 +421,12 @@ class TaskResultScreen(Screen):
 
     BINDINGS = [Binding("escape", "go_back", "返回", show=False)]
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self, root: Path, *, back_label: str = "返回任务列表 [Esc]"
+    ) -> None:
         super().__init__()
         self._root = Path(root)
+        self._back_label = back_label
         self.mounted_event = asyncio.Event()
 
     def compose(self) -> ComposeResult:
@@ -441,7 +444,7 @@ class TaskResultScreen(Screen):
                 yield Static("", id="result-summary", markup=False)
                 yield Static("", id="result-timeline", markup=False)
             with Horizontal(id="result-actions"):
-                yield Button("返回任务列表 [Esc]", id="btn-result-back")
+                yield Button(self._back_label, id="btn-result-back")
 
     def on_mount(self) -> None:
         snap = load_task_result_ro(self._root)

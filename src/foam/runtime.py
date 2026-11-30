@@ -186,6 +186,52 @@ async def _close_run_impl(
     return result
 
 
+def merge_cleanup_reports(
+    *reports: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """合并多次收割/收尾清理报告(保留所有 partial/remaining/errors,R18)。
+
+    一旦任一来源为 ``partial`` 或合并后仍有 ``remaining_resources``/``errors``,
+    结果必为 ``partial``——即使后续幂等 ``aclose()`` 返回 ``ok`` 也不掩盖首次失败。
+    """
+    present = [report for report in reports if report is not None]
+    if not present:
+        return {
+            "cleanup_status": "unknown",
+            "remaining_resources": [],
+            "errors": [],
+        }
+    remaining: list[dict[str, Any]] = []
+    seen_remaining: set[tuple[Any, ...]] = set()
+    errors: list[str] = []
+    seen_errors: set[str] = set()
+    partial_flag = False
+    for report in present:
+        if report.get("cleanup_status") == "partial":
+            partial_flag = True
+        for item in report.get("remaining_resources") or ():
+            key = (
+                item.get("kind"),
+                item.get("job_id"),
+                item.get("session_id"),
+                item.get("pid"),
+            )
+            if key not in seen_remaining:
+                seen_remaining.add(key)
+                remaining.append(dict(item))
+        for err in report.get("errors") or ():
+            err_str = str(err)
+            if err_str and err_str not in seen_errors:
+                seen_errors.add(err_str)
+                errors.append(err_str)
+    status = "partial" if (partial_flag or remaining or errors) else "ok"
+    return {
+        "cleanup_status": status,
+        "remaining_resources": remaining,
+        "errors": errors,
+    }
+
+
 def cleanup_warning_text(result: dict[str, Any]) -> str | None:
     """cleanup_pending 展示面(D2):partial 时给中文警示行,否则 None。
 

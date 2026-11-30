@@ -111,7 +111,12 @@ from foam.guard.network import (
     protected_remediation,
 )
 from foam.guard.scope import Scope, render_canonical_rules, scope_payload
-from foam.runtime import RunRuntime, cleanup_warning_text, close_run
+from foam.runtime import (
+    RunRuntime,
+    cleanup_warning_text,
+    close_run,
+    merge_cleanup_reports,
+)
 from foam.state.files import (
     DEFAULT_ENGAGEMENTS_DIR,
     Engagement,
@@ -157,7 +162,9 @@ from foam.tui.bridge import (
 from foam.tui.status_model import (
     ConfirmationOverlay,
     RunStatusProjection,
+    TerminalSummaryView,
     build_scope_guard_context,
+    build_terminal_summary,
     format_failure_recovery_notice,
     format_status_report,
 )
@@ -172,6 +179,8 @@ from foam.tui.widgets import (
     ScopeConfirmCard,
     SidebarPane,
     StatusBar,
+    TerminalAction,
+    TerminalSummaryBar,
     WelcomeBanner,
     summarize_result,
 )
@@ -201,7 +210,8 @@ _HELP_TEXT = """斜杠命令(输入 / 有补全):
   /tasks    任务列表(新建/恢复/只读查看)
   /pause    暂停 agent(当前 turn 跑完后停住)
   /resume   继续运行
-  /kill     kill switch(二次确认;杀活动 job、写审计)
+  /finish   正常结束当前任务([--grace 秒] [原因];停新派发并出结项摘要)
+  /kill     kill switch(二次确认;紧急杀活动 job、写审计)
   /jobs     列出后台 job
   /sessions 列出 PTY 会话(只读;干预请插话,由 agent 经 session_send 操作)
   /status   run 状态与索引摘要
@@ -211,8 +221,9 @@ _HELP_TEXT = """斜杠命令(输入 / 有补全):
   /target   裸命令=查看目标与指示;/target <t1> [t2...] 设置/更新目标
   /scope    裸命令=查看授权 scope;/scope <描述> 可选启用参数级护栏
 快捷键:
-  Ctrl-X / Ctrl-C  kill(二次确认,Esc 取消)
+  Ctrl-X / Ctrl-C  紧急 kill(二次确认,Esc 取消;可立即抢占 /finish 等待)
   Ctrl-P           暂停/继续切换
+  Ctrl-Q           退出 TUI(若任务仍在跑将触发 kill)
   F2               侧栏显隐(终端 <110 列时自动隐藏)
   Enter            提交;聚焦卡片/思考块时展开/折叠
 普通文本 = 对话/任务或插话(不重置预算)。"""
@@ -429,10 +440,18 @@ def save_operator(home: Path, operator: str) -> None:
 class RunFinishedMsg(Message):
     """run 任务收尾(loop 正常返回;``fatal`` 为自定义 loop 兜底的异常 repr)。"""
 
-    def __init__(self, result: RunResult | None, fatal: str | None) -> None:
+    def __init__(
+        self,
+        result: RunResult | None,
+        fatal: str | None,
+        cleanup_report: dict[str, Any] | None = None,
+        manifest_info: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__()
         self.result = result
         self.fatal = fatal
+        self.cleanup_report = cleanup_report
+        self.manifest_info = manifest_info
 
 
 # ---------------------------------------------------------------------------
@@ -792,6 +811,7 @@ class MainScreen(Screen):
         with Horizontal(id="main"):
             yield NarrativeView()
             yield SidebarPane()
+        yield TerminalSummaryBar()
         yield KillConfirmBar()
         yield InputDock()
 
@@ -852,6 +872,24 @@ class MainScreen(Screen):
     @property
     def killbar(self) -> KillConfirmBar:
         return self.query_one("#killbar", KillConfirmBar)
+
+    @property
+    def terminal_bar(self) -> TerminalSummaryBar:
+        return self.query_one("#terminal-bar", TerminalSummaryBar)
+
+    def show_terminal_summary(self, view: TerminalSummaryView) -> None:
+        if not self.is_mounted:
+            return
+        try:
+            self.terminal_bar.show_summary(view)
+        except NoMatches:
+            pass
+
+    def on_terminal_action(self, msg: TerminalAction) -> None:
+        if msg.action == "result":
+            self.run_worker(self.tui.open_current_result())
+        elif msg.action == "tasks":
+            self.run_worker(self.tui.open_tasks())
 
     # ---------- loop 事件渲染(契约:bridge 消息 → 部件) ----------
 
@@ -974,6 +1012,11 @@ class MainScreen(Screen):
     def on_run_finished_msg(self, msg: RunFinishedMsg) -> None:
         app = self.tui
         engagement_dir = str(app.engagement.paths.root) if app.engagement else ""
+        manifest_info = (
+            msg.manifest_info
+            if msg.manifest_info is not None
+            else app._last_manifest_info
+        )
         if msg.result is not None:
             result = msg.result
             self.status_projection.apply_run_finished(
@@ -1007,12 +1050,21 @@ class MainScreen(Screen):
                     fatal=msg.fatal or "",
                     engagement_dir=engagement_dir,
                     index_counts=app._last_index_counts,
-                    manifest_info=app._last_manifest_info,
+                    manifest_info=manifest_info,
                 )
                 self.narrative.add_notice(
                     "error" if result.status == "error" else "info",
                     recovery,
                 )
+            summary_view = build_terminal_summary(
+                completion_status=result.status,
+                stop_reason=result.stop_reason or "",
+                error=result.error or "",
+                fatal=msg.fatal or "",
+                cleanup_report=msg.cleanup_report or result.cleanup,
+                manifest_info=manifest_info,
+                engagement_dir=engagement_dir,
+            )
         else:
             self.status_projection.apply_run_finished(
                 status="error",
@@ -1025,9 +1077,17 @@ class MainScreen(Screen):
                 fatal=msg.fatal or "",
                 engagement_dir=engagement_dir,
                 index_counts=app._last_index_counts,
-                manifest_info=app._last_manifest_info,
+                manifest_info=manifest_info,
             )
             self.narrative.add_notice("error", recovery)
+            summary_view = build_terminal_summary(
+                completion_status="error",
+                fatal=msg.fatal or "",
+                cleanup_report=msg.cleanup_report,
+                manifest_info=manifest_info,
+                engagement_dir=engagement_dir,
+            )
+        self.show_terminal_summary(summary_view)
         self.input_dock.input_box.placeholder = _PLACEHOLDER_ENDED
         self.run_worker(self.refresh_panels())
 
@@ -1072,6 +1132,10 @@ class MainScreen(Screen):
             else:
                 loop.resume()
                 self.narrative.add_notice("info", "已请求继续")
+        elif command == "/finish":
+            parts = raw.split(maxsplit=1)
+            argument = parts[1].strip() if len(parts) > 1 else ""
+            self._handle_finish_command(argument)
         elif command == "/kill":
             self.action_kill_confirm()
         elif command == "/jobs":
@@ -1139,6 +1203,59 @@ class MainScreen(Screen):
         else:
             self.narrative.add_notice(
                 "error", f"未知命令 {command};/help 查看可用命令"
+            )
+
+    def _handle_finish_command(self, argument: str) -> None:
+        """/finish [--grace 秒] [原因]:正常结束当前 run,保留 Ctrl-X 紧急终止。"""
+        loop = self.tui.active_loop
+        if loop is None:
+            self.narrative.add_notice(
+                "info", "当前无活动 run;可查看终态摘要或 /tasks 打开任务列表"
+            )
+            return
+        if loop.finish_requested:
+            self.narrative.add_notice(
+                "info", "正在正常收尾中(紧急强杀请按 Ctrl-X 两次)"
+            )
+            return
+        grace = 5.0
+        reason_parts: list[str] = []
+        tokens = argument.split()
+        idx = 0
+        try:
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if tok == "--grace":
+                    if idx + 1 >= len(tokens):
+                        raise ValueError("--grace 需要提供非负秒数")
+                    grace = float(tokens[idx + 1])
+                    idx += 2
+                    continue
+                if tok.startswith("--grace="):
+                    grace = float(tok.split("=", 1)[1])
+                    idx += 1
+                    continue
+                reason_parts.append(tok)
+                idx += 1
+            if grace < 0 or grace != grace or grace == float("inf"):
+                raise ValueError("--grace 必须为有限非负秒数")
+            was_waiting = loop.status in ("idle", "paused")
+            accepted = loop.finish(" ".join(reason_parts), grace_seconds=grace)
+        except ValueError as exc:
+            self.narrative.add_notice("error", f"/finish 参数无效:{exc}")
+            return
+        if not accepted:
+            self.narrative.add_notice("info", "当前 run 已进入终态或正在收尾")
+            return
+        if was_waiting:
+            self.narrative.add_notice(
+                "info", "已请求正常结束:当前处于待命/暂停边界,立即收尾…"
+            )
+        else:
+            self.narrative.add_notice(
+                "info",
+                f"已请求正常结束:停止新工具与模型派发,在途动作宽限 {grace:g}s"
+                " 后自动收割(紧急强杀请按 Ctrl-X 两次)",
             )
 
     def _handle_model_command(self, argument: str) -> None:
@@ -1760,6 +1877,26 @@ class TuiApp(App[None]):
             TasksScreen(
                 self.task_discovery_roots(),
                 allow_write_actions=allow_writes,
+            )
+        )
+
+    async def open_current_result(self) -> None:
+        """从主界面一键打开当前 engagement 的 R15/R17 统一只读成果屏。"""
+        from foam.tui.screens.tasks import TaskResultScreen
+
+        if self.engagement is None:
+            if self._main is not None:
+                self._main.narrative.add_notice(
+                    "info", "当前尚无完整任务目录可查看,请用 /tasks 浏览历史任务"
+                )
+            return
+        self.close_model_card()
+        if isinstance(self.screen, TaskResultScreen):
+            return
+        await self.push_screen(
+            TaskResultScreen(
+                self.engagement.paths.root,
+                back_label="返回主界面 [Esc]",
             )
         )
 
@@ -2610,6 +2747,20 @@ class TuiApp(App[None]):
                     f"loop 装配失败:{exc!r};{cleanup_detail}"
                     " · 可选操作: /tasks 查看已有任务,修复参数后重发",
                 )
+            main.show_terminal_summary(
+                build_terminal_summary(
+                    completion_status="assembly_failed",
+                    error=str(exc),
+                    cleanup_report={
+                        "cleanup_status": "partial" if cleanup_errors else "ok",
+                        "remaining_resources": [],
+                        "errors": cleanup_errors,
+                    },
+                    manifest_info={"status": "missing_terminal"},
+                    engagement_dir="",
+                    can_open_result=False,
+                )
+            )
             return False
 
         self.engagement = engagement
@@ -2667,6 +2818,20 @@ class TuiApp(App[None]):
                 self._cleanup_resources(reason="装配失败")
             )
             main.narrative.add_notice("error", f"loop 装配失败:{exc!r}")
+            main.show_terminal_summary(
+                build_terminal_summary(
+                    completion_status="assembly_failed",
+                    fatal=repr(exc),
+                    cleanup_report={
+                        "cleanup_status": "unknown",
+                        "remaining_resources": [],
+                        "errors": [],
+                    },
+                    manifest_info={"status": "missing_terminal"},
+                    engagement_dir="",
+                    can_open_result=False,
+                )
+            )
             return False
         self._run_task = asyncio.create_task(self._run_to_end(handle, objective))
         return True
@@ -2742,54 +2907,93 @@ class TuiApp(App[None]):
                 self.engagement.mark_closed()
             except (OSError, ValueError) as exc:
                 fatal = fatal or f"mark_closed 失败: {exc!r}"
+        close_report: dict[str, Any] | None = None
         if self._runtime is not None:
-            report = await close_run(self._runtime, run_id="tui", reason="run 收尾")
-            warning = cleanup_warning_text(report)
-            if warning and self._main is not None:
-                self._main.narrative.add_notice("error", warning)
+            close_report = await close_run(
+                self._runtime, run_id="tui", reason="run 收尾"
+            )
             self._audit = None
+        merged_cleanup = merge_cleanup_reports(
+            result.cleanup if result is not None else None, close_report
+        )
+        warning = cleanup_warning_text(merged_cleanup)
+        if warning and self._main is not None:
+            self._main.narrative.add_notice("error", warning)
         await self._close_retired_backends()
         # R09:终态证据 manifest(close_run 之后,纯读源;失败只上屏,
         # 不反转 run 结果;无 run_finished 不写、不补造)
+        manifest_info: dict[str, Any] | None = None
         if self.engagement is not None:
             try:
                 written = write_manifest(self.engagement.paths.root)
             except Exception as exc:  # 证据面故障不炸 app、不反转退出码
                 written = None
+                manifest_info = {"status": "error", "error": repr(exc)}
+                self._last_manifest_info = manifest_info
                 if self._main is not None:
                     self._main.narrative.add_notice(
                         "error",
                         f"证据清单生成失败:{exc!r}(run 结果不受影响)",
                     )
-            if written is not None and self._main is not None:
-                json_path, md_path, manifest = written
-                chain_ok = manifest["chain"]["verify"]
-                self._last_manifest_info = {
-                    "manifest_name": json_path.name,
-                    "summary_name": md_path.name,
-                    "chain_ok": bool(chain_ok),
-                }
-                self._main.narrative.add_notice(
-                    "info",
-                    f"结项证据已生成:{json_path.name}(结项页 {md_path.name})· "
-                    f"审计链{'完整' if chain_ok else '**未通过**'} · "
-                    "未外部锚定(本地哈希链仅供篡改检测)",
-                )
+            else:
+                if written is None:
+                    manifest_info = {"status": "missing_terminal"}
+                    self._last_manifest_info = manifest_info
+                elif self._main is not None:
+                    json_path, md_path, manifest = written
+                    chain_ok = manifest["chain"]["verify"]
+                    manifest_info = {
+                        "status": "written",
+                        "manifest_name": json_path.name,
+                        "summary_name": md_path.name,
+                        "chain_ok": bool(chain_ok),
+                    }
+                    self._last_manifest_info = manifest_info
+                    self._main.narrative.add_notice(
+                        "info",
+                        f"结项证据已生成:{json_path.name}(结项页 {md_path.name})· "
+                        f"审计链{'完整' if chain_ok else '**未通过**'} · "
+                        "未外部锚定(本地哈希链仅供篡改检测)",
+                    )
+                else:
+                    json_path, md_path, manifest = written
+                    manifest_info = {
+                        "status": "written",
+                        "manifest_name": json_path.name,
+                        "summary_name": md_path.name,
+                        "chain_ok": bool(manifest["chain"]["verify"]),
+                    }
+                    self._last_manifest_info = manifest_info
         if self._main is not None:
-            self._main.post_message(RunFinishedMsg(result, fatal))
+            self._main.post_message(
+                RunFinishedMsg(
+                    result,
+                    fatal,
+                    cleanup_report=merged_cleanup,
+                    manifest_info=manifest_info,
+                )
+            )
 
     # ---------- 退出 ----------
 
     async def action_quit(self) -> None:
-        """统一退出路径:run 在活动先走 kill switch 清理,再经 close_run 收口。"""
+        """统一退出路径:若已 /finish 优先等其正常收尾;否则走 kill switch 清理。"""
         loop = self.active_loop
         if loop is not None:
-            loop.kill("操作员退出 TUI")
-            if self._run_task is not None:
-                try:
-                    await asyncio.wait_for(self._run_task, timeout=5.0)
-                except (TimeoutError, asyncio.CancelledError):
-                    pass  # 清理超时也照常退出(审计每条已 flush,不丢)
+            if loop.finish_requested:
+                if self._run_task is not None:
+                    try:
+                        await asyncio.wait_for(self._run_task, timeout=5.0)
+                    except (TimeoutError, asyncio.CancelledError):
+                        pass
+                loop = self.active_loop
+            if loop is not None:
+                loop.kill("操作员退出 TUI")
+                if self._run_task is not None:
+                    try:
+                        await asyncio.wait_for(self._run_task, timeout=5.0)
+                    except (TimeoutError, asyncio.CancelledError):
+                        pass  # 清理超时也照常退出(审计每条已 flush,不丢)
         await self._cleanup_resources()
         self.exit(self._exit_code())
 

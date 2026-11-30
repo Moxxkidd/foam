@@ -118,6 +118,8 @@ MAX_CONSECUTIVE_MALFORMED = 3
 _RAW_ARGS_ECHO_LIMIT = 4_000
 #: R06-C:run 收尾排空后台终态消费任务的有界超时(与收割上界同量级)。
 DRAIN_JOB_EXITS_TIMEOUT_SECONDS = 5.0
+#: R18-A:正常结束(/finish)在途动作等待上界(秒);超时后取消在途并统一收割。
+DEFAULT_FINISH_GRACE_SECONDS = 5.0
 
 #: R07:session_op 审计覆盖的会话工具名(WP-05 五工具)。
 SESSION_TOOL_NAMES = frozenset(
@@ -404,6 +406,7 @@ class RunResult:
     error: str | None = None
     budget: dict[str, Any] | None = None
     stop_reason: str | None = None
+    cleanup: dict[str, Any] | None = None
 
 
 class _BudgetStop(Exception):
@@ -515,6 +518,15 @@ class AgentLoop:
         self._pause_requested = False
         self._kill_requested = False
         self._kill_reason = ""
+        self._finish_requested = False
+        self._finish_reason = ""
+        self._finish_grace_seconds = DEFAULT_FINISH_GRACE_SECONDS
+        self._finish_deadline_handle: asyncio.TimerHandle | None = None
+        self._finish_timed_out = False
+        self._closing_entered = False
+        self._terminal_written = False
+        self._terminal_result: RunResult | None = None
+        self._last_summary_text = ""
         # R03 停止派发闸:任何终态路径置位后,_execute_tool 拒绝执行新调用
         # (工具层 aclose 拒绝为兜底;正常流程终态后不会再有调用,此为防线)。
         self._dispatch_stopped = False
@@ -566,6 +578,11 @@ class AgentLoop:
         return self._pause_requested
 
     @property
+    def finish_requested(self) -> bool:
+        """是否已申请正常结束当前 run(停止新派发,宽限内等在途收口)。"""
+        return self._finish_requested
+
+    @property
     def messages(self) -> list[Message]:
         return list(self._messages)
 
@@ -610,14 +627,102 @@ class AgentLoop:
 
     def kill(self, reason: str = "") -> None:
         """kill switch:立即 cancel 当前 turn;清理路径杀活动 job、写审计。"""
-        if self._kill_requested:
+        if (
+            self._kill_requested
+            or self._closing_entered
+            or self._terminal_written
+            or self._status in ("finished", "stopped", "killed", "error", "cancelled")
+        ):
             return
+        self._cancel_finish_timer()
         self._kill_requested = True
         self._kill_reason = reason
         self._wake.set()  # 唤醒 pause 等待,让边界看到 kill
         task = self._run_task
         if task is not None and not task.done():
             task.cancel()
+
+    def finish(
+        self,
+        reason: str = "",
+        grace_seconds: float = DEFAULT_FINISH_GRACE_SECONDS,
+    ) -> bool:
+        """正常结束当前 run(R18-A,幂等):
+
+        - 立即停止新工具/模型派发(``_dispatch_stopped = True``);
+        - 若处于 ``idle`` 待命或 ``paused`` 暂停态,立刻唤醒并在边界收口;
+        - 若当前 turn/工具在途,于 ``grace_seconds`` 上界内等其收口,超时后
+          cancel 当前任务并交由 ``_finish`` 统一收割;
+        - 已终态、已请求结束或已触发 kill 时幂等返回 ``False``。
+        """
+        if grace_seconds < 0:
+            raise ValueError("grace_seconds 不能为负")
+        if (
+            self._terminal_written
+            or self._kill_requested
+            or self._finish_requested
+            or self._status in ("finished", "stopped", "killed", "error", "cancelled")
+        ):
+            return False
+        self._finish_requested = True
+        self._finish_reason = reason.strip()
+        self._finish_grace_seconds = float(grace_seconds)
+        self._dispatch_stopped = True
+        self._pause_requested = False
+        self._emit_activity(
+            "closing",
+            {
+                "target_status": "finished",
+                "mode": "graceful",
+                "reason": self._finish_reason or "操作员请求正常结束",
+                "grace_seconds": self._finish_grace_seconds,
+            },
+        )
+        self._wake.set()
+        task = self._run_task
+        if (
+            task is not None
+            and not task.done()
+            and self._status not in ("idle", "paused")
+        ):
+            ev_loop = asyncio.get_running_loop()
+            if self._finish_grace_seconds <= 0:
+                self._finish_deadline_handle = ev_loop.call_soon(
+                    self._on_finish_grace_timeout
+                )
+            else:
+                self._finish_deadline_handle = ev_loop.call_later(
+                    self._finish_grace_seconds, self._on_finish_grace_timeout
+                )
+        return True
+
+    def _cancel_finish_timer(self) -> None:
+        handle = self._finish_deadline_handle
+        self._finish_deadline_handle = None
+        if handle is not None:
+            handle.cancel()
+
+    def _on_finish_grace_timeout(self) -> None:
+        self._finish_deadline_handle = None
+        if self._kill_requested or self._terminal_written:
+            return
+        self._finish_timed_out = True
+        task = self._run_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _build_finished_result(
+        self, *, summary: str | None = None, error: str | None = None
+    ) -> RunResult:
+        text = self._last_summary_text if summary is None else summary
+        return RunResult(
+            status="finished",
+            summary=text,
+            rounds=self._rounds,
+            input_tokens=self._total_input,
+            output_tokens=self._total_output,
+            error=error,
+        )
 
     def set_backend(self, backend: LLMBackend) -> None:
         """运行期(非终态)原子替换主环后端实例(TUI `/model @profile` 跨后端切换用)。"""
@@ -716,7 +821,17 @@ class AgentLoop:
         except asyncio.CancelledError:
             if self._scope_failure is not None:
                 result = self._finalize_error(self._scope_failure)
-            elif not self._kill_requested:
+            elif self._kill_requested:
+                result = await self._finalize_killed()
+            elif self._finish_requested:
+                timeout_note = (
+                    f"正常结束在途等待超过宽限 {self._finish_grace_seconds:g}s,"
+                    "已中断当前动作并收割资源"
+                    if self._finish_timed_out
+                    else None
+                )
+                result = self._build_finished_result(error=timeout_note)
+            else:
                 # 外部取消(R03):先走统一终态面，再如实重抛。
                 result = RunResult(
                     status="cancelled",
@@ -728,12 +843,15 @@ class AgentLoop:
                 )
                 result = await self._finish(result)
                 raise asyncio.CancelledError from None
-            else:
-                result = await self._finalize_killed()
         except _BudgetStop as exc:
             result = self._finalize_stopped(exc.stop)
         except BackendError as exc:
-            result = self._finalize_error(str(exc))
+            if self._kill_requested:
+                result = await self._finalize_killed()
+            elif self._finish_requested:
+                result = self._build_finished_result()
+            else:
+                result = self._finalize_error(str(exc))
         except Exception as exc:  # 非预期异常:如实记 error,不炸 headless
             result = self._finalize_error(f"主环内部异常: {exc!r}")
         return await self._finish(result)
@@ -749,6 +867,11 @@ class AgentLoop:
         R06-C:收割后、run_finished 前排空后台终态事件消费——审计顺序
         钉死 job_exit* < run_finished;未消费完的事件登记 pending(AC06)。
         """
+        self._cancel_finish_timer()
+        if self._terminal_written and self._terminal_result is not None:
+            return self._terminal_result
+        self._closing_entered = True
+        self._terminal_written = True
         self._dispatch_stopped = True
         self._emit_activity(
             "closing",
@@ -767,7 +890,9 @@ class AgentLoop:
             budget=self._budget.snapshot(
                 context_tokens=estimate_tokens(self._messages)
             ),
+            cleanup=cleanup,
         )
+        self._terminal_result = result
         self._audit.append(
             KIND_RUN_FINISHED,
             {
@@ -799,13 +924,17 @@ class AgentLoop:
     async def _main(self) -> RunResult:
         consecutive_malformed = 0
         while True:
-            # ---- turn 边界:插话 → kill → pause ----
+            # ---- turn 边界:插话 → kill → finish → pause ----
             self._drain_interjections()
             if self._kill_requested:
                 return await self._finalize_killed()
+            if self._finish_requested:
+                return self._build_finished_result()
             await self._pause_if_requested()
             if self._kill_requested:
                 return await self._finalize_killed()
+            if self._finish_requested:
+                return self._build_finished_result()
             self._refresh_engagement_message()
             self._maybe_emit_phase()
             self._maybe_compress()
@@ -813,6 +942,8 @@ class AgentLoop:
             self._raise_budget_stop(context=True)
 
             outcome = await self._llm_round_with_retry()
+            if outcome.text:
+                self._last_summary_text = outcome.text
             if outcome.malformed is None:
                 consecutive_malformed = 0
             else:
@@ -836,24 +967,28 @@ class AgentLoop:
             self._messages.append(
                 Message.assistant(content=outcome.text, tool_calls=tool_calls)
             )
+            if self._kill_requested:
+                return await self._finalize_killed()
+            if self._finish_requested:
+                return self._build_finished_result()
 
             if not tool_calls:
                 if self._wait_on_finish and not self._kill_requested:
                     # WP-09 更正当:终答不收尾,idle 待命等插话续段(run 未
-                    # 结束,不写 run_finished;kill 走既有清理面)。
+                    # 结束,不写 run_finished;kill/finish 走既有收尾面)。
                     await self._idle_wait()
                     if self._kill_requested:
                         return await self._finalize_killed()
+                    if self._finish_requested:
+                        return self._build_finished_result()
                     continue
-                return RunResult(
-                    status="finished",
-                    summary=outcome.text,
-                    rounds=self._rounds,
-                    input_tokens=self._total_input,
-                    output_tokens=self._total_output,
-                )
+                return self._build_finished_result(summary=outcome.text)
 
             for call in tool_calls:
+                if self._kill_requested:
+                    return await self._finalize_killed()
+                if self._finish_requested:
+                    return self._build_finished_result()
                 if call.id == malformed_call_id:
                     content = self._malformed_tool_result(outcome.malformed)
                     self._audit.append(
@@ -879,6 +1014,10 @@ class AgentLoop:
                     self._observer.on_tool_result(call.name, result)
                     content = self._tool_result_content(call, result)
                 self._messages.append(Message.tool_result(call.id, content))
+                if self._kill_requested:
+                    return await self._finalize_killed()
+                if self._finish_requested:
+                    return self._build_finished_result()
 
     # ---------- LLM 一轮(含重试) ----------
 
@@ -909,6 +1048,8 @@ class AgentLoop:
                 {"attempt": attempt, "error": str(error)[:300]},
             )
             self._observer.on_retry(attempt, str(error))
+            if self._kill_requested or self._finish_requested:
+                raise error
             retry_after = getattr(error, "retry_after", None)
             delay = retry_after if retry_after else min(2 ** (attempt - 1), 8)
             await asyncio.sleep(delay)
@@ -1492,26 +1633,46 @@ class AgentLoop:
             self._capability_retry_blocked.clear()
 
     async def _pause_if_requested(self) -> None:
-        if not (self._pause_requested and not self._kill_requested):
+        if not (
+            self._pause_requested
+            and not self._kill_requested
+            and not self._finish_requested
+        ):
             return
         self._set_status("paused")
-        while self._pause_requested and not self._kill_requested:
+        while (
+            self._pause_requested
+            and not self._kill_requested
+            and not self._finish_requested
+        ):
             self._wake.clear()
-            if not (self._pause_requested and not self._kill_requested):
-                break  # 与 resume()/kill() 的竞态:clear 后复查再等待
+            if not (
+                self._pause_requested
+                and not self._kill_requested
+                and not self._finish_requested
+            ):
+                break  # 与 resume()/kill()/finish() 的竞态:clear 后复查再等待
             await self._wake.wait()
-        if not self._kill_requested:
+        if not self._kill_requested and not self._finish_requested:
             self._set_status("running")
 
     async def _idle_wait(self) -> None:
         """wait_on_finish:终答后不收尾,待命等插话(run 未结束,不写 run_finished)。"""
         self._set_status("idle")
-        while not self._interjections and not self._kill_requested:
+        while (
+            not self._interjections
+            and not self._kill_requested
+            and not self._finish_requested
+        ):
             self._wake.clear()
-            if self._interjections or self._kill_requested:
-                break  # 与 interject()/kill() 的竞态:clear 后复查再等待
+            if (
+                self._interjections
+                or self._kill_requested
+                or self._finish_requested
+            ):
+                break  # 与 interject()/kill()/finish() 的竞态:clear 后复查再等待
             await self._wake.wait()
-        if not self._kill_requested:
+        if not self._kill_requested and not self._finish_requested:
             self._set_status("running")
 
     # ---------- 收尾 ----------

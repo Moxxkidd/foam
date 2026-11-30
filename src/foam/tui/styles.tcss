@@ -519,6 +519,42 @@ LandingScreen {
     border: solid #56d4dd;
 }
 
+/* ---------- R18 终态四维摘要与导航条 ---------- */
+
+#terminal-bar {
+    background: #161b22;
+    border-top: solid #30363d;
+    border-bottom: solid #30363d;
+    padding: 0 1;
+    height: auto;
+}
+
+#terminal-bar.ok {
+    border-left: solid #3fb950;
+}
+
+#terminal-bar.warn {
+    border-left: solid #d29922;
+}
+
+#terminal-bar.fail {
+    border-left: solid #f85149;
+}
+
+#terminal-summary-text {
+    color: #e6edf3;
+    height: auto;
+}
+
+#terminal-actions {
+    height: auto;
+    margin-top: 0;
+}
+
+#terminal-actions Button {
+    margin-right: 1;
+}
+
 /* ---------- R15 任务中心与只读结果浏览 ---------- */
 
 TasksScreen, TaskResultScreen {

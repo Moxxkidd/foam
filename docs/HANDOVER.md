@@ -1491,3 +1491,12 @@ WP-13(整合)依赖全部
 - **下一步入口**：
   - **v0.3.0 立即执行序列**：先推进 **[R18](items/R18.md)**（`R18-A` `AgentLoop.finish` + `/finish` 幂等收尾 → `R18-B` 终态四维状态与跳转 `TaskResultScreen`），随后依次推进 **`R17` → `R19-A/B` → `R20-B/C` → `v0.3.0` 集中真机 IME / 3 人试用总验收**。
   - **工作区卫生边界**：根目录既有未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 保持不动且继续排除在所有 `git add` 之外。
+
+
+## 当前状态（2026-11-30：R18 完成）
+
+- 已完成瘦身版 **[R18](items/R18.md)**（`R18-A` + `R18-B` 全部落地，核销 `R18-AC01`–`R18-AC06`）：
+  - **R18-A（`AgentLoop.finish` + `/finish` + 幂等）**：[loop.py](../src/foam/agent/loop.py) 新增 `DEFAULT_FINISH_GRACE_SECONDS = 5.0`、`RunResult.cleanup`、`finish_requested`、`finish(reason, grace_seconds)`，解决 TUI `wait_on_finish=True` 长期只能 `Ctrl-Q`/`kill` 落 `killed` rc=130 的缺口；idle/paused 立即唤醒收口，运行中停新派发并在宽限上界内等待后超时收割；配合 `_closing_entered`/`_terminal_written`/`_terminal_result` 守卫保证与 `kill()`/`_BudgetStop` 并发恒落单条 `run_finished`。新增 [runtime.py](../src/foam/runtime.py) `merge_cleanup_reports` 供 CLI/TUI 合并 loop 收割与 `close_run()` 报告，首次 `partial` 绝不被二次幂等 `ok` 覆盖；CLI [cli.py](../src/foam/cli.py) 终态同步输出 `goal_status` 与 `cleanup_status`。
+  - **R18-B（四维终态摘要与统一导航）**：[status_model.py](../src/foam/tui/status_model.py) 新增 `TerminalSummaryView` / `build_terminal_summary`（同屏呈现 `completion` 并明确 `正常结束 ≠ 达成目标`、`goal_status`、`cleanup_status` 与三态 `evidence_status`）；[widgets.py](../src/foam/tui/widgets.py) 与 [styles.tcss](../src/foam/tui/styles.tcss) 新增 `TerminalSummaryBar`（`#terminal-bar`）及 `/finish` 命令（`SLASH_COMMANDS` 增至 13 项，同步更新 [test_tui.py](../tests/test_tui.py) 候选计数）；[tasks.py](../src/foam/tui/screens/tasks.py) `TaskResultScreen` 增 `back_label` 以承接主屏直达，[app.py](../src/foam/tui/app.py) 接入 `/finish [--grace N] [原因]`、`open_current_result()`、装配失败无 `run_finished` 摘要及 `action_quit` 协同，同时保留 `Ctrl-X`/`Ctrl-C` 随时抢占宽限等待的紧急通道。
+  - **测试与验证**：新增 [test_finish_flow.py](../tests/test_finish_flow.py)（4 项端到端回归，覆盖并发结束、断网/重试脱困、`partial` 清理保留、`Ctrl-X` 抢占、装配失败与写 manifest 异常）；红灯基线与 3 项失败对照均获预期失败后还原，`ruff check .`、`git diff --check` 与品牌串排查全绿；沙盒外全量 `.venv/bin/python -m pytest -q` 通过 **`1050 passed, 41 skipped in 269.39s`**。
+- 下一步入口：按修订序列推进 **[R17](items/R17.md)**（抽统一只读发现底座收口 `load_task_result_ro` + 原地升级 `TaskResultScreen` 工作台 + 持锁会话受控 operator `verified` 确认闭环），随后接 `R19-A/B → R20-B/C → v0.3.0 发布前集中真机 IME / 3 人试用总验收门`；根目录调试 zip 继续排除。

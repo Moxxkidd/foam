@@ -40,6 +40,7 @@ from foam.tui.banner import render_animated_wordmark
 from foam.tui.bridge import tool_call_display
 from foam.tui.status_model import (
     RunViewSnapshot,
+    TerminalSummaryView,
     format_sidebar_activity_lines,
     status_bar_badge,
 )
@@ -1584,6 +1585,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/tasks", "任务列表(新建/恢复/只读查看)"),
     ("/pause", "暂停 agent(turn 边界生效)"),
     ("/resume", "继续运行"),
+    ("/finish", "正常结束当前任务(停派发并出结项摘要)"),
     ("/kill", "kill switch(二次确认)"),
     ("/jobs", "列出后台 job"),
     ("/sessions", "列出 PTY 会话"),
@@ -1746,3 +1748,43 @@ class KillConfirmBar(Static):
             id="killbar",
         )
         self.display = False
+
+
+class TerminalAction(Message):
+    """R18-B 终态摘要条上的只读导航动作(result / tasks)。"""
+
+    def __init__(self, action: str) -> None:
+        super().__init__()
+        self.action = action
+
+
+class TerminalSummaryBar(Vertical):
+    """R18-B 终态四维摘要与统一成果屏导航条(复用 TaskResultScreen 与 /tasks)。"""
+
+    def __init__(self) -> None:
+        super().__init__(id="terminal-bar")
+        self.display = False
+
+    def compose(self):
+        yield Static("", id="terminal-summary-text", markup=False)
+        with Horizontal(id="terminal-actions"):
+            yield Button("查看结项成果", id="btn-terminal-result", variant="primary")
+            yield Button("打开任务列表 (/tasks)", id="btn-terminal-tasks")
+
+    def show_summary(self, view: TerminalSummaryView) -> None:
+        self.set_class(view.tone == "ok", "ok")
+        self.set_class(view.tone == "warn", "warn")
+        self.set_class(view.tone == "fail", "fail")
+        self.query_one("#terminal-summary-text", Static).update(view.text)
+        self.query_one("#btn-terminal-result", Button).disabled = (
+            not view.can_open_result
+        )
+        self.display = True
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        btn_id = event.button.id
+        if btn_id == "btn-terminal-result":
+            self.post_message(TerminalAction("result"))
+        elif btn_id == "btn-terminal-tasks":
+            self.post_message(TerminalAction("tasks"))

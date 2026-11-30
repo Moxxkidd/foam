@@ -329,11 +329,24 @@ class RunStatusProjection:
                 self._run_state = "closing"
             self._waiting_reason = "closing_resources"
             target = str(payload.get("target_status") or "").strip()
-            self._waiting_detail = (
-                f"正在收尾清理资源(目标状态:{target})"
-                if target
-                else "正在收尾清理进程与会话"
-            )
+            mode = str(payload.get("mode") or "").strip()
+            grace = payload.get("grace_seconds")
+            if mode == "graceful":
+                grace_note = (
+                    f"{grace:g}s"
+                    if isinstance(grace, int | float)
+                    else "有限上界"
+                )
+                self._waiting_detail = (
+                    f"正常结束收尾中(已停新派发,在途宽限 {grace_note};"
+                    "立即紧急终止按 Ctrl-X 两次)"
+                )
+            else:
+                self._waiting_detail = (
+                    f"正在收尾清理资源(目标状态:{target})"
+                    if target
+                    else "正在收尾清理进程与会话"
+                )
             self._reason = self._waiting_detail
             return
 
@@ -794,7 +807,10 @@ def format_failure_recovery_notice(
             lines.append(f"  · 结构化索引: index.sqlite ({summary})")
         else:
             lines.append("  · 结构化索引: index.sqlite (未采集或未打开)")
-        if manifest_info is not None:
+        if (
+            manifest_info is not None
+            and manifest_info.get("status", "written") == "written"
+        ):
             chain_state = (
                 "审计链完整" if manifest_info.get("chain_ok") else "审计链未通过校验"
             )
@@ -895,3 +911,117 @@ def format_status_report(
         "来源边界: 模型正文/思考仅代表模型表述与下一步意图,不代表已执行或已验证状态"
     )
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class TerminalSummaryView:
+    """R18-B 终态四维摘要展示模型(同屏分离 completion / goal / cleanup / 证据)。"""
+
+    completion_status: str
+    goal_status: str
+    cleanup_status: str
+    evidence_status: str
+    text: str
+    tone: str  # "ok" | "warn" | "fail"
+    can_open_result: bool
+
+
+def build_terminal_summary(
+    *,
+    completion_status: str,
+    stop_reason: str = "",
+    error: str = "",
+    fatal: str = "",
+    cleanup_report: dict[str, Any] | None = None,
+    manifest_info: dict[str, Any] | None = None,
+    engagement_dir: str = "",
+    can_open_result: bool | None = None,
+) -> TerminalSummaryView:
+    """汇总 R03 cleanup + R09 manifest + R12 goal_status 的紧凑四维终态摘要。"""
+    goal_status = "unfinished" if completion_status == "stopped" else "unknown"
+    completion_label = {
+        "finished": "finished(正常结束 ≠ 达成目标)",
+        "stopped": f"stopped(预算停止 · reason={stop_reason or 'budget'})",
+        "killed": "killed(紧急终止)",
+        "error": "error(运行错误停止)",
+        "cancelled": "cancelled(运行已取消)",
+        "assembly_failed": "assembly_failed(运行未启动 · 装配失败)",
+    }.get(completion_status, completion_status)
+
+    cleanup_state = (
+        str((cleanup_report or {}).get("cleanup_status") or "unknown")
+        if cleanup_report is not None
+        else "unknown"
+    )
+    if cleanup_state == "partial":
+        rem = len((cleanup_report or {}).get("remaining_resources") or ())
+        errs = len((cleanup_report or {}).get("errors") or ())
+        cleanup_label = (
+            f"partial(cleanup_pending · 清理未全部完成:残留{rem}项/异常{errs}条,"
+            "非完整关闭)"
+        )
+    elif cleanup_state == "ok":
+        cleanup_label = "ok(本次收尾未报告残留)"
+    else:
+        cleanup_label = "unknown"
+
+    m_kind = (manifest_info or {}).get("status")
+    if m_kind == "written":
+        chain_ok = bool((manifest_info or {}).get("chain_ok"))
+        chain_label = "审计链完整" if chain_ok else "审计链未通过校验"
+        evidence_label = (
+            f"{manifest_info.get('manifest_name', '?')} / "
+            f"{manifest_info.get('summary_name', '?')} ({chain_label} · 未外部锚定)"
+        )
+    elif m_kind == "error":
+        err_msg = _clip_line(str((manifest_info or {}).get("error") or "未知错误"), 60)
+        evidence_label = f"证据清单生成失败:{err_msg}(不反转执行状态)"
+    elif m_kind == "missing_terminal":
+        evidence_label = "无 run_finished 终态记录(未生成/不补造结项清单)"
+    else:
+        evidence_label = "无终态证据记录(unverified)"
+
+    goal_label = (
+        "unfinished(预算耗尽,目标未完成)"
+        if goal_status == "unfinished"
+        else "unknown(未独立验证达成)"
+    )
+
+    lines = [
+        (
+            f"终态四维摘要 · completion={completion_label} · "
+            f"goal_status={goal_label}"
+        ),
+        f"资源与证据 · cleanup_status={cleanup_label} · evidence={evidence_label}",
+    ]
+    cause = error or fatal
+    if cause:
+        lines.append(f"说明: {_clip_line(cause, 120)}")
+    if engagement_dir:
+        lines.append(f"目录: {engagement_dir}")
+
+    has_error_tone = (
+        completion_status in ("error", "assembly_failed")
+        or cleanup_state == "partial"
+        or m_kind == "error"
+        or (m_kind == "written" and not (manifest_info or {}).get("chain_ok"))
+    )
+    tone = (
+        "fail"
+        if has_error_tone
+        else ("ok" if completion_status == "finished" else "warn")
+    )
+    openable = (
+        bool(engagement_dir) and completion_status != "assembly_failed"
+        if can_open_result is None
+        else can_open_result
+    )
+    return TerminalSummaryView(
+        completion_status=completion_status,
+        goal_status=goal_status,
+        cleanup_status=cleanup_state,
+        evidence_status=evidence_label,
+        text="\n".join(lines),
+        tone=tone,
+        can_open_result=openable,
+    )
