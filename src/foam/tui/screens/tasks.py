@@ -180,11 +180,11 @@ class TasksScreen(Screen):
                 yield Static("", id="tasks-detail", markup=False)
             yield Static("", id="tasks-feedback", markup=False)
             with Horizontal(id="tasks-actions"):
-                yield Button("新建任务 [N]", id="btn-task-new", variant="primary")
-                yield Button("恢复任务 [R]", id="btn-task-resume")
-                yield Button("只读查看结果 [V]", id="btn-task-readonly")
-                yield Button("刷新 [F5]", id="btn-task-refresh")
-                yield Button("返回 [Esc]", id="btn-task-back")
+                yield Button("新建[N]", id="btn-task-new", variant="primary")
+                yield Button("恢复[R]", id="btn-task-resume")
+                yield Button("查看[V]", id="btn-task-readonly")
+                yield Button("刷新[F5]", id="btn-task-refresh")
+                yield Button("返回[Esc]", id="btn-task-back")
 
     def on_mount(self) -> None:
         self._sync_ui_after_scan()
@@ -616,23 +616,31 @@ class TaskResultScreen(Screen):
                 id="result-banner",
                 markup=False,
             )
-            with Horizontal(id="findings-toolbar"):
-                yield Button("[1]发现", id="btn-cat-vulns", classes="compact-btn")
-                yield Button("[2]凭证", id="btn-cat-creds", classes="compact-btn")
-                yield Button("[3]主机", id="btn-cat-hosts", classes="compact-btn")
-                yield Button("[4]Loot", id="btn-cat-loot", classes="compact-btn")
-                yield Input(
-                    value=self._host_filter,
-                    placeholder="目标IP [f]过滤 回车确认",
-                    id="filter-host",
-                )
-                yield Button(
-                    "状态:全部 [s]", id="btn-filter-status", classes="compact-btn"
-                )
-                yield Button(
-                    "来源:全部 [o]", id="btn-filter-source", classes="compact-btn"
-                )
-                yield Button("重置 [x]", id="btn-filter-reset", classes="compact-btn")
+            with Vertical(id="findings-toolbar"):
+                with Horizontal(id="findings-cat-row"):
+                    yield Button("[1]发现", id="btn-cat-vulns", classes="compact-btn")
+                    yield Button("[2]凭证", id="btn-cat-creds", classes="compact-btn")
+                    yield Button("[3]主机", id="btn-cat-hosts", classes="compact-btn")
+                    yield Button("[4]Loot", id="btn-cat-loot", classes="compact-btn")
+                with Horizontal(id="findings-filter-row"):
+                    yield Input(
+                        value=self._host_filter,
+                        placeholder="目标IP [f]过滤 回车确认",
+                        id="filter-host",
+                    )
+                    yield Button(
+                        "状态:全部 [s]",
+                        id="btn-filter-status",
+                        classes="compact-btn",
+                    )
+                    yield Button(
+                        "来源:全部 [o]",
+                        id="btn-filter-source",
+                        classes="compact-btn",
+                    )
+                    yield Button(
+                        "重置 [x]", id="btn-filter-reset", classes="compact-btn"
+                    )
             with Horizontal(id="findings-pager"):
                 yield Button("◀ 上页 [p]", id="btn-page-prev", classes="compact-btn")
                 yield Static("加载中…", id="findings-page-info", markup=False)

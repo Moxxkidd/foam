@@ -7,6 +7,22 @@ Screen {
     color: #e6edf3;
 }
 
+Button:focus, .compact-btn:focus {
+    border: solid #56d4dd;
+    text-style: bold underline;
+}
+
+.compact-btn:focus {
+    border: none;
+    background: #2f81f7;
+    color: #ffffff;
+    text-style: bold underline;
+}
+
+ListView:focus {
+    border: solid #56d4dd;
+}
+
 /* ---------- 迎宾屏 ---------- */
 
 WelcomeScreen {
@@ -97,9 +113,14 @@ LandingScreen {
     padding: 1 2;
 }
 
+#landing-card:focus-within {
+    border: round #56d4dd;
+}
+
 #landing-input-row {
     width: 100%;
-    height: 1;
+    height: auto;
+    min-height: 1;
 }
 
 #landing-prompt-glyph {
@@ -111,7 +132,8 @@ LandingScreen {
 
 #landing-input {
     width: 1fr;
-    height: 1;
+    height: auto;
+    min-height: 1;
     border: none;
     padding: 0;
     background: transparent;
@@ -120,6 +142,13 @@ LandingScreen {
 
 #landing-input:focus {
     border: none;
+}
+
+#landing-draft-hint {
+    width: 100%;
+    height: auto;
+    color: #8b949e;
+    margin-top: 1;
 }
 
 #landing-targets {
@@ -513,10 +542,21 @@ LandingScreen {
 #input {
     border: solid #30363d;
     background: #161b22;
+    padding: 0 1;
+    color: #e6edf3;
+    min-height: 3;
 }
 
 #input:focus {
     border: solid #56d4dd;
+}
+
+#input-hint {
+    height: 1;
+    color: #8b949e;
+    padding: 0 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
 
 /* ---------- R18 终态四维摘要与导航条 ---------- */
@@ -559,7 +599,7 @@ LandingScreen {
 
 TasksScreen, TaskResultScreen {
     background: #0d1117;
-    padding: 1 2;
+    padding: 1 1;
 }
 
 #tasks-shell, #result-shell {
@@ -588,8 +628,8 @@ TasksScreen, TaskResultScreen {
 
 #tasks-list {
     height: 1fr;
-    min-height: 6;
-    max-height: 12;
+    min-height: 5;
+    max-height: 9;
     background: #161b22;
     border: solid #30363d;
 }
@@ -603,7 +643,7 @@ TasksScreen, TaskResultScreen {
 
 #tasks-detail-scroll {
     height: 1fr;
-    min-height: 6;
+    min-height: 4;
     border: solid #30363d;
     background: #090d12;
     padding: 0 1;
@@ -626,13 +666,15 @@ TasksScreen, TaskResultScreen {
     margin-top: 1;
 }
 
-#tasks-actions Button, #result-actions Button {
+#tasks-actions Button, #result-actions Button, #terminal-actions Button, #scope-card-buttons Button {
+    min-width: 8;
+    padding: 0 1;
     margin-right: 1;
 }
 
 #result-scroll {
     height: 1fr;
-    min-height: 6;
+    min-height: 4;
     border: solid #30363d;
     background: #090d12;
     padding: 0 1;
@@ -665,19 +707,29 @@ TasksScreen, TaskResultScreen {
     text-style: bold;
 }
 
-#findings-toolbar, #findings-pager {
+#findings-toolbar {
+    height: auto;
+    margin-bottom: 0;
+}
+
+#findings-cat-row, #findings-filter-row, #findings-pager {
     height: auto;
     margin-bottom: 0;
 }
 
 #filter-host {
-    width: 22;
+    width: 18;
     height: 1;
     border: none;
     background: #161b22;
     color: #e6edf3;
     padding: 0 1;
     margin-right: 1;
+}
+
+#filter-host:focus {
+    background: #1f2937;
+    color: #ffffff;
 }
 
 #findings-page-info {
@@ -689,7 +741,7 @@ TasksScreen, TaskResultScreen {
 
 #findings-workbench {
     height: 2fr;
-    min-height: 12;
+    min-height: 8;
     margin-top: 0;
 }
 

@@ -4569,7 +4569,7 @@ async def test_tui_landing_slash_model_and_picker_propagate_to_main(tmp_path):
         )
 
         # 回车启动主屏,三处模型显示均已是切换后的 picker-model
-        inp = screen.query_one("#landing-input", Input)
+        inp = screen.query_one("#landing-input")
         inp.focus()
         await pilot.press(*"go")
         await pilot.press("enter")

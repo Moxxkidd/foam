@@ -857,7 +857,7 @@ def format_status_report(
     """构造 /status 通知内容:清晰分离执行投影、阶段来源、索引事实与模型表述。"""
     badge, _ = status_bar_badge(snap)
     lines = [
-        f"呼号 {operator} · 后端 {backend_label}",
+        f"呼号 {operator} · 用于审计链与任务元数据归属 · 后端 {backend_label}",
         (
             f"运行态 {snap.run_state}({badge}) · goal_status={snap.goal_status} · "
             f"pause_requested={snap.pause_requested}"

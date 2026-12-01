@@ -174,9 +174,11 @@ from foam.tui.widgets import (
     AnimatedWordmark,
     InputDock,
     KillConfirmBar,
+    LandingPromptInput,
     ModelPickerAction,
     ModelPickerCard,
     NarrativeView,
+    PromptTextArea,
     ScopeCardAction,
     ScopeConfirmCard,
     SidebarPane,
@@ -218,18 +220,25 @@ _HELP_TEXT = """斜杠命令(输入 / 有补全):
   /kill     kill switch(二次确认;紧急杀活动 job、写审计)
   /jobs     列出后台 job
   /sessions 列出 PTY 会话(只读;干预请插话,由 agent 经 session_send 操作)
-  /status   run 状态与索引摘要
+  /status   run 状态、呼号审计用途与索引摘要
   /budget   裸命令=查看总预算;/budget <维度> <N> 显式变更(0=累计不限)
             维度:context / tokens / rounds / wall-time(秒)
   /model    裸命令=打开模型/profile 选择器;/model <id> 或 @<profile> 直接切换
   /target   裸命令=查看目标与指示;/target <t1> [t2...] 设置/更新目标
   /scope    裸命令=查看授权 scope;/scope <描述> 可选启用参数级护栏
-快捷键:
-  Ctrl-X / Ctrl-C  紧急 kill(二次确认,Esc 取消;可立即抢占 /finish 等待)
+输入与导航快捷键:
+  Enter            显式发送;聚焦卡片/思考块时展开/折叠
+  Ctrl+J           插入换行(Shift+Enter/Alt+Enter 同效)
+  粘贴(Paste)      多行/斜杠文本仅入草稿缓冲区,绝不自动发送
+  Esc              依次取消 kill 武装/收起补全/关弹窗/取消草稿/焦点归位
+  Ctrl+R / Ctrl+Z  恢复刚取消的草稿 / 撤销编辑
+  ↑/↓ / Alt+↑↓     浏览会话内输入历史(仅内存保存,不写入共享配置)
+  Tab / Shift+Tab  在输入框、弹窗与按钮间切换焦点
+  Ctrl-X / Ctrl-C  紧急 kill(二次确认,Esc 取消;安全快捷键优先于输入框)
   Ctrl-P           暂停/继续切换
   Ctrl-Q           退出 TUI(若任务仍在跑将触发 kill)
   F2               侧栏显隐(终端 <110 列时自动隐藏)
-  Enter            提交;聚焦卡片/思考块时展开/折叠
+呼号说明: 默认自动解析操作员呼号,仅用于任务元数据与审计链归属(非阻塞门)。
 普通文本 = 对话/任务或插话(不重置预算)。"""
 
 
@@ -535,7 +544,8 @@ class WelcomeScreen(Screen):
                 )
             yield Static(meta_text, id="wm-meta", markup=False)
             yield Static(
-                "仅服务明确授权目标 · 每条命令过 scope 护栏\n全程哈希链审计",
+                "仅服务明确授权目标 · 呼号仅用于任务元数据与审计链归属\n"
+                "每条命令过 scope 护栏 · 全程哈希链审计",
                 id="wm-redline",
             )
             yield Input(
@@ -598,10 +608,10 @@ class LandingScreen(Screen):
             with Vertical(id="landing-card"):
                 with Horizontal(id="landing-input-row"):
                     yield Static("❯", id="landing-prompt-glyph", markup=False)
-                    yield Input(
-                        placeholder="Describe what to test, or name a target...",
-                        id="landing-input",
-                    )
+                    yield LandingPromptInput()
+                draft_hint = Static("", id="landing-draft-hint", markup=False)
+                draft_hint.display = False
+                yield draft_hint
                 yield Static("", id="landing-targets", markup=False)
                 with Horizontal(id="landing-model-row"):
                     yield Static("", id="landing-model")
@@ -625,30 +635,33 @@ class LandingScreen(Screen):
             target_widget.display = False
 
         keys = Text()
-        keys.append("enter", style="bold #e6edf3")
-        keys.append(" launch  ", style="dim")
+        keys.append("Enter", style="bold #e6edf3")
+        keys.append(" 启动 ", style="dim")
+        keys.append("Ctrl+J", style="bold #e6edf3")
+        keys.append(" 换行 ", style="dim")
         keys.append("/tasks", style="bold #e6edf3")
-        keys.append(" recent  ", style="dim")
+        keys.append(" · ", style="dim")
         keys.append("/model", style="bold #e6edf3")
-        keys.append(" switch  ", style="dim")
-        keys.append("ctrl+c", style="bold #e6edf3")
-        keys.append(" quit", style="dim")
+        keys.append(" · ", style="dim")
+        keys.append("Ctrl+C", style="bold #e6edf3")
+        keys.append(" 退出", style="dim")
         self.query_one("#landing-keys", Static).update(keys)
 
         self._render_model_badge()
         self._render_probe_status()
-        self.query_one("#landing-input", Input).focus()
+        self.query_one("#landing-input", LandingPromptInput).focus()
         self.run_worker(self._run_probe(), exclusive=True)
 
     def _render_model_badge(self) -> None:
         model_id = self.tui._current_model_id() or "(default)"
         provider = self.tui.config.backend.provider
-        dot_style = {
-            "verified": "#38bdf8",
-            "error": "#d29922",
-        }.get(self._probe_state, "dim #38bdf8")
+        symbol, dot_style = {
+            "verified": ("✓ ", "#38bdf8"),
+            "error": ("⚠ ", "#d29922"),
+            "unsupported": ("○ ", "dim #8b949e"),
+        }.get(self._probe_state, ("◌ ", "dim #38bdf8"))
         text = Text.assemble(
-            ("● ", dot_style),
+            (symbol, dot_style),
             (model_id, "bold #e6edf3"),
             (" · ", "dim"),
             (provider, "#8b949e"),
@@ -668,25 +681,25 @@ class LandingScreen(Screen):
             }.get(kind, "dim")
             content = Text(msg, style=style)
         elif self._probe_state == "checking":
-            content = Text("Verifying model connection...", style="dim")
+            content = Text("◌ Verifying model connection...", style="dim")
         elif self._probe_state == "verified":
             suffix = (
                 f" ({self._probe_count} models)" if self._probe_count > 0 else ""
             )
             content = Text.assemble(
                 ("Verifying model connection...\n", "dim"),
-                (f"Model connection verified{suffix}", "#38bdf8"),
+                (f"✓ Model connection verified{suffix}", "#38bdf8"),
             )
         elif self._probe_state == "unsupported":
             content = Text.assemble(
                 ("Verifying model connection...\n", "dim"),
-                ("Model endpoint ready (model listing unavailable)", "dim"),
+                ("○ Model endpoint ready (model listing unavailable)", "dim"),
             )
         else:
             detail = f": {self._probe_detail}" if self._probe_detail else ""
             content = Text.assemble(
                 ("Verifying model connection...\n", "dim"),
-                (f"Model connection check failed{detail}", "#d29922"),
+                (f"⚠ Model connection check failed{detail}", "#d29922"),
             )
         try:
             self.query_one("#landing-probe", Static).update(content)
@@ -735,32 +748,57 @@ class LandingScreen(Screen):
             return
         slot.display = False
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id != "landing-input":
+    def _set_landing_draft_hint(self, text: str) -> None:
+        try:
+            hint = self.query_one("#landing-draft-hint", Static)
+        except NoMatches:
             return
-        event.stop()
-        raw = event.value.strip()
-        if raw in ("/tasks", "/recent") or raw.startswith("/tasks "):
-            event.input.value = ""
-            self.action_open_tasks()
-            return
-        if raw == "/model" or raw.startswith("/model "):
-            event.input.value = ""
-            arg = raw[len("/model") :].strip()
-            if not arg:
-                self.tui.open_model_picker()
-            elif arg.startswith("@"):
-                pname = arg[1:].strip()
-                if not pname:
-                    self.show_status(
-                        "error", "用法:/model <模型ID> 或 /model @<profile名>"
-                    )
-                    return
-                self.tui.switch_profile(pname)
-            else:
-                self.tui.switch_model(arg)
-            return
-        event.input.value = ""
+        hint.update(text)
+        hint.display = bool(text)
+
+    def on_prompt_text_area_paste_notice(
+        self, msg: PromptTextArea.PasteNotice
+    ) -> None:
+        msg.stop()
+        self._set_landing_draft_hint(
+            f"已粘贴 {msg.lines} 行 / {msg.chars} 字(未发送)· "
+            "Enter 启动 / Ctrl+J 换行 / Esc 取消"
+        )
+
+    def on_prompt_text_area_draft_state_changed(
+        self, msg: PromptTextArea.DraftStateChanged
+    ) -> None:
+        msg.stop()
+        if msg.kind == "cancelled":
+            self._set_landing_draft_hint("已取消草稿(按 Ctrl+R 或 Ctrl+Z 恢复)")
+        elif msg.kind == "restored":
+            self._set_landing_draft_hint("已恢复取消的草稿(未发送)· Enter 启动")
+
+    def on_prompt_text_area_submitted(
+        self, msg: PromptTextArea.Submitted
+    ) -> None:
+        msg.stop()
+        raw = msg.text.strip()
+        self._set_landing_draft_hint("")
+        if "\n" not in raw:
+            if raw in ("/tasks", "/recent") or raw.startswith("/tasks "):
+                self.action_open_tasks()
+                return
+            if raw == "/model" or raw.startswith("/model "):
+                arg = raw[len("/model") :].strip()
+                if not arg:
+                    self.tui.open_model_picker()
+                elif arg.startswith("@"):
+                    pname = arg[1:].strip()
+                    if not pname:
+                        self.show_status(
+                            "error", "用法:/model <模型ID> 或 /model @<profile名>"
+                        )
+                        return
+                    self.tui.switch_profile(pname)
+                else:
+                    self.tui.switch_model(arg)
+                return
         # 换屏走 worker,避免在消息处理器内直接 switch_screen 死锁。
         self.app.run_worker(self.tui.launch_from_landing(raw))
 
@@ -771,6 +809,13 @@ class LandingScreen(Screen):
     def action_cancel_overlay(self) -> None:
         if self.tui._model_card is not None:
             self.tui.close_model_card()
+            return
+        try:
+            l_box = self.query_one("#landing-input", LandingPromptInput)
+        except NoMatches:
+            return
+        if l_box.cancel_draft() is None:
+            l_box.focus()
 
     def action_open_tasks(self) -> None:
         self.app.run_worker(self.tui.open_tasks())
@@ -1624,12 +1669,26 @@ class MainScreen(Screen):
             self._kill_timer = None
 
     def action_dismiss(self) -> None:
-        """Esc:优先解除 kill 武装,其次关闭模型选择器(补全由输入框先拦)。"""
+        """Esc 统一优先级:kill 武装 → 补全弹层 → 模型卡 → scope 确认卡 →
+        取消草稿 → 焦点归位。
+        """
         if self._kill_armed:
             self._disarm_kill()
             return
+        if self.input_dock.popup_visible:
+            self.input_dock.hide_popup()
+            return
         if self.tui._model_card is not None:
             self.tui.close_model_card()
+            return
+        for card in self.narrative.query(ScopeConfirmCard):
+            card.action_cancel()
+            return
+        box = self.input_dock.input_box
+        if self.focused is box and self.input_dock.cancel_draft():
+            return
+        if self.focused is not box:
+            box.focus()
 
     def action_pause_toggle(self) -> None:
         """Ctrl-P:暂停/取消申请/继续切换(以 loop 当前状态为准)。"""
@@ -2169,7 +2228,7 @@ class TuiApp(App[None]):
         text = text.strip()
         if not text:
             return
-        if text.startswith("/"):
+        if text.startswith("/") and "\n" not in text:
             main.execute_command(text)
             return
         if self.ceremony_running:
@@ -2722,6 +2781,10 @@ class TuiApp(App[None]):
                 main._sync_status_views()
             if card_mounted and card is not None:
                 await card.remove()
+                try:
+                    main.input_dock.input_box.focus()
+                except NoMatches:
+                    pass
             if not guard_released:
                 # 守卫已在冻结落账时提前释放:此处不得代清——卡移除 await
                 # 期间可能已合法启动下一场仪式,代清会误拆新仪式的守卫。
@@ -3313,7 +3376,7 @@ class TuiApp(App[None]):
         if isinstance(self.screen, LandingScreen):
             self.screen.clear_model_card_slot()
             try:
-                self.screen.query_one("#landing-input", Input).focus()
+                self.screen.query_one("#landing-input", LandingPromptInput).focus()
             except NoMatches:
                 return
 

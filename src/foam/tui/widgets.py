@@ -27,12 +27,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from rich.text import Text
+from textual import events
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.events import Click
 from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import Button, Input, Label, ListItem, ListView, Static
+from textual.widgets import Button, Input, Label, ListItem, ListView, Static, TextArea
+from textual.widgets.text_area import Selection
 
 from foam import __app_name__
 from foam.agent.scope_compiler import ScopeCompilation
@@ -1334,6 +1337,8 @@ class ScopeConfirmCard(Vertical):
     - 关闭后由主界面留通知块摘要(仪式 worker 负责)。
     """
 
+    BINDINGS = [Binding("escape", "cancel", "取消", show=False)]
+
     def __init__(self, *, guard_context: str = "") -> None:
         super().__init__(id="scopecard")
         self._guard_context = guard_context
@@ -1472,6 +1477,9 @@ class ScopeConfirmCard(Vertical):
         if event.input.id == "scope-correction":
             self._post_action("correct", event.value)
 
+    def action_cancel(self) -> None:
+        self._post_action("cancel")
+
 
 # ---------------------------------------------------------------------------
 # 模型选择器卡(/model 交互选择与自定义模型 ID 输入)
@@ -1607,15 +1615,245 @@ class CompletionItem(ListItem):
         self.command = command
 
 
-class CommandInput(Input):
-    """底部输入框:补全弹层可见时接管 ↑/↓/Tab/Enter/Esc。"""
+_DEFAULT_INPUT_HINT = (
+    "Enter 发送 · Ctrl+J 换行 · ↑/↓ 历史 · Esc 取消草稿(Ctrl+R 恢复)"
+)
+
+
+def _textarea_bindings_without_safety() -> list[Binding]:
+    """保留 TextArea 编辑键位,移除 ctrl+c/ctrl+x 让安全终止控制面绝对优先。"""
+    cleaned: list[Binding] = []
+    for b in TextArea.BINDINGS:
+        if b.action == "cut":
+            cleaned.append(
+                Binding(
+                    "super+x",
+                    b.action,
+                    b.description,
+                    show=b.show,
+                    key_display=b.key_display,
+                    priority=b.priority,
+                    tooltip=b.tooltip,
+                    id=b.id,
+                    system=b.system,
+                    group=b.group,
+                )
+            )
+        elif b.action == "copy":
+            cleaned.append(
+                Binding(
+                    "super+c",
+                    b.action,
+                    b.description,
+                    show=b.show,
+                    key_display=b.key_display,
+                    priority=b.priority,
+                    tooltip=b.tooltip,
+                    id=b.id,
+                    system=b.system,
+                    group=b.group,
+                )
+            )
+        elif b.key not in ("ctrl+c", "ctrl+x"):
+            cleaned.append(b)
+    cleaned.append(Binding("ctrl+r", "restore_draft", "恢复草稿", show=False))
+    return cleaned
+
+
+class PromptTextArea(TextArea):
+    """共享多行输入底座(R19-A):Enter 提交、Ctrl+J/Shift+Enter 换行、
+    粘贴只插入不提交。
+    """
+
+    BINDINGS = _textarea_bindings_without_safety()
+
+    class Submitted(Message):
+        """显式提交当前缓冲区文本。"""
+
+        def __init__(self, text: str) -> None:
+            super().__init__()
+            self.text = text
+
+    class PasteNotice(Message):
+        """bracketed paste 只入缓冲区不自动发送的通知。"""
+
+        def __init__(self, lines: int, chars: int) -> None:
+            super().__init__()
+            self.lines = lines
+            self.chars = chars
+
+    class DraftStateChanged(Message):
+        """草稿取消/恢复提示状态通知。"""
+
+        def __init__(self, kind: str, text: str = "") -> None:
+            super().__init__()
+            self.kind = kind
+            self.text = text
+
+    def __init__(
+        self,
+        *,
+        id: str,
+        placeholder: str = "",
+        min_rows: int = 1,
+        max_rows: int = 5,
+        border_rows: int = 0,
+        allow_empty_submit: bool = False,
+    ) -> None:
+        super().__init__(
+            text="",
+            soft_wrap=True,
+            tab_behavior="focus",
+            show_cursor=True,
+            show_line_numbers=False,
+            compact=True,
+            highlight_cursor_line=False,
+            placeholder=placeholder,
+            id=id,
+        )
+        self._min_rows = min_rows
+        self._max_rows = max_rows
+        self._border_rows = border_rows
+        self._allow_empty_submit = allow_empty_submit
+        self._cancelled_draft: str | None = None
+        self._last_line_count = 1
+        self._sync_height()
+
+    @property
+    def value(self) -> str:
+        return self.text
+
+    @value.setter
+    def value(self, text: str) -> None:
+        normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+        if self.text != normalized:
+            self.load_text(normalized)
+        self._sync_height()
+        self.action_end()
+
+    @property
+    def cancelled_draft(self) -> str | None:
+        return self._cancelled_draft
+
+    def action_end(self) -> None:
+        self.move_cursor(self.document.end)
+
+    def _sync_height(self) -> None:
+        lines = max(1, int(self.document.line_count))
+        self._last_line_count = lines
+        clamped = max(self._min_rows, min(self._max_rows, lines))
+        self.styles.height = clamped + self._border_rows
+
+    def _submit_now(self) -> None:
+        text = self.text.strip()
+        if not text and not self._allow_empty_submit:
+            return
+        self._cancelled_draft = None
+        if self.text:
+            self.load_text("")
+        self._sync_height()
+        self.post_message(self.Submitted(text))
+
+    def cancel_draft(self) -> str | None:
+        """清空未发送草稿并暂存以便 Ctrl+R / Ctrl+Z 恢复。"""
+        if not self.text:
+            return None
+        draft = self.text
+        self._cancelled_draft = draft
+        self.replace("", (0, 0), self.document.end, maintain_selection_offset=False)
+        self._sync_height()
+        self.post_message(self.DraftStateChanged("cancelled", draft))
+        return draft
+
+    def action_restore_draft(self) -> None:
+        """Ctrl+R: 恢复最近取消的未发送草稿。"""
+        if not self._cancelled_draft:
+            return
+        restored = self._cancelled_draft
+        self.replace(
+            restored, (0, 0), self.document.end, maintain_selection_offset=False
+        )
+        self._sync_height()
+        self.action_end()
+        self.post_message(self.DraftStateChanged("restored", restored))
+
+    def undo(self) -> None:
+        """规避 Textual `_undo_batch` 先刷新滚动条再恢复选区导致的越界。"""
+        if getattr(self.history, "_undo_stack", None):
+            self.selection = Selection.cursor((0, 0))
+        super().undo()
+        self._sync_height()
+
+    def redo(self) -> None:
+        """规避 Textual `_redo_batch` 先刷新滚动条再更新选区导致的越界。"""
+        if getattr(self.history, "_redo_stack", None):
+            self.selection = Selection.cursor((0, 0))
+        super().redo()
+        self._sync_height()
+
+    async def _on_paste(self, event: events.Paste) -> None:
+        """粘贴保护: stop 冒泡防重复粘贴,规范换行后只进缓冲区,绝不自动发送。"""
+        event.stop()
+        event.prevent_default()
+        if self.disabled or self.read_only:
+            return
+        normalized = event.text.replace("\r\n", "\n").replace("\r", "\n")
+        if not normalized:
+            return
+        if result := self._replace_via_keyboard(normalized, *self.selection):
+            self.move_cursor(result.end_location)
+        self._sync_height()
+        self.post_message(
+            self.PasteNotice(normalized.count("\n") + 1, len(normalized))
+        )
+
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key in ("ctrl+j", "shift+enter", "alt+enter"):
+            event.stop()
+            event.prevent_default()
+            self.insert("\n")
+            self._sync_height()
+            return
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            self._submit_now()
+            return
+        await super()._on_key(event)
+        if self.document.line_count != self._last_line_count:
+            self._sync_height()
+
+
+class LandingPromptInput(PromptTextArea):
+    """迎宾首屏主输入框(与主屏共用多行/粘贴保护/草稿取消恢复契约)。"""
 
     def __init__(self) -> None:
-        super().__init__(id="input", placeholder="输入目标或对话开始(/ 查看命令)")
+        super().__init__(
+            id="landing-input",
+            placeholder="Describe what to test, or name a target...",
+            min_rows=1,
+            max_rows=4,
+            border_rows=0,
+            allow_empty_submit=True,
+        )
+
+
+class CommandInput(PromptTextArea):
+    """底部多行输入框:补全接管 ↑/↓/Tab/Enter/Esc;无补全时首/末行 ↑/↓ 翻内存历史。"""
+
+    def __init__(self) -> None:
+        super().__init__(
+            id="input",
+            placeholder="输入目标或对话开始(/ 查看命令;Ctrl+J 换行)",
+            min_rows=1,
+            max_rows=5,
+            border_rows=2,
+            allow_empty_submit=False,
+        )
         #: 由 InputDock 挂载时注入;弹层可见时按键先给弹层。
         self.dock: InputDock | None = None
 
-    async def _on_key(self, event) -> None:
+    async def _on_key(self, event: events.Key) -> None:
         dock = self.dock
         if dock is not None and dock.popup_visible:
             if event.key == "up":
@@ -1632,19 +1870,47 @@ class CommandInput(Input):
                 await super()._on_key(event)
                 return
             event.stop()
+            event.prevent_default()
             return
+
+        if dock is not None and event.key in ("alt+up", "alt+down"):
+            delta = -1 if event.key == "alt+up" else 1
+            if dock.navigate_history(delta):
+                event.stop()
+                event.prevent_default()
+                return
+
+        if dock is not None and event.key == "up" and self.cursor_location[0] == 0:
+            if dock.navigate_history(-1):
+                event.stop()
+                event.prevent_default()
+                return
+
+        if (
+            dock is not None
+            and event.key == "down"
+            and dock.browsing_history
+            and self.cursor_location[0] >= self.document.line_count - 1
+        ):
+            if dock.navigate_history(1):
+                event.stop()
+                event.prevent_default()
+                return
+
         await super()._on_key(event)
 
 
 class InputDock(Vertical):
-    """输入坞:补全弹层(上) + 输入框(下);补全数据源为 SLASH_COMMANDS。
+    """输入坞:补全弹层(上) + 多行输入框(中) + 键位/草稿提示条(下)。
 
-    弹层规则(Q4):值以 ``/`` 开头且不含空格时按前缀过滤展示;Enter 在
-    「已是完整命令」时直接提交,否则接受高亮候选;Esc 收起。
+    - 弹层规则:单行值以 ``/`` 开头且不含空格时按前缀过滤展示;多行不误触发。
+    - 会话历史仅存本实例内存(上限 200 条),绝不写共享 config.json。
     """
 
+    MAX_HISTORY = 200
+
     class Submitted(Message):
-        """操作员提交了一行文本(普通插话/objective 或斜杠命令)。"""
+        """操作员显式提交了文本(单行斜杠命令或普通多行任务/插话)。"""
 
         def __init__(self, text: str) -> None:
             super().__init__()
@@ -1653,10 +1919,15 @@ class InputDock(Vertical):
     def __init__(self) -> None:
         super().__init__(id="inputdock")
         self.popup_visible = False
+        self._history: list[str] = []
+        self._history_index: int | None = None
+        self._history_stash: str = ""
+        self._hint_override: str = ""
 
     def compose(self):
         yield ListView(id="completion")
         yield CommandInput()
+        yield Static(_DEFAULT_INPUT_HINT, id="input-hint", markup=False)
 
     def on_mount(self) -> None:
         popup = self.popup
@@ -1671,18 +1942,95 @@ class InputDock(Vertical):
     def popup(self) -> ListView:
         return self.query_one("#completion", ListView)
 
+    @property
+    def hint_bar(self) -> Static:
+        return self.query_one("#input-hint", Static)
+
+    @property
+    def browsing_history(self) -> bool:
+        return self._history_index is not None
+
     @staticmethod
     def exact_command(value: str) -> bool:
-        """输入是否已是一条完整命令(整串或带参首词命中命令表)。"""
+        """单行输入是否已是一条完整命令(多行带 '/' 不按斜杠命令截胡)。"""
+        if "\n" in value:
+            return False
         head = value.strip().split(maxsplit=1)[0] if value.strip() else ""
         return any(head == command for command, _ in SLASH_COMMANDS)
 
-    async def on_input_changed(self, event: Input.Changed) -> None:
-        value = event.value
+    def _update_hint(self, text: str | None = None) -> None:
+        if text is not None:
+            self._hint_override = text
+        if self._hint_override:
+            display_hint = self._hint_override
+        else:
+            current = self.input_box.text
+            if "\n" in current:
+                line_n = self.input_box.document.line_count
+                display_hint = (
+                    f"多行草稿({line_n} 行,未发送)· Enter 发送 / "
+                    "Ctrl+J 换行 / Esc 取消"
+                )
+            else:
+                display_hint = _DEFAULT_INPUT_HINT
+        try:
+            self.hint_bar.update(display_hint)
+        except NoMatches:
+            return
+
+    def navigate_history(self, delta: int) -> bool:
+        """在会话内存历史间往返(保留未发草稿暂存)。"""
+        if not self._history:
+            return False
+        box = self.input_box
+        if self._history_index is None:
+            if delta >= 0:
+                return False
+            self._history_stash = box.value
+            self._history_index = len(self._history) - 1
+            box.value = self._history[self._history_index]
+            self._update_hint(
+                f"历史 {self._history_index + 1}/{len(self._history)} · ↓ 返回草稿"
+            )
+            return True
+        next_idx = self._history_index + delta
+        if next_idx < 0:
+            self._history_index = 0
+            return True
+        if next_idx >= len(self._history):
+            self._history_index = None
+            box.value = self._history_stash
+            self._hint_override = ""
+            self._update_hint()
+            return True
+        self._history_index = next_idx
+        box.value = self._history[next_idx]
+        self._update_hint(
+            f"历史 {self._history_index + 1}/{len(self._history)} · ↑/↓ 浏览"
+        )
+        return True
+
+    def cancel_draft(self) -> bool:
+        """Esc 取消当前未发送草稿并给出恢复指引。"""
+        cancelled = self.input_box.cancel_draft()
+        if cancelled is None:
+            return False
+        self._history_index = None
+        self._history_stash = ""
+        self.hide_popup()
+        return True
+
+    async def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id != "input":
+            return
+        value = event.text_area.text
+        self._hint_override = ""
+        self._update_hint()
         if (
-            value.startswith("/")
+            "\n" not in value
+            and value.startswith("/")
             and " " not in value.strip()
-            and not self.exact_command(value)  # 已是完整命令:收起,Enter 直接提交
+            and not self.exact_command(value)
         ):
             matches = [
                 (command, description)
@@ -1693,6 +2041,24 @@ class InputDock(Vertical):
                 await self._show_popup(matches)
                 return
         self.hide_popup()
+
+    def on_prompt_text_area_paste_notice(
+        self, msg: PromptTextArea.PasteNotice
+    ) -> None:
+        msg.stop()
+        self._update_hint(
+            f"已粘贴 {msg.lines} 行 / {msg.chars} 字(未发送)· "
+            "Enter 发送 / Ctrl+J 换行 / Esc 取消"
+        )
+
+    def on_prompt_text_area_draft_state_changed(
+        self, msg: PromptTextArea.DraftStateChanged
+    ) -> None:
+        msg.stop()
+        if msg.kind == "cancelled":
+            self._update_hint("已取消草稿(按 Ctrl+R 或 Ctrl+Z 恢复)")
+        elif msg.kind == "restored":
+            self._update_hint("已恢复取消的草稿(未发送)· Enter 发送")
 
     async def _show_popup(self, matches: list[tuple[str, str]]) -> None:
         # clear/extend 返回 AwaitComplete:await 后子节点才真实就位,
@@ -1725,11 +2091,21 @@ class InputDock(Vertical):
             input_box.action_end()
         self.hide_popup()
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
+    def on_prompt_text_area_submitted(
+        self, msg: PromptTextArea.Submitted
+    ) -> None:
+        msg.stop()
         self.hide_popup()
-        text = event.value.strip()
+        text = msg.text.strip()
+        self._history_index = None
+        self._history_stash = ""
+        self._hint_override = ""
+        self._update_hint()
         if text:
-            event.input.value = ""
+            if not self._history or self._history[-1] != text:
+                self._history.append(text)
+                if len(self._history) > self.MAX_HISTORY:
+                    del self._history[0]
             self.post_message(self.Submitted(text))
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:

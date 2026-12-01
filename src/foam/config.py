@@ -47,6 +47,10 @@ CONFIG_FILENAME = "config.json"
 #: profile 白名单键(红线防线):除此之外任何键——尤其任何 key/token/
 #: secret 字样——写时剔除、读时过滤。
 _PROFILE_KEYS = ("backend", "model", "base_url")
+#: 严禁写入共享 config.json 的会话态/历史键(即使调用方误传也一并剔除)。
+_TRANSIENT_CONFIG_KEYS = frozenset(
+    {"history", "input_history", "chat_history", "draft"}
+)
 
 #: .env 键名合法形(与 shell 变量名一致);不符即畸形行,记警告并跳过。
 _KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -160,6 +164,8 @@ def save_config(home: Path, data: dict) -> None:
     path = config_dir / CONFIG_FILENAME
     merged = load_config(home)
     merged.update(data)
+    for transient in _TRANSIENT_CONFIG_KEYS:
+        merged.pop(transient, None)
     path.write_text(
         json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -409,6 +415,8 @@ def put_profile(home: Path, name: str, profile: dict) -> None:
         # fail-closed:解析不出「确定无凭证」的副本即抛,绝不原样落盘。
         cleaned["base_url"] = sanitize_url(cleaned["base_url"])
     config = load_config(home)
+    for transient in _TRANSIENT_CONFIG_KEYS:
+        config.pop(transient, None)
     profiles = config.get("profiles")
     if not isinstance(profiles, dict):
         profiles = {}
