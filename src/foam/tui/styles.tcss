@@ -559,6 +559,24 @@ LandingScreen {
     text-overflow: ellipsis;
 }
 
+/* ---------- R20-B 滚动回查 / 未读计数状态条 ---------- */
+
+#scroll-bar {
+    height: 1;
+    background: #1c2430;
+    color: #56d4dd;
+    text-style: bold;
+    padding: 0 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#scroll-bar:focus {
+    background: #1f2937;
+    color: #ffffff;
+    text-style: bold reverse;
+}
+
 /* ---------- R18 终态四维摘要与导航条 ---------- */
 
 #terminal-bar {

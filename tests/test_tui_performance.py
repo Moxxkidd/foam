@@ -15,9 +15,12 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
+import errno
 import hashlib
 import json
 import math
+import os
 import platform
 import tempfile
 import time
@@ -26,19 +29,33 @@ from pathlib import Path
 from typing import Any
 
 import textual
+from textual.widgets import Static
 
-from foam.agent.backends.base import LLMBackend, Usage
-from foam.guard.audit import KIND_EXEC_REQUEST, AuditLog, verify
-from foam.guard.scope import parse_scope
+from foam.agent.backends.base import LLMBackend, TextDelta, Usage
+from foam.agent.loop import KIND_RUN_FINISHED, KIND_RUN_STARTED
+from foam.evidence import write_manifest
+from foam.guard.audit import (
+    KIND_EXEC_REQUEST,
+    KIND_EXEC_RESULT_META,
+    AuditLog,
+    verify,
+)
+from foam.guard.scope import GuardDecision, parse_scope
 from foam.state.files import Engagement
+from foam.tools.bash import BashTool
+from foam.tools.output import OutputRecorder
 from foam.tui.app import TuiApp, TUIConfig
 from foam.tui.bridge import (
+    ActivityMsg,
     GuardMsg,
     NarrativeMsg,
     PhaseMsg,
+    RetryMsg,
+    StatusMsg,
     ThinkingMsg,
     ToolCallMsg,
     ToolResultMsg,
+    TuiObserver,
 )
 from foam.tui.widgets import (
     NarrativeView,
@@ -465,6 +482,533 @@ async def test_synthetic_10000_event_replay_records_metrics(tmp_path: Path) -> N
     assert metrics["input_latency_p50_ms"] > 0
     assert metrics["input_latency_p95_ms"] > 0
     assert metrics["input_latency_max_ms"] >= metrics["input_latency_p95_ms"]
+
+
+# ---------- R20-B · 滚动防抢拉、独立未读计数、高频刷新合并 ----------
+
+
+class _RecordingPump:
+    """记录 TuiObserver 投递顺序的轻量 MessagePump 替身。"""
+
+    def __init__(self) -> None:
+        self.messages: list[Any] = []
+
+    def post_message(self, message: Any) -> bool:
+        self.messages.append(message)
+        return True
+
+
+async def test_scrollback_not_yanked(tmp_path: Path) -> None:
+    """R20-AC03：上翻后持续输出不拉底；回底清未读且与 F4 开关独立；合并高频刷新。"""
+    from foam.tui.widgets import ScrollStatusBar
+
+    cfg = TUIConfig(
+        scope=parse_scope("127.0.0.0/8\n"),
+        scope_source="synthetic",
+        backend=_BenchmarkBackend(),
+        model_label="fake-bench",
+        engagements_dir=tmp_path / "engagements",
+        config_home=tmp_path / "home",
+        wait_on_finish=False,
+        show_landing=False,
+    )
+    app = TuiApp(cfg)
+    async with app.run_test(headless=True, size=TERMINAL_SIZE) as pilot:
+        await pilot.pause(0.1)
+        main = app._main
+        assert main is not None
+        narrative = main.narrative
+        scroll_bar = main.query_one("#scroll-bar", ScrollStatusBar)
+
+        for i in range(80):
+            narrative.add_notice("info", f"pad-history-line-{i}")
+        await pilot.pause(0.1)
+        assert narrative.max_scroll_y > 10
+
+        # 模拟操作员向上翻看历史，视口停留在顶部附近
+        narrative.scroll_to(y=2, animate=False)
+        await pilot.pause(0.05)
+        assert narrative.user_scrolled_up is True
+        assert narrative.auto_scroll is True
+        saved_y = narrative.scroll_y
+        assert saved_y < narrative.max_scroll_y - 5
+
+        # 持续注入正文、思考、工具卡与通知：绝不强拉到底，且独立累记未读
+        main.on_narrative_msg(NarrativeMsg("stream-while-scrolled-up\n"))
+        main.on_thinking_msg(ThinkingMsg("thinking-while-scrolled-up"))
+        main.on_tool_call_msg(
+            ToolCallMsg("run_command", {"command": "echo stay-up 127.0.0.1"})
+        )
+        main.on_tool_result_msg(
+            ToolResultMsg(
+                "run_command",
+                {
+                    "status": "completed",
+                    "exit_code": 0,
+                    "duration_ms": 4,
+                    "total_bytes": 12,
+                    "output_view": "ok",
+                    "output_path": "outputs/up.log",
+                    "sha256": "b" * 64,
+                },
+            )
+        )
+        narrative.add_notice("info", "notice-while-scrolled-up")
+        await pilot.pause(0.1)
+
+        assert narrative.scroll_y <= saved_y + 1.0
+        assert narrative.scroll_y < narrative.max_scroll_y - 5
+        assert narrative.unread_count >= 3
+        assert scroll_bar.display is True
+        bar_txt = str(scroll_bar.content)
+        assert str(narrative.unread_count) in bar_txt
+        assert any(sym in bar_txt for sym in ("↑", "↓", "⏸"))
+
+        # F4 切换 auto_scroll=False；手动滚底仅清未读，不重开 auto_scroll
+        main.input_dock.input_box.focus()
+        await pilot.press("f4")
+        await pilot.pause(0.05)
+        assert narrative.auto_scroll is False
+
+        narrative.scroll_to(y=narrative.max_scroll_y, animate=False)
+        await pilot.pause(0.05)
+        assert narrative.unread_count == 0
+        assert narrative.user_scrolled_up is False
+        assert narrative.auto_scroll is False
+
+        # auto_scroll 关闭态再次输出，仍保留未读提示且不自动追底
+        for j in range(6):
+            narrative.add_notice("info", f"extra-paused-auto-{j}")
+        await pilot.pause(0.08)
+        assert narrative.auto_scroll is False
+        assert narrative.unread_count >= 6
+        assert scroll_bar.display is True
+
+        # 点击/调用 jump_to_bottom 跳回最底并清未读；再按 F4 恢复自动滚动
+        narrative.jump_to_bottom()
+        await pilot.pause(0.08)
+        assert narrative.unread_count == 0
+        assert narrative.is_vertical_scroll_end
+        await pilot.press("f4")
+        await pilot.pause(0.05)
+        assert narrative.auto_scroll is True
+
+        # 高频刷新合并：连发 45 次非紧急活动事件触发 coalescing，随后安全事件立即直刷
+        draws_before = main._status_sync_draws
+        coalesced_before = main._status_sync_coalesced
+        for i in range(45):
+            main.on_activity_msg(ActivityMsg("model", {"round": i}))
+        await pilot.pause(0.12)
+        assert (main._status_sync_coalesced - coalesced_before) > 0
+        assert (main._status_sync_draws - draws_before) < 40
+
+        # 安全与错误状态必须绕过节流窗立即同步直刷（在节流窗内依然 0 延迟）
+        main.on_activity_msg(ActivityMsg("model", {"round": 999}))
+        main.on_guard_msg(
+            GuardMsg(
+                allowed=False,
+                targets=["198.51.100.99"],
+                violations=["198.51.100.99"],
+                reason="目标越界",
+            )
+        )
+        main.on_status_msg(StatusMsg("paused"))
+        main.on_retry_msg(RetryMsg(1, "backend timeout"))
+
+        assert main.status_projection.snapshot().run_state == "paused"
+        assert main.statusbar.status == "paused"
+        sb_right = str(main.statusbar.query_one("#sb-right", Static).render())
+        assert "已暂停" in sb_right
+        side_act = str(main.sidebar.query_one("#side-activity", Static).render())
+        assert "越界" in side_act or "暂停" in side_act
+
+    # TuiObserver 因果顺序：缓冲的 TextDelta 在收到 Guard/Status 时先 flush
+    pump = _RecordingPump()
+    obs = TuiObserver(pump, coalesce_seconds=0.05)  # type: ignore[arg-type]
+    obs.on_text_delta("alpha-")
+    obs.on_text_delta("beta")
+    obs.on_guard(
+        GuardDecision(
+            command="echo 198.51.100.99",
+            allowed=False,
+            targets=["198.51.100.99"],
+            violations=["198.51.100.99"],
+            reason="blocked",
+        )
+    )
+    obs.on_status("paused")
+    assert [type(m) for m in pump.messages] == [NarrativeMsg, GuardMsg, StatusMsg]
+    assert pump.messages[0].text == "alpha-beta"
+
+
+# ---------- R20-C · 重启找回已落盘成果（复用 R15/R17） ----------
+
+
+async def test_restart_recovers_persisted_artifacts(tmp_path: Path) -> None:
+    """R20-AC04：重启全新 TuiApp 实例经 /tasks 与 TaskResultScreen 找回全部成果。"""
+    from foam.tasks import ResumeRequest, prepare_resume
+    from foam.tui.screens.tasks import TaskResultScreen, TasksScreen
+    from tests.test_tui import enter_main, wait_for
+
+    eng_dir = tmp_path / "engagements"
+    eng_dir.mkdir()
+    scope_file = tmp_path / "scope.txt"
+    scope_file.write_text("192.0.2.0/24\n", encoding="utf-8")
+    eng = Engagement.create(
+        eng_dir,
+        "restart recovery check",
+        engagement_id="20261202-r20-restart",
+        scope_path=scope_file,
+        targets=("192.0.2.50",),
+        guard_mode="scope_guard",
+    )
+    scan_log = eng.paths.outputs / "scan.log"
+    scan_log.write_text("80/tcp open http nginx\n", encoding="utf-8")
+    loot_file = eng.paths.loot / "loot.txt"
+    loot_file.write_text("TESTONLY-PERSISTED-LOOT\n", encoding="utf-8")
+    scan_sha = hashlib.sha256(scan_log.read_bytes()).hexdigest()
+
+    eng.index.add_vuln(
+        "192.0.2.50",
+        "sqli",
+        "TESTONLY Restart Recovery Vuln",
+        confidence="high",
+        source="nuclei",
+        evidence_refs=["outputs/scan.log"],
+        reproduction="curl -i http://192.0.2.50/?id=1",
+    )
+    eng.index.add_cred(
+        "192.0.2.50",
+        "admin",
+        "TESTONLY-SECRET-RESTART-123",
+        source="manual",
+        evidence_refs=["outputs/scan.log"],
+    )
+    eng.index.add_loot(
+        "loot/loot.txt",
+        kind="note",
+        size_bytes=loot_file.stat().st_size,
+        sha256=hashlib.sha256(loot_file.read_bytes()).hexdigest(),
+    )
+    eng.paths.progress_md.write_text("# Target\n192.0.2.50\n", encoding="utf-8")
+
+    audit = AuditLog(eng.paths.audit_jsonl)
+    audit.append(KIND_RUN_STARTED, {"run_id": "run-r20", "objective": "restart"})
+    audit.append(
+        KIND_EXEC_RESULT_META,
+        {
+            "status": "completed",
+            "exit_code": 0,
+            "duration_ms": 9,
+            "total_bytes": scan_log.stat().st_size,
+            "sha256": scan_sha,
+            "output_path": "outputs/scan.log",
+        },
+    )
+    audit.append(KIND_RUN_FINISHED, {"run_id": "run-r20", "status": "finished"})
+    audit.close()
+    root = eng.paths.root
+    eng.close()
+    write_manifest(root)
+
+    # 模拟重启：全新 TuiApp 实例经 /tasks 发现并进入只读工作台核对发现与证据
+    app = TuiApp(
+        TUIConfig(
+            scope=None,
+            scope_source="",
+            backend=_BenchmarkBackend(),
+            model_label="fake-bench",
+            engagements_dir=eng_dir,
+            config_home=tmp_path / "home_new",
+            wait_on_finish=False,
+            show_landing=False,
+        )
+    )
+    async with app.run_test(headless=True, size=TERMINAL_SIZE) as pilot:
+        await enter_main(app, pilot)
+        await pilot.press(*"/tasks")
+        await pilot.press("enter")
+        await wait_for(lambda: isinstance(app.screen, TasksScreen))
+        tasks_scr = app.screen
+        assert isinstance(tasks_scr, TasksScreen)
+        await wait_for(lambda: len(tasks_scr.entries) == 1)
+
+        await pilot.press("v")
+        await wait_for(lambda: isinstance(app.screen, TaskResultScreen))
+        res_scr = app.screen
+        assert isinstance(res_scr, TaskResultScreen)
+        await wait_for(lambda: len(res_scr._current_items) == 1)
+        assert "TESTONLY Restart Recovery Vuln" in res_scr._current_items[0].title
+
+        await pilot.press("e")
+        await wait_for(
+            lambda: "80/tcp open http nginx"
+            in str(res_scr.query_one("#finding-evidence-preview", Static).render())
+        )
+
+    plan = prepare_resume(ResumeRequest(engagement_dir=root))
+    try:
+        assert plan.guard_mode == "scope_guard"
+        assert "192.0.2.50" in plan.targets
+        assert verify(root / "audit.jsonl") is True
+    finally:
+        plan.lock.release()
+        plan.engagement.close()
+
+
+# ---------- R20-C · ENOSPC / 单条超大输出 / 不可读 / 局部重绘异常 ----------
+
+
+async def test_extreme_io_enospc_large_output_unreadable_and_redraw_fault(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """R20-AC05：极端 I/O 与局部重绘故障有清晰提示，绝不崩溃或将成果清空为空白。"""
+    from foam.findings import inspect_evidence_file_ro
+    from foam.tui.screens.tasks import TaskResultScreen
+    from foam.tui.widgets import _CARD_BODY_LIMIT, ToolCard
+    from tests.test_tui import enter_main, notices_containing, wait_for
+
+    # (a) 单条 >1MB 超大单行无换行输出：落盘完整 + 视图与 ToolCard 体均严格有界
+    out_dir = tmp_path / "bash_out"
+    bash = BashTool(out_dir)
+    res_big = await bash.run_command(
+        "python3 -c 'import sys; sys.stdout.write(\"Z\" * (1200 * 1024))'"
+    )
+    assert res_big["status"] == "completed"
+    assert res_big["total_bytes"] == 1200 * 1024
+    assert len(res_big["output_view"]) < 20_000
+    assert Path(res_big["output_path"]).stat().st_size == 1200 * 1024
+
+    # (b1) run_command 启动建 OutputRecorder 遇 ENOSPC：结构化错误而非未捕获异常
+    class _InitEnospcRecorder(OutputRecorder):
+        def __init__(self, *args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("foam.tools.bash.OutputRecorder", _InitEnospcRecorder)
+    res_init_full = await bash.run_command("echo won-not-run")
+    assert res_init_full["status"] == "error"
+    assert res_init_full["error_kind"] == "disk_full"
+    assert "ENOSPC" in res_init_full["error"]
+    monkeypatch.undo()
+
+    # (b2) 运行中写盘遇 ENOSPC：管道排空结束不挂死，提示明确并保留尾部预览
+    real_open = builtins.open
+
+    def enospc_mid_open(file, mode="r", *args, **kwargs):
+        fh = real_open(file, mode, *args, **kwargs)
+        if str(file).endswith("mid.log") or (
+            isinstance(file, str | os.PathLike)
+            and str(file).startswith(str(out_dir))
+            and str(file).endswith(".log")
+            and "wb" in str(mode)
+        ):
+
+            class _MidFail:
+                def __init__(self, raw) -> None:
+                    self._raw = raw
+                    self._n = 0
+
+                def write(self, data: bytes) -> int:
+                    self._n += 1
+                    if self._n >= 1:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return self._raw.write(data)
+
+                def close(self) -> None:
+                    self._raw.close()
+
+            return _MidFail(fh)
+        return fh
+
+    monkeypatch.setattr(builtins, "open", enospc_mid_open)
+    res_mid_full = await bash.run_command("echo tail-preview-on-enospc")
+    monkeypatch.undo()
+    assert res_mid_full["status"] == "completed"
+    assert "ENOSPC" in res_mid_full.get("storage_error", "")
+    assert res_mid_full.get("dropped_bytes", 0) > 0
+    assert "ENOSPC" in res_mid_full["output_view"]
+    assert "tail-preview-on-enospc" in res_mid_full["output_view"]
+
+    # (c1) read_output 文件不可读：返回结构化 file_unreadable
+    def unreadable_open(file, mode="r", *args, **kwargs):
+        if str(file) == res_big["output_path"] and "rb" in str(mode):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", unreadable_open)
+    ro_err = await bash.read_output(res_big["job_id"])
+    monkeypatch.undo()
+    assert ro_err["error_kind"] == "file_unreadable"
+    assert "权限" in ro_err["error"] or "不可读" in ro_err["error"]
+
+    # (c2) 证据文件界内但不可读：inspect_evidence_file_ro 标 unreadable 且不清空列表
+    eng_dir = tmp_path / "eng_unreadable"
+    eng_dir.mkdir()
+    eng = Engagement.create(
+        eng_dir,
+        "unreadable test",
+        engagement_id="20261202-r20-unreadable",
+        targets=("192.0.2.77",),
+    )
+    sec_log = eng.paths.outputs / "locked.log"
+    sec_log.write_text("cannot read me\n", encoding="utf-8")
+    eng.index.add_vuln(
+        "192.0.2.77",
+        "config",
+        "TESTONLY Unreadable Evidence Finding",
+        evidence_refs=["outputs/locked.log"],
+    )
+    root = eng.paths.root
+    eng.close()
+
+    real_os_open = os.open
+
+    def deny_locked_open(path, flags, *args, **kwargs):
+        if Path(path) == sec_log.resolve():
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr("foam.findings.os.open", deny_locked_open)
+    ev = inspect_evidence_file_ro(root, "outputs/locked.log")
+    assert ev.status == "unreadable"
+    assert "不可读" in ev.diagnostic or "权限" in ev.diagnostic
+
+    # TaskResultScreen 预览不可读证据时不清空已有发现列表
+    app_res = TuiApp(
+        TUIConfig(
+            scope=None,
+            scope_source="",
+            backend=_BenchmarkBackend(),
+            model_label="fake-bench",
+            engagements_dir=eng_dir,
+            config_home=tmp_path / "home_res",
+            wait_on_finish=False,
+            show_landing=False,
+        )
+    )
+    async with app_res.run_test(headless=True, size=TERMINAL_SIZE) as pilot:
+        await enter_main(app_res, pilot)
+        await app_res.push_screen(TaskResultScreen(root))
+        await wait_for(lambda: isinstance(app_res.screen, TaskResultScreen))
+        scr = app_res.screen
+        assert isinstance(scr, TaskResultScreen)
+        await wait_for(lambda: len(scr._current_items) == 1)
+        await pilot.press("e")
+        await wait_for(
+            lambda: "unreadable"
+            in str(scr.query_one("#finding-evidence-preview", Static).render())
+        )
+        assert len(scr._current_items) == 1
+    monkeypatch.undo()
+
+    # (b3 + d) write_manifest ENOSPC + 侧栏与 load_older 局部重绘异常不把成果清零为空白
+    class _SingleTurnBackend(LLMBackend):
+        provider = "fake-single"
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        async def aclose(self) -> None:
+            pass
+
+        def chat(self, messages, tools=None):
+            self.n += 1
+
+            async def _stream():
+                yield TextDelta(f"preserved answer turn {self.n}")
+                yield Usage(2, 2)
+
+            return _stream()
+
+    def fail_manifest_enospc(_root):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("foam.tui.app.write_manifest", fail_manifest_enospc)
+    eng_tui_dir = tmp_path / "eng_tui_faults"
+    eng_tui_dir.mkdir()
+    fault_scope = tmp_path / "fault_scope.txt"
+    fault_scope.write_text("127.0.0.0/8\n", encoding="utf-8")
+    app_fault = TuiApp(
+        TUIConfig(
+            scope=parse_scope("127.0.0.0/8\n"),
+            scope_source=str(fault_scope),
+            backend=_SingleTurnBackend(),
+            model_label="fake-bench",
+            engagements_dir=eng_tui_dir,
+            config_home=tmp_path / "home_fault",
+            wait_on_finish=True,
+            show_landing=False,
+        )
+    )
+    async with app_fault.run_test(headless=True, size=TERMINAL_SIZE) as pilot:
+        main = await enter_main(app_fault, pilot)
+        # 注入巨大单条 ToolResultMsg 校验 ToolCard 体严格有界
+        main.on_tool_call_msg(ToolCallMsg("run_command", {"command": "echo big"}))
+        main.on_tool_result_msg(
+            ToolResultMsg(
+                "run_command",
+                {
+                    "status": "completed",
+                    "exit_code": 1,
+                    "duration_ms": 5,
+                    "total_bytes": 2_000_000,
+                    "output_view": "B" * 200_000,
+                    "output_path": "outputs/huge.log",
+                    "sha256": "c" * 64,
+                },
+            )
+        )
+        cards = [w for w in main.narrative.children if isinstance(w, ToolCard)]
+        assert len(cards) == 1
+        assert len(cards[0]._body) <= _CARD_BODY_LIMIT + 100
+
+        # 触发一次 run + /finish 测试 manifest 写盘 ENOSPC 保留盘上文件并上屏告警
+        app_fault.submit_text("check 127.0.0.1")
+        await wait_for(
+            lambda: (
+                app_fault.active_loop is not None
+                and app_fault.active_loop.status == "idle"
+            )
+        )
+        app_fault.submit_text("/finish done")
+        await wait_for(lambda: app_fault._final_result is not None)
+        await wait_for(lambda: notices_containing(main, "ENOSPC") != [])
+        assert app_fault.engagement is not None
+        assert (app_fault.engagement.paths.root / "engagement.json").is_file()
+
+        # 局部重绘异常 1：SidebarPane.set_activity 抛错不炸屏、不擦除既有叙述块
+        count_before_sb_err = len(_managed_dom_widgets(main.narrative))
+        assert count_before_sb_err >= 2
+
+        def boom_sidebar(_snap):
+            raise RuntimeError("boom-sidebar")
+
+        monkeypatch.setattr(main.sidebar, "set_activity", boom_sidebar)
+        main.on_status_msg(StatusMsg("running"))
+        assert len(_managed_dom_widgets(main.narrative)) >= count_before_sb_err
+
+        # 局部重绘异常 2：NarrativeView._build_widget 对单条历史记录抛错不清空已有历史
+        bounded = main.narrative
+        for i in range(215):
+            bounded.add_notice("info", f"archive-keep-{i}")
+        await bounded.flush_pruning()
+        assert bounded.archived_older_count > 0
+        total_before = bounded.total_entry_count
+        orig_build = bounded._build_widget
+
+        target_seq = bounded._entries[max(0, bounded.archived_older_count - 1)].seq
+
+        def fail_first_entry(entry):
+            if entry.seq == target_seq:
+                raise RuntimeError("boom-entry-render")
+            return orig_build(entry)
+
+        monkeypatch.setattr(bounded, "_build_widget", fail_first_entry)
+        loaded = bounded.load_older(5)
+        assert loaded >= 1
+        assert bounded.total_entry_count == total_before
+        assert bounded.render_error_count >= 1
+        assert len(_managed_dom_widgets(bounded)) >= 200
 
 
 def main() -> int:

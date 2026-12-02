@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -176,25 +177,80 @@ def tool_call_display(name: str, arguments: dict[str, Any]) -> str:
     return f"{name} {args}"
 
 
-class TuiObserver(LoopObserver):
-    """把 loop 钩子翻译成 textual 消息,投给目标(主界面)。"""
+DEFAULT_DELTA_COALESCE_SECONDS = 0.016
 
-    def __init__(self, target: MessagePump) -> None:
+
+class TuiObserver(LoopObserver):
+    """把 loop 钩子翻译成 textual 消息,投给目标(主界面)。
+
+    高频文本/思考增量做短窗合并以降低重排开销;所有控制、安全、错误与工具
+    状态事件在投递前先同步 ``flush()`` 已缓冲增量,绝不重排或吞掉控制/安全事件。
+    """
+
+    def __init__(
+        self,
+        target: MessagePump,
+        *,
+        coalesce_seconds: float = DEFAULT_DELTA_COALESCE_SECONDS,
+    ) -> None:
         self._target = target
+        self._coalesce_seconds = max(0.0, float(coalesce_seconds))
+        self._text_buf: list[str] = []
+        self._thinking_buf: list[str] = []
+        self._flush_handle: asyncio.TimerHandle | None = None
+
+    def flush(self) -> None:
+        """同步冲刷缓冲中的正文/思考增量,保证严格因果顺序。"""
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+        if self._thinking_buf:
+            text = "".join(self._thinking_buf)
+            self._thinking_buf.clear()
+            self._target.post_message(ThinkingMsg(text))
+        if self._text_buf:
+            text = "".join(self._text_buf)
+            self._text_buf.clear()
+            self._target.post_message(NarrativeMsg(text))
+
+    def _schedule_flush(self) -> None:
+        if self._coalesce_seconds <= 0:
+            self.flush()
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.flush()
+            return
+        if self._flush_handle is None:
+            self._flush_handle = loop.call_later(self._coalesce_seconds, self.flush)
 
     def on_status(self, status: str) -> None:
+        self.flush()
         self._target.post_message(StatusMsg(status))
 
     def on_text_delta(self, text: str) -> None:
-        self._target.post_message(NarrativeMsg(text))
+        if not text:
+            return
+        if self._thinking_buf:
+            self.flush()
+        self._text_buf.append(text)
+        self._schedule_flush()
 
     def on_reasoning_delta(self, text: str) -> None:
-        self._target.post_message(ThinkingMsg(text))
+        if not text:
+            return
+        if self._text_buf:
+            self.flush()
+        self._thinking_buf.append(text)
+        self._schedule_flush()
 
     def on_tool_call(self, call: ToolCall) -> None:
+        self.flush()
         self._target.post_message(ToolCallMsg(call.name, dict(call.arguments)))
 
     def on_guard(self, decision: GuardDecision) -> None:
+        self.flush()
         self._target.post_message(
             GuardMsg(
                 allowed=decision.allowed,
@@ -205,25 +261,33 @@ class TuiObserver(LoopObserver):
         )
 
     def on_tool_result(self, name: str, result: dict[str, Any]) -> None:
+        self.flush()
         self._target.post_message(ToolResultMsg(name, result))
 
     def on_job_exit(self, event: JobExitEvent) -> None:
+        self.flush()
         self._target.post_message(JobExitMsg(event))
 
     def on_correction(self, reason: str) -> None:
+        self.flush()
         self._target.post_message(CorrectionMsg(reason))
 
     def on_retry(self, attempt: int, error: str) -> None:
+        self.flush()
         self._target.post_message(RetryMsg(attempt, error))
 
     def on_compressed(self, info: dict[str, Any]) -> None:
+        self.flush()
         self._target.post_message(CompressedMsg(info))
 
     def on_phase(self, phase: str) -> None:
+        self.flush()
         self._target.post_message(PhaseMsg(phase))
 
     def on_pause_requested(self, requested: bool, reason: str = "") -> None:
+        self.flush()
         self._target.post_message(PauseRequestedMsg(requested, reason))
 
     def on_activity(self, kind: str, detail: dict[str, Any]) -> None:
+        self.flush()
         self._target.post_message(ActivityMsg(kind, dict(detail)))

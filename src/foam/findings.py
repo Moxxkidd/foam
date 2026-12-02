@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ from foam.guard.audit import (
     KIND_SESSION_OP,
 )
 from foam.replay import chain_errors, format_record, read_records
+from foam.tools.output import format_io_error
 from foam.tools.state import mask_secret
 
 FINDING_CATEGORIES = ("vulns", "creds", "hosts", "loot")
@@ -822,11 +824,18 @@ def inspect_evidence_file_ro(
             diagnostic=f"证据文件缺失(盘上不存在):{rel_path}",
         )
     except OSError as exc:
+        if getattr(exc, "errno", None) == errno.ELOOP:
+            return EvidencePreview(
+                ref=raw_ref,
+                status="outside_engagement",
+                rel_path=rel_path,
+                diagnostic=f"已拒绝打开符号链接证据路径 {rel_path}:{exc}",
+            )
         return EvidencePreview(
             ref=raw_ref,
-            status="outside_engagement",
+            status="unreadable",
             rel_path=rel_path,
-            diagnostic=f"已拒绝打开不可信或不可读证据路径 {rel_path}:{exc}",
+            diagnostic=format_io_error("只读打开证据文件", exc, path=rel_path),
         )
 
     digest = hashlib.sha256()
@@ -859,23 +868,33 @@ def inspect_evidence_file_ro(
                 rel_path=rel_path,
                 diagnostic=f"已拒绝读取在校验与打开之间被替换的文件:{rel_path}",
             )
-        while True:
-            buf = os.read(fd, 65_536)
-            if not buf:
-                break
-            digest.update(buf)
-            total_read += len(buf)
-            if preview_len < max_bytes:
-                take = max_bytes - preview_len
-                if len(buf) > take:
-                    chunks.append(buf[:take])
-                    preview_len += take
-                    truncated = True
+        try:
+            while True:
+                buf = os.read(fd, 65_536)
+                if not buf:
+                    break
+                digest.update(buf)
+                total_read += len(buf)
+                if preview_len < max_bytes:
+                    take = max_bytes - preview_len
+                    if len(buf) > take:
+                        chunks.append(buf[:take])
+                        preview_len += take
+                        truncated = True
+                    else:
+                        chunks.append(buf)
+                        preview_len += len(buf)
                 else:
-                    chunks.append(buf)
-                    preview_len += len(buf)
-            else:
-                truncated = True
+                    truncated = True
+        except OSError as exc:
+            return EvidencePreview(
+                ref=raw_ref,
+                status="unreadable",
+                rel_path=rel_path,
+                diagnostic=format_io_error(
+                    "读取证据文件内容", exc, path=rel_path
+                ),
+            )
     finally:
         os.close(fd)
 

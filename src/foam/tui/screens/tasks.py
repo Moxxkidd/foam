@@ -845,21 +845,30 @@ class TaskResultScreen(Screen):
             feedback_box.update("")
             return
         summary = self._current_items[index]
-        detail = get_finding_detail_ro(
-            self._root,
-            summary.record_id,
-            audit_records=self._audit_records,
-            expected_hashes=self._expected_hashes,
-        )
-        self._current_detail = detail
-        self._evidence_index = 0
-        detail_box.update(_format_finding_detail(detail, summary))
-        preview_box.update(
-            "按 e 预览首条证据 / 按 v 轮换证据 / 按 c 复制只读纯引用"
-            if summary.evidence_refs
-            else "当前条目无证据路径引用;按 c 可生成纯引用。"
-        )
-        feedback_box.update("")
+        try:
+            detail = get_finding_detail_ro(
+                self._root,
+                summary.record_id,
+                audit_records=self._audit_records,
+                expected_hashes=self._expected_hashes,
+            )
+            self._current_detail = detail
+            self._evidence_index = 0
+            detail_box.update(_format_finding_detail(detail, summary))
+            preview_box.update(
+                "按 e 预览首条证据 / 按 v 轮换证据 / 按 c 复制只读纯引用"
+                if summary.evidence_refs
+                else "当前条目无证据路径引用;按 c 可生成纯引用。"
+            )
+            feedback_box.update("")
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("渲染发现详情失败: %s", exc)
+            self._current_detail = None
+            detail_box.update(
+                f"发现详情渲染异常(已保留左侧发现列表，未丢失记录): {exc}"
+            )
+            preview_box.update("")
+            feedback_box.update("详情局部降级: 可切换其他条目或返回列表")
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         if event.list_view.id != "findings-list" or self._reloading_list:
@@ -985,11 +994,20 @@ class TaskResultScreen(Screen):
         if detail is None:
             return
         try:
-            self.query_one("#finding-evidence-preview", Static).update(
-                _format_evidence_preview(detail.evidence_previews, self._evidence_index)
+            preview = _format_evidence_preview(
+                detail.evidence_previews, self._evidence_index
             )
+            self.query_one("#finding-evidence-preview", Static).update(preview)
         except NoMatches:
             return
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("预览证据局部失败: %s", exc)
+            try:
+                self.query_one("#finding-feedback", Static).update(
+                    f"证据预览降级(已保留发现列表): {exc}"
+                )
+            except NoMatches:
+                pass
 
     def action_next_evidence(self) -> None:
         if isinstance(self.focused, Input):
@@ -1002,11 +1020,20 @@ class TaskResultScreen(Screen):
                 detail.evidence_previews
             )
         try:
-            self.query_one("#finding-evidence-preview", Static).update(
-                _format_evidence_preview(detail.evidence_previews, self._evidence_index)
+            preview = _format_evidence_preview(
+                detail.evidence_previews, self._evidence_index
             )
+            self.query_one("#finding-evidence-preview", Static).update(preview)
         except NoMatches:
             return
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("切换证据预览局部失败: %s", exc)
+            try:
+                self.query_one("#finding-feedback", Static).update(
+                    f"切换证据失败(已保留列表): {exc}"
+                )
+            except NoMatches:
+                pass
 
     def action_copy_reference(self) -> None:
         if isinstance(self.focused, Input):

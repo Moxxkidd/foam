@@ -12,6 +12,7 @@ PTY(WP-05)、不定义 engagement 目录布局(WP-06;输出目录由调用方注
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import signal
 import time
@@ -26,6 +27,7 @@ from .execution import ExecutionPaused, ToolExecutor, wait_for_exit
 from .output import (
     OutputManifest,
     OutputRecorder,
+    format_io_error,
     read_page,
     render_full,
     render_truncated,
@@ -306,12 +308,26 @@ class BashTool:
         job_id = uuid.uuid4().hex[:12]
         try:
             async with self.executor.generation() as epoch:
-                recorder = OutputRecorder(
-                    self.output_dir,
-                    job_id,
-                    ring_buffer_bytes=self._ring_bytes,
-                    split=True,
-                )
+                try:
+                    recorder = OutputRecorder(
+                        self.output_dir,
+                        job_id,
+                        ring_buffer_bytes=self._ring_bytes,
+                        split=True,
+                    )
+                except OSError as exc:
+                    is_disk_full = getattr(exc, "errno", None) in (
+                        errno.ENOSPC,
+                        getattr(errno, "EDQUOT", None),
+                    )
+                    return {
+                        "job_id": None,
+                        "status": "error",
+                        "error_kind": "disk_full" if is_disk_full else "io_error",
+                        "error": format_io_error(
+                            "创建工具输出文件", exc, path=self.output_dir
+                        ),
+                    }
                 try:
                     proc = await self.executor.spawn(
                         ["bash", "-c", command],
@@ -389,6 +405,15 @@ class BashTool:
             page = read_page(job.recorder.combined_path, offset, limit)
         except ValueError as exc:
             return {"error": str(exc), "job_id": job_id}
+        except OSError as exc:
+            return {
+                "error": format_io_error(
+                    "分页读取输出文件", exc, path=job.recorder.combined_path
+                ),
+                "error_kind": "file_unreadable",
+                "job_id": job_id,
+                "output_path": str(job.recorder.combined_path),
+            }
         return {
             "job_id": job_id,
             "status": job.status,
@@ -650,6 +675,13 @@ class BashTool:
         job.ended_mono = time.monotonic()
         job.duration_ms = round((job.ended_mono - job.started_mono) * 1000)
         job.manifest = job.recorder.finalize()
+        if job.manifest.storage_error:
+            note = (
+                f"{job.manifest.storage_error} "
+                f"(已落盘 {job.manifest.total_bytes} 字节 / "
+                f"未落盘 {job.manifest.dropped_bytes} 字节)"
+            )
+            job.error = f"{job.error};{note}" if job.error else note
         job.output_view = self._render_view(job)
         job.recorder.release_ring()  # 完结 job 释放 ring:内存只随活动 job 数增长
         self._emit_job_exit(job)  # R06:finalize 之后、done 置位之前
@@ -689,17 +721,42 @@ class BashTool:
     def _render_view(self, job: _Job) -> str:
         manifest = job.manifest
         span = split_budget(manifest.total_bytes, job.budget_bytes)
+        disk_err_note = ""
+        if manifest.storage_error:
+            disk_err_note = (
+                f"\n[存储异常告警] {manifest.storage_error};"
+                f"已落盘 {manifest.total_bytes} 字节,"
+                f"未落盘 {manifest.dropped_bytes} 字节(以下为尾部内存预览)"
+            )
         if span is None:
-            return render_full(manifest.output_path.read_bytes())
+            try:
+                persisted = render_full(manifest.output_path.read_bytes())
+            except OSError as exc:
+                fallback = render_full(job.recorder.tail(job.budget_bytes))
+                err = format_io_error("回读完整输出", exc, path=manifest.output_path)
+                return (fallback + "\n" if fallback else "") + f"[读取降级] {err}"
+            if manifest.storage_error:
+                ring_tail = render_full(job.recorder.tail(job.budget_bytes))
+                if manifest.total_bytes == 0 and ring_tail:
+                    return ring_tail + disk_err_note
+                if ring_tail and ring_tail not in persisted:
+                    return persisted + disk_err_note + "\n" + ring_tail
+                return persisted + disk_err_note
+            return persisted
         head_len, tail_len = span
-        with open(manifest.output_path, "rb") as fh:
-            head = fh.read(head_len)
-            if tail_len <= job.recorder.ring_size:
-                tail = job.recorder.tail(tail_len)  # 快速 tail:ring 命中
-            else:  # 预算大于 ring 容量时回退磁盘 seek,保证账目精确
-                fh.seek(-tail_len, os.SEEK_END)
-                tail = fh.read(tail_len)
-        return render_truncated(
+        try:
+            with open(manifest.output_path, "rb") as fh:
+                head = fh.read(head_len)
+                if tail_len <= job.recorder.ring_size:
+                    tail = job.recorder.tail(tail_len)  # 快速 tail:ring 命中
+                else:  # 预算大于 ring 容量时回退磁盘 seek,保证账目精确
+                    fh.seek(-tail_len, os.SEEK_END)
+                    tail = fh.read(tail_len)
+        except OSError as exc:
+            fallback = render_full(job.recorder.tail(job.budget_bytes))
+            err = format_io_error("回读输出摘要", exc, path=manifest.output_path)
+            return (fallback + "\n" if fallback else "") + f"[读取降级] {err}"
+        view = render_truncated(
             head,
             tail,
             total_bytes=manifest.total_bytes,
@@ -707,6 +764,7 @@ class BashTool:
             output_path=manifest.output_path,
             sha256=manifest.sha256,
         )
+        return view + disk_err_note if disk_err_note else view
 
     def _result(self, job: _Job) -> dict[str, Any]:
         """终态返回结构(WP-01 规格 + 三分流 optional 字段 + boundary)。"""
@@ -736,4 +794,7 @@ class BashTool:
             result["epoch"] = job.epoch
         if job.error:
             result["error"] = job.error
+        if m and m.storage_error:
+            result["storage_error"] = m.storage_error
+            result["dropped_bytes"] = m.dropped_bytes
         return result

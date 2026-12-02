@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from .execution import ExecutionPaused, ToolExecutor, wait_for_exit
-from .output import OutputManifest, OutputRecorder
+from .output import OutputManifest, OutputRecorder, format_io_error
 
 #: 同时存活的会话上限(含已退出未关闭的:master fd 仍占着,关了才算释放)。
 DEFAULT_MAX_SESSIONS = 8
@@ -485,12 +485,27 @@ class SessionTool:
             await proc.wait()
             os.close(master)
             raise
-        recorder = OutputRecorder(
-            self.output_dir,
-            session_id,
-            ring_buffer_bytes=self._ring_bytes,
-            split=False,
-        )
+        try:
+            recorder = OutputRecorder(
+                self.output_dir,
+                session_id,
+                ring_buffer_bytes=self._ring_bytes,
+                split=False,
+            )
+        except OSError as exc:
+            _kill_process_group(proc)
+            await proc.wait()
+            transport.close()
+            is_disk_full = getattr(exc, "errno", None) in (
+                errno.ENOSPC,
+                getattr(errno, "EDQUOT", None),
+            )
+            return {
+                "session_id": None,
+                "status": "error",
+                "error_kind": "disk_full" if is_disk_full else "io_error",
+                "error": format_io_error("创建会话输出文件", exc, path=self.output_dir),
+            }
         try:
             os.chmod(recorder.combined_path, 0o600)
         except Exception:
@@ -813,6 +828,13 @@ class SessionTool:
                 # 我们发起 close 杀掉的记 closed;自然退出的记 exited
                 session.status = "closed" if session.closing else "exited"
             session.manifest = session.recorder.finalize()
+            if session.manifest.storage_error:
+                note = (
+                    f"{session.manifest.storage_error} "
+                    f"(已落盘 {session.manifest.total_bytes} 字节 / "
+                    f"未落盘 {session.manifest.dropped_bytes} 字节)"
+                )
+                session.error = f"{session.error};{note}" if session.error else note
             session.recorder.release_ring()
             session.done.set()
             session.data_event.set()  # 唤醒可能在等待的 session_read

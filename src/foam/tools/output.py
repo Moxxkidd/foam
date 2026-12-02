@@ -10,10 +10,31 @@ read_output 的 offset/limit 也是字节偏移。
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+
+def format_io_error(
+    action: str, exc: OSError, *, path: str | Path | None = None
+) -> str:
+    """将常见文件系统 OSError 转成清晰可操作的中文错误提示。"""
+    err_no = getattr(exc, "errno", None)
+    target = f" ({path})" if path is not None else ""
+    if err_no == errno.ENOSPC:
+        reason = "磁盘空间不足 (ENOSPC)"
+    elif err_no == getattr(errno, "EDQUOT", None):
+        reason = "磁盘配额耗尽 (EDQUOT)"
+    elif err_no in (errno.EACCES, errno.EPERM) or isinstance(exc, PermissionError):
+        reason = "文件权限不足或不可读"
+    elif err_no == errno.ENOENT or isinstance(exc, FileNotFoundError):
+        reason = "文件或目录不存在"
+    else:
+        reason = exc.strerror or str(exc) or repr(exc)
+    return f"{action}失败{target}: {reason}"
 
 
 class RingBuffer:
@@ -56,6 +77,8 @@ class OutputManifest:
     stderr_path: Path | None
     stderr_sha256: str | None
     stderr_bytes: int
+    storage_error: str | None = None
+    dropped_bytes: int = 0
 
 
 class OutputRecorder:
@@ -63,7 +86,9 @@ class OutputRecorder:
 
     asyncio 单线程语义下 feed_* 是同步原子调用(内部无 await),两个流任务
     交替写合流文件即真实到达顺序,无需锁。文件无缓冲直写:running 中的
-    job 也能被 read_output 立刻读到已落盘字节,崩溃也尽量少丢。
+    job 也能被 read_output 立刻读到已落盘字节,崩溃也尽量少丢。遇到 ENOSPC
+    等写盘故障时不抛异常中断进程管道,保留内存 ring 尾部预览并在 manifest
+    与账目中如实标记 storage_error/dropped_bytes。
     """
 
     def __init__(
@@ -81,9 +106,22 @@ class OutputRecorder:
         self.combined_path = directory / f"{job_id}.log"
         self.stdout_path = directory / f"{job_id}.stdout" if split else None
         self.stderr_path = directory / f"{job_id}.stderr" if split else None
-        self._combined = open(self.combined_path, "wb", buffering=0)
-        self._stdout = open(self.stdout_path, "wb", buffering=0) if split else None
-        self._stderr = open(self.stderr_path, "wb", buffering=0) if split else None
+        self._combined = None
+        self._stdout = None
+        self._stderr = None
+        try:
+            self._combined = open(self.combined_path, "wb", buffering=0)
+            if split:
+                self._stdout = open(self.stdout_path, "wb", buffering=0)
+                self._stderr = open(self.stderr_path, "wb", buffering=0)
+        except Exception:
+            for fh in (self._stderr, self._stdout, self._combined):
+                if fh is not None:
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+            raise
         self._h_combined = hashlib.sha256()
         self._h_stdout = hashlib.sha256() if split else None
         self._h_stderr = hashlib.sha256() if split else None
@@ -91,8 +129,31 @@ class OutputRecorder:
         self.lines_total = 0
         self.stdout_bytes = 0
         self.stderr_bytes = 0
+        self.observed_bytes = 0
+        self.dropped_bytes = 0
+        self.storage_error: str | None = None
+        self.storage_errno: int | None = None
+        self._disk_write_failed = False
         self._ring = RingBuffer(ring_buffer_bytes) if ring_buffer_bytes > 0 else None
         self._manifest: OutputManifest | None = None
+
+    def _record_write_failure(self, exc: OSError, path: Path | None) -> None:
+        if self.storage_error is None:
+            self.storage_error = format_io_error("写入输出产物", exc, path=path)
+            self.storage_errno = getattr(exc, "errno", None)
+        self._disk_write_failed = True
+
+    def _write_chunk(self, fh: Any, data: bytes, path: Path | None) -> int:
+        if fh is None or not data:
+            return 0
+        try:
+            written = fh.write(data)
+        except OSError as exc:
+            self._record_write_failure(exc, path)
+            return 0
+        if written is None:
+            return len(data)
+        return max(0, min(len(data), int(written)))
 
     @property
     def finalized(self) -> bool:
@@ -115,18 +176,31 @@ class OutputRecorder:
             raise RuntimeError("recorder 已 finalize,禁止继续写入")
         if not data:
             return
-        self._combined.write(data)
-        self._h_combined.update(data)
-        self.bytes_total += len(data)
-        self.lines_total += data.count(b"\n")
-        if split == "stdout":
-            self._stdout.write(data)
-            self._h_stdout.update(data)
-            self.stdout_bytes += len(data)
-        elif split == "stderr":
-            self._stderr.write(data)
-            self._h_stderr.update(data)
-            self.stderr_bytes += len(data)
+        self.observed_bytes += len(data)
+        if not self._disk_write_failed:
+            written = self._write_chunk(self._combined, data, self.combined_path)
+            if written > 0:
+                chunk = data[:written] if written < len(data) else data
+                self._h_combined.update(chunk)
+                self.bytes_total += written
+                self.lines_total += chunk.count(b"\n")
+            if written < len(data):
+                self._disk_write_failed = True
+                self.dropped_bytes += len(data) - written
+            elif split == "stdout" and self._stdout is not None:
+                w_out = self._write_chunk(self._stdout, data, self.stdout_path)
+                if w_out > 0:
+                    c_out = data[:w_out] if w_out < len(data) else data
+                    self._h_stdout.update(c_out)
+                    self.stdout_bytes += w_out
+            elif split == "stderr" and self._stderr is not None:
+                w_err = self._write_chunk(self._stderr, data, self.stderr_path)
+                if w_err > 0:
+                    c_err = data[:w_err] if w_err < len(data) else data
+                    self._h_stderr.update(c_err)
+                    self.stderr_bytes += w_err
+        else:
+            self.dropped_bytes += len(data)
         if self._ring is not None:
             self._ring.feed(data)
 
@@ -145,11 +219,16 @@ class OutputRecorder:
     def finalize(self) -> OutputManifest:
         """关闭文件并返回最终账目;幂等。"""
         if self._manifest is None:
-            self._combined.close()
-            if self._stdout is not None:
-                self._stdout.close()
-            if self._stderr is not None:
-                self._stderr.close()
+            for fh, path in (
+                (self._combined, self.combined_path),
+                (self._stdout, self.stdout_path),
+                (self._stderr, self.stderr_path),
+            ):
+                if fh is not None:
+                    try:
+                        fh.close()
+                    except OSError as exc:
+                        self._record_write_failure(exc, path)
             self._manifest = OutputManifest(
                 job_id=self.job_id,
                 output_path=self.combined_path,
@@ -162,6 +241,8 @@ class OutputRecorder:
                 stderr_path=self.stderr_path,
                 stderr_sha256=self._h_stderr.hexdigest() if self._h_stderr else None,
                 stderr_bytes=self.stderr_bytes,
+                storage_error=self.storage_error,
+                dropped_bytes=self.dropped_bytes,
             )
         return self._manifest
 

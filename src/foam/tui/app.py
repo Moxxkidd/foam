@@ -52,9 +52,11 @@ import asyncio
 import getpass
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -139,6 +141,7 @@ from foam.tasks import (
 )
 from foam.tools.bash import TOOL_SCHEMAS, BashTool
 from foam.tools.execution import ToolExecutor
+from foam.tools.output import format_io_error
 from foam.tools.session import TOOL_SCHEMAS as SESSION_TOOL_SCHEMAS
 from foam.tools.session import SessionTool
 from foam.tools.state import TOOL_SCHEMAS as STATE_TOOL_SCHEMAS
@@ -181,6 +184,8 @@ from foam.tui.widgets import (
     PromptTextArea,
     ScopeCardAction,
     ScopeConfirmCard,
+    ScrollJumpRequested,
+    ScrollStatusBar,
     SidebarPane,
     StatusBar,
     TerminalAction,
@@ -189,12 +194,18 @@ from foam.tui.widgets import (
     summarize_result,
 )
 
+logger = logging.getLogger(__name__)
+
 #: 侧栏自动隐藏阈值(D3:终端宽度 <110 列时默认隐藏,F2 唤出)。
 SIDEBAR_MIN_WIDTH = 110
 #: kill 二次确认的武装时长(超时自动解除,防误触也防卡死)。
 KILL_CONFIRM_SECONDS = 5.0
 #: 侧栏/预算轮询间隔(秒)。
 PANEL_REFRESH_SECONDS = 2.0
+#: R20-B 高频常规状态刷新最小合并不抖动窗口(秒;安全/错误事件不进此窗)。
+STATUS_REFRESH_MIN_INTERVAL = 0.05
+#: R20-B 侧栏异步面板刷新最小合并间隔(秒)。
+PANEL_REFRESH_MIN_INTERVAL = 0.25
 
 #: 输入框 placeholder 三态(WP-09 更正当:文案只在这一处定义,状态驱动切换)。
 #: run 活动(插话/命令)。
@@ -238,6 +249,7 @@ _HELP_TEXT = """斜杠命令(输入 / 有补全):
   Ctrl-P           暂停/继续切换
   Ctrl-Q           退出 TUI(若任务仍在跑将触发 kill)
   F2               侧栏显隐(终端 <110 列时自动隐藏)
+  F4               切换叙述流自动跟随(上翻不强拉到底)
 呼号说明: 默认自动解析操作员呼号,仅用于任务元数据与审计链归属(非阻塞门)。
 普通文本 = 对话/任务或插话(不重置预算)。"""
 
@@ -841,6 +853,7 @@ class MainScreen(Screen):
         Binding("ctrl+c", "kill_confirm", "Kill", show=False, priority=True),
         Binding("ctrl+p", "pause_toggle", "Pause/Resume", show=False, priority=True),
         Binding("f2", "toggle_sidebar", "侧栏", show=False),
+        Binding("f4", "toggle_auto_scroll", "自动滚动", show=False),
         Binding("escape", "dismiss", "取消", show=False),
     ]
 
@@ -852,6 +865,14 @@ class MainScreen(Screen):
         self._kill_timer = None
         self._sidebar_override: bool | None = None  # None=按宽度自动(D3)
         self._end_hint_shown = False  # 「run 已结束」提示只发一次(更正当)
+        self._status_sync_draws = 0
+        self._status_sync_coalesced = 0
+        self._status_last_sync_mono = 0.0
+        self._status_sync_timer = None
+        self._status_sync_pending = False
+        self._panel_last_refresh_mono = 0.0
+        self._panel_refresh_timer = None
+        self._panel_refresh_pending = False
 
     # ---------- 布局 ----------
 
@@ -860,6 +881,7 @@ class MainScreen(Screen):
         with Horizontal(id="main"):
             yield NarrativeView()
             yield SidebarPane()
+        yield ScrollStatusBar()
         yield TerminalSummaryBar()
         yield KillConfirmBar()
         yield InputDock()
@@ -877,11 +899,19 @@ class MainScreen(Screen):
         self.narrative.mount(banner)
         self.refresh_header()
         self.status_projection.mark_standby()
-        self._sync_status_views()
+        self._sync_status_views(urgent=True)
         self.input_dock.input_box.focus()
         if config.scope_text and config.scope is None and not app.ceremony_running:
             app.start_scope_ceremony(config.scope_text, mode="predeclare")
         self.mounted_event.set()
+
+    def on_unmount(self) -> None:
+        if self._status_sync_timer is not None:
+            self._status_sync_timer.stop()
+            self._status_sync_timer = None
+        if self._panel_refresh_timer is not None:
+            self._panel_refresh_timer.stop()
+            self._panel_refresh_timer = None
 
     def refresh_header(self) -> None:
         """同步顶栏、欢迎条与侧栏上的模型/目标/scope 展示(单一事实源)。"""
@@ -940,21 +970,107 @@ class MainScreen(Screen):
         elif msg.action == "tasks":
             self.run_worker(self.tui.open_tasks())
 
-    # ---------- loop 事件渲染(契约:bridge 消息 → 部件) ----------
-
-    def _sync_status_views(self) -> None:
-        if not self.is_mounted:
+    def on_narrative_view_scroll_state_changed(
+        self, msg: NarrativeView.ScrollStateChanged
+    ) -> None:
+        if not self.is_mounted or self._closing:
             return
-        snap = self.status_projection.snapshot()
         try:
-            self.statusbar.set_projection(snap)
-            self.sidebar.set_activity(snap)
+            self.query_one("#scroll-bar", ScrollStatusBar).update_scroll_state(
+                auto_scroll=msg.auto_scroll,
+                paused_by_scroll=msg.paused_by_scroll,
+                unread=msg.unread,
+            )
         except NoMatches:
             pass
 
+    def on_scroll_jump_requested(self, _msg: ScrollJumpRequested) -> None:
+        if not self.is_mounted or self._closing:
+            return
+        self.narrative.jump_to_bottom()
+        self.input_dock.input_box.focus()
+
+    def action_toggle_auto_scroll(self) -> None:
+        if not self.is_mounted or self._closing:
+            return
+        self.narrative.toggle_auto_scroll()
+
+    # ---------- loop 事件渲染(契约:bridge 消息 → 部件) ----------
+
+    def _apply_status_views_now(self) -> None:
+        self._status_last_sync_mono = time.monotonic()
+        self._status_sync_draws += 1
+        snap = self.status_projection.snapshot()
+        try:
+            self.statusbar.set_projection(snap)
+        except (NoMatches, RuntimeError, ValueError, OSError) as exc:
+            logger.warning("状态栏局部更新失败(保留上次值): %s", exc)
+        try:
+            self.sidebar.set_activity(snap)
+        except (NoMatches, RuntimeError, ValueError, OSError) as exc:
+            logger.warning("侧栏活动区块更新失败(保留上次值): %s", exc)
+
+    def _flush_status_views(self) -> None:
+        self._status_sync_timer = None
+        self._status_sync_pending = False
+        if not self.is_mounted or self._closing:
+            return
+        self._apply_status_views_now()
+
+    def _sync_status_views(self, *, urgent: bool = False) -> None:
+        if not self.is_mounted or self._closing:
+            return
+        if urgent:
+            if self._status_sync_timer is not None:
+                self._status_sync_timer.stop()
+                self._status_sync_timer = None
+            self._status_sync_pending = False
+            self._apply_status_views_now()
+            return
+        now = time.monotonic()
+        elapsed = now - self._status_last_sync_mono
+        if elapsed >= STATUS_REFRESH_MIN_INTERVAL and not self._status_sync_pending:
+            self._apply_status_views_now()
+            return
+        self._status_sync_coalesced += 1
+        if not self._status_sync_pending:
+            self._status_sync_pending = True
+            delay = max(0.005, STATUS_REFRESH_MIN_INTERVAL - elapsed)
+            self._status_sync_timer = self.set_timer(delay, self._flush_status_views)
+
+    def _flush_panel_refresh(self) -> None:
+        self._panel_refresh_timer = None
+        self._panel_refresh_pending = False
+        if not self.is_mounted or self._closing:
+            return
+        self._panel_last_refresh_mono = time.monotonic()
+        self.run_worker(self.refresh_panels())
+
+    def _schedule_panel_refresh(self, *, urgent: bool = False) -> None:
+        if not self.is_mounted or self._closing:
+            return
+        if urgent:
+            if self._panel_refresh_timer is not None:
+                self._panel_refresh_timer.stop()
+                self._panel_refresh_timer = None
+            self._panel_refresh_pending = False
+            self._panel_last_refresh_mono = time.monotonic()
+            self.run_worker(self.refresh_panels())
+            return
+        now = time.monotonic()
+        elapsed = now - self._panel_last_refresh_mono
+        if elapsed >= PANEL_REFRESH_MIN_INTERVAL and not self._panel_refresh_pending:
+            self._panel_last_refresh_mono = now
+            self.run_worker(self.refresh_panels())
+            return
+        if not self._panel_refresh_pending:
+            self._panel_refresh_pending = True
+            delay = max(0.02, PANEL_REFRESH_MIN_INTERVAL - elapsed)
+            self._panel_refresh_timer = self.set_timer(delay, self._flush_panel_refresh)
+
     def on_status_msg(self, msg: StatusMsg) -> None:
         self.status_projection.apply_status(msg.status)
-        self._sync_status_views()
+        self._sync_status_views(urgent=True)
         # WP-09 更正当:placeholder 随 loop 状态切换(待命↔活动);终态文案
         # 由 on_run_finished_msg 一次落定,这里不碰。
         if msg.status == "idle":
@@ -964,11 +1080,11 @@ class MainScreen(Screen):
 
     def on_pause_requested_msg(self, msg: PauseRequestedMsg) -> None:
         self.status_projection.apply_pause_requested(msg.requested, msg.reason)
-        self._sync_status_views()
+        self._sync_status_views(urgent=True)
 
     def on_activity_msg(self, msg: ActivityMsg) -> None:
         self.status_projection.apply_activity(msg.kind, msg.detail)
-        self._sync_status_views()
+        self._sync_status_views(urgent=False)
 
     def on_narrative_msg(self, msg: NarrativeMsg) -> None:
         # R16-AC05: 模型正文只追加叙述流,绝不触碰 status_projection
@@ -985,14 +1101,14 @@ class MainScreen(Screen):
             msg.arguments,
             summary=tool_call_display(msg.name, msg.arguments),
         )
-        self._sync_status_views()
+        self._sync_status_views(urgent=False)
 
     def on_guard_msg(self, msg: GuardMsg) -> None:
         if not msg.allowed:
             # 护栏拒绝(Q2 自动展开);结果随后到,卡片自带拒绝原因
             self.narrative.mark_pending_denied()
             self.status_projection.apply_guard_denied(msg.violations, msg.reason)
-            self._sync_status_views()
+            self._sync_status_views(urgent=True)
 
     def on_tool_result_msg(self, msg: ToolResultMsg) -> None:
         card = self.narrative.close_card(msg.name, msg.result)
@@ -1004,8 +1120,18 @@ class MainScreen(Screen):
         self.status_projection.apply_tool_result(
             msg.name, msg.result, summary=summary
         )
-        self._sync_status_views()
-        self.run_worker(self.refresh_panels())
+        is_urgent = bool(
+            msg.result.get("error")
+            or msg.result.get("storage_error")
+            or msg.result.get("status")
+            in ("timeout", "killed", "denied_by_scope_guard")
+            or (
+                msg.name == "run_command"
+                and msg.result.get("exit_code") not in (0, None)
+            )
+        )
+        self._sync_status_views(urgent=is_urgent)
+        self._schedule_panel_refresh(urgent=is_urgent)
 
     def on_job_exit_msg(self, msg: JobExitMsg) -> None:
         event = msg.event
@@ -1027,7 +1153,7 @@ class MainScreen(Screen):
         self.narrative.add_notice(
             "info" if event.reason == "completed" else "warning", " ".join(parts)
         )
-        self.run_worker(self.refresh_panels())
+        self._schedule_panel_refresh(urgent=(event.reason != "completed"))
 
     def on_correction_msg(self, msg: CorrectionMsg) -> None:
         label = _CORRECTION_LABELS.get(msg.reason, msg.reason)
@@ -1038,7 +1164,7 @@ class MainScreen(Screen):
             "retry", f"后端第 {msg.attempt} 次重试:{msg.error[:160]}"
         )
         self.status_projection.apply_retry(msg.attempt, msg.error)
-        self._sync_status_views()
+        self._sync_status_views(urgent=True)
 
     def on_compressed_msg(self, msg: CompressedMsg) -> None:
         info = msg.info
@@ -1050,15 +1176,17 @@ class MainScreen(Screen):
             f"{info['tool_results_compressed']} 条、对话 "
             f"{info['conversation_compressed']} 条)",
         )
-        self.run_worker(self.refresh_panels())
+        self._schedule_panel_refresh(urgent=False)
 
     def on_phase_msg(self, msg: PhaseMsg) -> None:
         self.narrative.add_phase(msg.phase)
         self.sidebar.set_phase(msg.phase)
         self.status_projection.apply_phase(msg.phase, source="ENGAGEMENT.md")
-        self._sync_status_views()
+        self._sync_status_views(urgent=True)
 
     def on_run_finished_msg(self, msg: RunFinishedMsg) -> None:
+        if not self.is_mounted or self._closing:
+            return
         app = self.tui
         engagement_dir = str(app.engagement.paths.root) if app.engagement else ""
         manifest_info = (
@@ -1074,7 +1202,7 @@ class MainScreen(Screen):
                 error=result.error or "",
                 fatal=msg.fatal or "",
             )
-            self._sync_status_views()
+            self._sync_status_views(urgent=True)
             label = {
                 "finished": "已完成",
                 "stopped": "预算停止(目标未完成)",
@@ -1119,7 +1247,7 @@ class MainScreen(Screen):
                 status="error",
                 fatal=msg.fatal or "",
             )
-            self._sync_status_views()
+            self._sync_status_views(urgent=True)
             self.narrative.add_notice("error", f"run 异常终止:{msg.fatal}")
             recovery = format_failure_recovery_notice(
                 status="error",
@@ -1138,7 +1266,7 @@ class MainScreen(Screen):
             )
         self.show_terminal_summary(summary_view)
         self.input_dock.input_box.placeholder = _PLACEHOLDER_ENDED
-        self.run_worker(self.refresh_panels())
+        self._schedule_panel_refresh(urgent=True)
 
     # ---------- 操作员输入(Q4 双通道) ----------
 
@@ -1729,7 +1857,7 @@ class MainScreen(Screen):
                 entries = data.get("sessions", [])
                 self.sidebar.set_sessions(entries)
                 self.status_projection.apply_sessions_snapshot(entries)
-                self._sync_status_views()
+                self._sync_status_views(urgent=False)
             except (OSError, RuntimeError):
                 pass
         engagement = handle.engagement or app.engagement
@@ -1796,6 +1924,7 @@ class TuiApp(App[None]):
         self._last_index_counts: dict[str, int] | None = None
         self._last_verification_summary: dict[str, dict[str, int]] | None = None
         self._last_manifest_info: dict[str, Any] | None = None
+        self._observer: TuiObserver | None = None
         self._recent_models: list[str] = []
         initial_model = self._current_model_id()
         if initial_model:
@@ -2856,12 +2985,13 @@ class TuiApp(App[None]):
                         else "target_only",
                     },
                 )
+            self._observer = TuiObserver(main)
             ctx = RunContext(
                 objective=objective,
                 operator=self.operator,
                 engagement=engagement,
                 audit=audit,
-                observer=TuiObserver(main),
+                observer=self._observer,
                 config=self.config,
                 budget=self._budget,
             )
@@ -3082,12 +3212,21 @@ class TuiApp(App[None]):
                 written = write_manifest(self.engagement.paths.root)
             except Exception as exc:  # 证据面故障不炸 app、不反转退出码
                 written = None
-                manifest_info = {"status": "error", "error": repr(exc)}
+                err_msg = (
+                    format_io_error(
+                        "结项证据清单写入",
+                        exc,
+                        path=self.engagement.paths.root / "evidence",
+                    )
+                    if isinstance(exc, OSError)
+                    else f"证据清单生成失败:{exc!r}"
+                )
+                manifest_info = {"status": "error", "error": err_msg}
                 self._last_manifest_info = manifest_info
                 if self._main is not None:
                     self._main.narrative.add_notice(
                         "error",
-                        f"证据清单生成失败:{exc!r}(run 结果不受影响)",
+                        f"{err_msg}(run 结果与已落盘文件不受影响)",
                     )
             else:
                 if written is None:
@@ -3118,6 +3257,8 @@ class TuiApp(App[None]):
                         "chain_ok": bool(manifest["chain"]["verify"]),
                     }
                     self._last_manifest_info = manifest_info
+        if self._observer is not None:
+            self._observer.flush()
         if self._main is not None:
             self._main.post_message(
                 RunFinishedMsg(

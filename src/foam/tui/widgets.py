@@ -222,6 +222,7 @@ class ThinkingBlock(Vertical):
         self._ready = False
         self._tick = 0
         self._timer = None
+        self._redraw_pending = False
 
     def compose(self):
         yield Static(classes="thinking-header")
@@ -237,6 +238,7 @@ class ThinkingBlock(Vertical):
         else:
             self.remove_class("active", "pulse")
             self.add_class("done")
+        self._redraw_pending = False
         self._redraw()
 
     def stop_timers(self) -> None:
@@ -272,9 +274,22 @@ class ThinkingBlock(Vertical):
         self.set_class((self._tick // 5) % 2 == 1, "pulse")
         self._redraw()
 
+    def _schedule_redraw(self) -> None:
+        if not self._ready or self._pruning or self._redraw_pending:
+            return
+        self._redraw_pending = True
+        self.call_after_refresh(self._flush_scheduled_redraw)
+
+    def _flush_scheduled_redraw(self) -> None:
+        self._redraw_pending = False
+        self._redraw()
+
     def feed(self, delta: str) -> None:
         self._text += delta
-        self._redraw()
+        if self.is_attached and self._ready:
+            self._schedule_redraw()
+        else:
+            self._redraw()
 
     def finish(self) -> None:
         """思考流结束(后续出现正文/工具等其他事件时由叙述流调用)。"""
@@ -285,38 +300,43 @@ class ThinkingBlock(Vertical):
         self.stop_timers()
         self.remove_class("active", "pulse")
         self.add_class("done")
+        self._redraw_pending = False
         self._redraw()
 
     def _redraw(self) -> None:
         if not self._ready or self._pruning:
             return
-        elapsed = (
-            self._elapsed if self._done else time.monotonic() - self._started
-        )
-        self.query_one(".thinking-header", Static).update(
-            _render_thinking_header(
-                done=self._done,
-                expanded=self._expanded,
-                elapsed=elapsed,
-                chars=len(self._text),
-                tick=self._tick,
-                text=self._text,
+        try:
+            elapsed = (
+                self._elapsed if self._done else time.monotonic() - self._started
             )
-        )
-        preview_text = (
-            _thinking_preview_lines(self._text)
-            if not self._done and not self._expanded
-            else ""
-        )
-        preview = self.query_one(".thinking-preview", Static)
-        preview.update(preview_text)
-        preview.display = bool(preview_text)
-        body = self.query_one(".thinking-body", Static)
-        body.update(self._text)
-        body.display = self._expanded
+            self.query_one(".thinking-header", Static).update(
+                _render_thinking_header(
+                    done=self._done,
+                    expanded=self._expanded,
+                    elapsed=elapsed,
+                    chars=len(self._text),
+                    tick=self._tick,
+                    text=self._text,
+                )
+            )
+            preview_text = (
+                _thinking_preview_lines(self._text)
+                if not self._done and not self._expanded
+                else ""
+            )
+            preview = self.query_one(".thinking-preview", Static)
+            preview.update(preview_text)
+            preview.display = bool(preview_text)
+            body = self.query_one(".thinking-body", Static)
+            body.update(self._text)
+            body.display = self._expanded
+        except (NoMatches, RuntimeError, ValueError) as exc:
+            logger.warning("ThinkingBlock 局部重绘失败: %s", exc)
 
     def action_toggle(self) -> None:
         self._expanded = not self._expanded
+        self._redraw_pending = False
         self._redraw()
 
     def on_click(self, event: Click) -> None:
@@ -439,14 +459,29 @@ def build_card_body(name: str, result: dict[str, Any]) -> str:
     parts: list[str] = []
     if result.get("status") == "denied_by_scope_guard":
         parts.append(str(result.get("reason", "")))
-    if isinstance(result.get("output_view"), str) and result["output_view"]:
-        parts.append(str(result["output_view"]))
-    elif isinstance(result.get("text"), str) and result["text"]:
-        parts.append(str(result["text"]))
-    elif isinstance(result.get("new_output"), str) and result["new_output"]:
-        parts.append(str(result["new_output"]))
-    if not parts:
-        parts.append(json.dumps(result, ensure_ascii=False, indent=2))
+    primary = ""
+    for key in ("output_view", "text", "new_output"):
+        val = result.get(key)
+        if isinstance(val, str) and val:
+            primary = val
+            break
+    if primary:
+        if len(primary) > _CARD_BODY_LIMIT:
+            raw_len = len(primary)
+            primary = (
+                primary[: _CARD_BODY_LIMIT - 80]
+                + f"\n…(卡片内截断,原片段 {raw_len} 字符,完整内容见落盘文件)…"
+            )
+        parts.append(primary)
+    elif not parts:
+        raw_json = json.dumps(result, ensure_ascii=False, indent=2)
+        if len(raw_json) > _CARD_BODY_LIMIT:
+            raw_json = raw_json[: _CARD_BODY_LIMIT - 40] + "\n…(JSON 过长已截断)…"
+        parts.append(raw_json)
+    if result.get("storage_error"):
+        err_note = f"[存储告警] {result['storage_error']}"
+        if err_note not in parts[-1]:
+            parts.append(err_note)
     meta: list[str] = []
     if result.get("output_path"):
         meta.append(f"落盘 {result['output_path']}")
@@ -457,7 +492,7 @@ def build_card_body(name: str, result: dict[str, Any]) -> str:
     body = "\n".join(parts)
     if meta:
         body += "\n[" + " · ".join(meta) + "]"
-    if len(body) > _CARD_BODY_LIMIT:
+    if len(body) > _CARD_BODY_LIMIT + 80:
         body = body[:_CARD_BODY_LIMIT] + "\n…(卡片内截断,完整内容见落盘文件)…"
     return body
 
@@ -555,10 +590,13 @@ class ToolCard(Vertical):
     def _redraw(self) -> None:
         if not self._ready or self._pruning:
             return
-        self.query_one(".card-header", Static).update(self._header)
-        body = self.query_one(".card-body", Static)
-        body.update(self._body)
-        body.display = self._expanded
+        try:
+            self.query_one(".card-header", Static).update(self._header)
+            body = self.query_one(".card-body", Static)
+            body.update(self._body)
+            body.display = self._expanded
+        except (NoMatches, RuntimeError, ValueError) as exc:
+            logger.warning("ToolCard 局部重绘失败: %s", exc)
 
     def _spin(self) -> None:
         if not self._spinning:
@@ -660,6 +698,48 @@ class HistoryLoadBar(Static):
         self.action_load_older()
 
 
+class ScrollJumpRequested(Message):
+    """用户通过滚动提示栏请求跳回叙述流底部并清未读。"""
+
+
+class ScrollStatusBar(Static):
+    """叙述流上翻暂停跟随 / 自动滚动状态与未读计数提示栏(不依赖颜色)。"""
+
+    can_focus = True
+    BINDINGS = [Binding("enter", "jump_bottom", "跳回底部", show=False)]
+
+    def __init__(self) -> None:
+        super().__init__("", id="scroll-bar", markup=False)
+        self.display = False
+
+    def update_scroll_state(
+        self, *, auto_scroll: bool, paused_by_scroll: bool, unread: int
+    ) -> None:
+        should_show = (not auto_scroll) or paused_by_scroll or unread > 0
+        self.display = should_show
+        if not should_show:
+            return
+        if paused_by_scroll:
+            prefix = "↑ 已上翻暂停自动跟随"
+        elif not auto_scroll:
+            prefix = "⏸ 自动滚动已关闭"
+        else:
+            prefix = "↓ 自动跟随"
+        unread_text = (
+            f" · 未读 {unread} 条(Enter/点击回底 · F4 切换)"
+            if unread > 0
+            else " · F4 切换 · 滚至底部恢复"
+        )
+        self.update(prefix + unread_text)
+
+    def action_jump_bottom(self) -> None:
+        self.post_message(ScrollJumpRequested())
+
+    def on_click(self, event: Click) -> None:
+        event.stop()
+        self.action_jump_bottom()
+
+
 class NarrativeView(VerticalScroll):
     """主区叙述流:管理「当前正文块 / 当前思考块 / 在飞工具卡」与有界 DOM 窗口。
 
@@ -667,7 +747,19 @@ class NarrativeView(VerticalScroll):
     正文块互斥——任一其他事件到达都会为思考块收尾。受管块超出窗口上限时
     自动从顶部卸载旧 UI 实例并保留内存归档记录，可通过顶部提示栏按需加载；
     裁剪绝不删除底层审计或落盘工具产物，也不把思考文本落盘。
+    用户上翻时暂停强拉到底并独立计数未读，回到底部清零未读且保持 F4 开关独立。
     """
+
+    class ScrollStateChanged(Message):
+        """叙述流自动滚动开关/上翻暂停/未读数变化消息。"""
+
+        def __init__(
+            self, *, auto_scroll: bool, paused_by_scroll: bool, unread: int
+        ) -> None:
+            super().__init__()
+            self.auto_scroll = auto_scroll
+            self.paused_by_scroll = paused_by_scroll
+            self.unread = unread
 
     def __init__(
         self,
@@ -690,6 +782,14 @@ class NarrativeView(VerticalScroll):
         self._history_bar: HistoryLoadBar | None = None
         self._pending_removals: list[Widget] = []
         self._inflight_remove_tasks: set[asyncio.Task[None]] = set()
+        self._auto_scroll = True
+        self._user_scrolled_up = False
+        self._unread_count = 0
+        self._pending_scroll_to_end = False
+        self._programmatic_scroll = False
+        self._force_scroll_once = False
+        self._render_error_count = 0
+        self._in_error_recovery = False
 
         self.stream: StreamBlock | None = None
         self.thinking: ThinkingBlock | None = None
@@ -701,6 +801,7 @@ class NarrativeView(VerticalScroll):
     def on_mount(self) -> None:
         if self._pending_removals:
             self._dispatch_removals()
+        self._emit_scroll_state()
 
     @property
     def max_mounted(self) -> int:
@@ -734,19 +835,96 @@ class NarrativeView(VerticalScroll):
     def history_bar(self) -> HistoryLoadBar | None:
         return self._history_bar
 
+    @property
+    def auto_scroll(self) -> bool:
+        return self._auto_scroll
+
+    @property
+    def user_scrolled_up(self) -> bool:
+        return self._user_scrolled_up
+
+    @property
+    def following_bottom(self) -> bool:
+        return self._auto_scroll and not self._user_scrolled_up
+
+    @property
+    def unread_count(self) -> int:
+        return self._unread_count
+
+    @property
+    def render_error_count(self) -> int:
+        return self._render_error_count
+
+    def _emit_scroll_state(self) -> None:
+        self.post_message(
+            self.ScrollStateChanged(
+                auto_scroll=self._auto_scroll,
+                paused_by_scroll=self._user_scrolled_up,
+                unread=self._unread_count,
+            )
+        )
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if self._programmatic_scroll:
+            return
+        max_y = self.max_scroll_y
+        if max_y <= 0 or new_value >= max_y - 0.5:
+            changed = self._user_scrolled_up or self._unread_count > 0
+            self._user_scrolled_up = False
+            self._unread_count = 0
+            if changed:
+                self._emit_scroll_state()
+            return
+        if new_value < old_value and not self._user_scrolled_up:
+            self._user_scrolled_up = True
+            self._emit_scroll_state()
+
+    def set_auto_scroll(self, enabled: bool) -> bool:
+        """设置自动滚动总开关(不改变未读数归零条件)。"""
+        target = bool(enabled)
+        if target == self._auto_scroll:
+            return self._auto_scroll
+        self._auto_scroll = target
+        if target and not self._user_scrolled_up:
+            self._unread_count = 0
+            self._schedule_scroll_to_end()
+        self._emit_scroll_state()
+        return self._auto_scroll
+
+    def toggle_auto_scroll(self) -> bool:
+        """F4: 切换自动滚动开关。"""
+        return self.set_auto_scroll(not self._auto_scroll)
+
+    def jump_to_bottom(self) -> None:
+        """跳回叙述流最底并清空未读(不强改 F4 自动滚动开关)。"""
+        self._user_scrolled_up = False
+        self._unread_count = 0
+        self._force_scroll_once = True
+        self._scroll_to_end_immediate()
+        self.call_after_refresh(self._run_forced_scroll_to_end)
+        self._emit_scroll_state()
+
     def _new_entry(self, kind: str, **fields: Any) -> NarrativeEntry:
         entry = NarrativeEntry(seq=self._next_seq, kind=kind, **fields)
         self._next_seq += 1
         return entry
 
-    def _mount_block(self, widget: Widget) -> None:
+    def _mount_block(
+        self, widget: Widget, *, notify_scroll: bool = True
+    ) -> None:
+        if not self.is_attached or self._closing:
+            return
         self.mount(widget)
-        self.call_after_refresh(self._scroll_to_end)
+        if notify_scroll:
+            self._record_output_activity()
 
-    def _mount_managed(self, entry: NarrativeEntry, widget: Widget) -> None:
+    def _mount_managed(
+        self, entry: NarrativeEntry, widget: Widget, *, notify_scroll: bool = True
+    ) -> None:
         self._entries.append(entry)
         self._mounted.append((entry, widget))
-        self._mount_block(widget)
+        self._mount_block(widget, notify_scroll=notify_scroll)
         self._trim_mounted()
 
     @staticmethod
@@ -879,9 +1057,18 @@ class NarrativeView(VerticalScroll):
         slice_entries = self._entries[new_start : self._window_start]
         if not slice_entries:
             return 0
-        restored = [
-            (entry, self._build_widget(entry)) for entry in slice_entries
-        ]
+        restored: list[tuple[NarrativeEntry, Widget]] = []
+        for entry in slice_entries:
+            try:
+                widget = self._build_widget(entry)
+            except (NoMatches, RuntimeError, ValueError, OSError) as exc:
+                self._render_error_count += 1
+                logger.warning("重建归档叙述块失败(#%s): %s", entry.seq, exc)
+                widget = NoticeBlock(
+                    "error",
+                    f"历史条目 #{entry.seq} ({entry.kind}) 局部渲染异常已降级: {exc}",
+                )
+            restored.append((entry, widget))
         widgets = [widget for _, widget in restored]
         if self._mounted:
             self.mount(*widgets, before=self._mounted[0][1])
@@ -901,41 +1088,118 @@ class NarrativeView(VerticalScroll):
         self._live_window_limit = self._max_mounted
         return self._trim_mounted()
 
+    def _scroll_to_end_immediate(self) -> None:
+        if not self.is_attached or self._closing:
+            return
+        self._programmatic_scroll = True
+        try:
+            self.scroll_end(animate=False, immediate=True)
+        finally:
+            self._programmatic_scroll = False
+
+    def _run_forced_scroll_to_end(self) -> None:
+        if not self._force_scroll_once:
+            return
+        self._force_scroll_once = False
+        self._scroll_to_end_immediate()
+
+    def _run_scheduled_scroll_to_end(self) -> None:
+        self._pending_scroll_to_end = False
+        if not self.following_bottom:
+            return
+        self._scroll_to_end_immediate()
+
+    def _schedule_scroll_to_end(self) -> None:
+        if not self.following_bottom:
+            return
+        if self._pending_scroll_to_end:
+            return
+        self._pending_scroll_to_end = True
+        self.call_after_refresh(self._run_scheduled_scroll_to_end)
+
     def _scroll_to_end(self) -> None:
-        self.scroll_end(animate=False)
+        if not self.following_bottom:
+            return
+        self._scroll_to_end_immediate()
+
+    def _record_output_activity(self) -> None:
+        if self.following_bottom:
+            self._schedule_scroll_to_end()
+            return
+        self._unread_count += 1
+        self._emit_scroll_state()
+
+    def _handle_render_error(self, context: str, exc: Exception) -> None:
+        self._render_error_count += 1
+        logger.warning("叙述流局部渲染异常(%s): %s", context, exc)
+        if self._in_error_recovery:
+            return
+        self._in_error_recovery = True
+        try:
+            fallback = NoticeBlock("error", f"局部渲染降级({context}): {exc}")
+            entry = self._new_entry("notice", notice_kind="error", text=str(exc))
+            self._entries.append(entry)
+            self._mounted.append((entry, fallback))
+            if self.is_attached and not self._closing:
+                self.mount(fallback)
+                self._record_output_activity()
+            self._trim_mounted()
+        except Exception as inner:
+            logger.debug("叙述流降级通知挂载失败: %s", inner)
+        finally:
+            self._in_error_recovery = False
 
     def _close_thinking(self) -> None:
         if self.thinking is not None:
-            self.thinking.finish()
+            try:
+                self.thinking.finish()
+            except (NoMatches, RuntimeError, ValueError) as exc:
+                logger.warning("思考块收尾异常: %s", exc)
             if self._thinking_entry is not None:
                 self._sync_entry_from_widget(self._thinking_entry, self.thinking)
             self.thinking = None
             self._thinking_entry = None
 
     def feed_text(self, delta: str) -> None:
-        self._close_thinking()
-        if self.stream is None:
-            self.stream = StreamBlock()
-            entry = self._new_entry("stream")
-            self._stream_entry = entry
-            self._mount_managed(entry, self.stream)
-        self.stream.feed(delta)
-        if self._stream_entry is not None:
-            self._stream_entry.text = self.stream.text
-        self.call_after_refresh(self._scroll_to_end)
+        try:
+            self._close_thinking()
+            created = False
+            if self.stream is None:
+                self.stream = StreamBlock()
+                entry = self._new_entry("stream")
+                self._stream_entry = entry
+                self._mount_managed(entry, self.stream, notify_scroll=False)
+                created = True
+            self.stream.feed(delta)
+            if self._stream_entry is not None:
+                self._stream_entry.text = self.stream.text
+            if created or delta:
+                self._record_output_activity()
+        except (NoMatches, RuntimeError, ValueError, OSError) as exc:
+            self.stream = None
+            self._stream_entry = None
+            self._handle_render_error("正文流", exc)
 
     def feed_thinking(self, delta: str) -> None:
-        self.stream = None
-        self._stream_entry = None
-        if self.thinking is None:
-            self.thinking = ThinkingBlock()
-            entry = self._new_entry("thinking", done=False)
-            self._thinking_entry = entry
-            self._mount_managed(entry, self.thinking)
-        self.thinking.feed(delta)
-        if self._thinking_entry is not None:
-            self._thinking_entry.text = self.thinking.text
-        self.call_after_refresh(self._scroll_to_end)
+        try:
+            self.stream = None
+            self._stream_entry = None
+            created = False
+            if self.thinking is None:
+                self.thinking = ThinkingBlock()
+                entry = self._new_entry("thinking", done=False)
+                self._thinking_entry = entry
+                self._mount_managed(entry, self.thinking, notify_scroll=False)
+                created = True
+            self.thinking.feed(delta)
+            if self._thinking_entry is not None:
+                self._thinking_entry.text = self.thinking.text
+            if created or delta:
+                self._record_output_activity()
+        except (NoMatches, RuntimeError, ValueError, OSError) as exc:
+            self.thinking = None
+            self._thinking_entry = None
+            self._handle_render_error("思考流", exc)
 
     def open_card(self, name: str, arguments: dict[str, Any]) -> ToolCard:
         self.stream = None
@@ -951,7 +1215,12 @@ class NarrativeView(VerticalScroll):
         )
         self.pending_card = card
         self._pending_entry = entry
-        self._mount_managed(entry, card)
+        try:
+            self._mount_managed(entry, card)
+        except (NoMatches, RuntimeError, ValueError, OSError) as exc:
+            self.pending_card = None
+            self._pending_entry = None
+            self._handle_render_error(f"工具卡开卡 {name}", exc)
         return card
 
     def close_card(self, name: str, result: dict[str, Any]) -> ToolCard | None:
@@ -961,10 +1230,13 @@ class NarrativeView(VerticalScroll):
         self._pending_entry = None
         if card is None:
             return None  # 契约外序列(如无卡结果):调用方落通知块,不炸渲染
-        card.finalize(result)
-        if entry is not None:
-            self._sync_entry_from_widget(entry, card)
-        self.call_after_refresh(self._scroll_to_end)
+        try:
+            card.finalize(result)
+            if entry is not None:
+                self._sync_entry_from_widget(entry, card)
+            self._record_output_activity()
+        except (NoMatches, RuntimeError, ValueError, OSError) as exc:
+            self._handle_render_error(f"工具卡收卡 {name}", exc)
         return card
 
     def mark_pending_denied(self) -> None:
@@ -979,7 +1251,10 @@ class NarrativeView(VerticalScroll):
         self._close_thinking()
         divider = PhaseDivider(phase)
         entry = self._new_entry("phase", phase=phase)
-        self._mount_managed(entry, divider)
+        try:
+            self._mount_managed(entry, divider)
+        except (NoMatches, RuntimeError, ValueError, OSError) as exc:
+            self._handle_render_error(f"阶段分隔 {phase}", exc)
         return divider
 
     def add_notice(self, kind: str, text: str) -> NoticeBlock:
@@ -988,7 +1263,10 @@ class NarrativeView(VerticalScroll):
         self._close_thinking()
         block = NoticeBlock(kind, text)
         entry = self._new_entry("notice", notice_kind=kind, text=text)
-        self._mount_managed(entry, block)
+        try:
+            self._mount_managed(entry, block)
+        except (NoMatches, RuntimeError, ValueError, OSError) as exc:
+            self._handle_render_error(f"通知块 {kind}", exc)
         return block
 
     def mount_scope_card(self, card: ScopeConfirmCard) -> None:

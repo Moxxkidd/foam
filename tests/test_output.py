@@ -1,5 +1,7 @@
-"""output 层单测:落盘账目、三分流哈希、ring 有界、截断视图、分页一致性。"""
+"""output 层单测:落盘账目、三分流哈希、ring 有界、截断视图、分页一致性、ENOSPC 降级。"""
 
+import builtins
+import errno
 import hashlib
 
 import pytest
@@ -174,3 +176,110 @@ def test_read_page_rejects_bad_args(tmp_path):
         read_page(path, -1, 10)
     with pytest.raises(ValueError):
         read_page(path, 0, 0)
+
+
+# ---------- R20-C 磁盘满 / I/O 异常降级 ----------
+
+
+class _FailOnNthWriteFile:
+    """包住真实二进制文件对象，在第 N 次 write 抛指定 OSError。"""
+
+    def __init__(self, inner, *, fail_call: int, exc: OSError) -> None:
+        self._inner = inner
+        self._fail_call = fail_call
+        self._exc = exc
+        self.calls = 0
+        self.closed = False
+
+    def write(self, data: bytes) -> int:
+        self.calls += 1
+        if self.calls >= self._fail_call:
+            raise self._exc
+        return self._inner.write(data)
+
+    def close(self) -> None:
+        self.closed = True
+        self._inner.close()
+
+
+def test_recorder_enospc_midstream_preserves_disk_hash_and_ring(tmp_path, monkeypatch):
+    """写盘中途遇 ENOSPC：不炸流、已落盘与 sha256 对账、ring 仍保留最新尾部并关句柄。"""
+    rec = OutputRecorder(tmp_path, "full1", ring_buffer_bytes=64)
+    rec.feed_stdout(b"first-ok\n")
+    rec.feed_stderr(b"warn-ok\n")
+
+    proxy = _FailOnNthWriteFile(
+        rec._combined,
+        fail_call=1,
+        exc=OSError(errno.ENOSPC, "No space left on device"),
+    )
+    monkeypatch.setattr(rec, "_combined", proxy)
+
+    dropped_a = b"dropped-chunk-one\n"
+    dropped_b = b"dropped-latest-tail\n"
+    rec.feed_stdout(dropped_a)
+    rec.feed_stderr(dropped_b)
+
+    assert rec.storage_error is not None
+    assert "ENOSPC" in rec.storage_error
+    assert rec.dropped_bytes == len(dropped_a) + len(dropped_b)
+    assert rec.tail(len(dropped_b)) == dropped_b
+
+    manifest = rec.finalize()
+    assert rec.finalize() is manifest
+    assert proxy.closed is True
+
+    persisted = b"first-ok\nwarn-ok\n"
+    assert (tmp_path / "full1.log").read_bytes() == persisted
+    assert manifest.total_bytes == len(persisted)
+    assert manifest.sha256 == hashlib.sha256(persisted).hexdigest()
+    assert manifest.dropped_bytes == len(dropped_a) + len(dropped_b)
+    assert manifest.storage_error is not None and "ENOSPC" in manifest.storage_error
+
+
+def test_recorder_init_enospc_closes_opened_handles(tmp_path, monkeypatch):
+    """OutputRecorder 初始化开第 2 个分流文件遇 ENOSPC 时，关闭已开句柄防泄漏。"""
+    real_open = builtins.open
+    opened_handles = []
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        if str(file).endswith(".stdout"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        fh = real_open(file, mode, *args, **kwargs)
+        if str(file).endswith(".log"):
+            opened_handles.append(fh)
+        return fh
+
+    monkeypatch.setattr(builtins, "open", failing_open)
+    with pytest.raises(OSError) as exc_info:
+        OutputRecorder(tmp_path, "halfopen", split=True)
+    assert exc_info.value.errno == errno.ENOSPC
+    assert len(opened_handles) == 1
+    assert opened_handles[0].closed is True
+
+
+def test_format_io_error_messages():
+    from foam.tools.output import format_io_error
+
+    enospc_msg = format_io_error(
+        "写入证据",
+        OSError(errno.ENOSPC, "No space left on device"),
+        path="outputs/x.log",
+    )
+    assert "磁盘空间不足" in enospc_msg and "ENOSPC" in enospc_msg
+    assert "outputs/x.log" in enospc_msg
+
+    edquot_msg = format_io_error(
+        "写入产物", OSError(errno.EDQUOT, "Disk quota exceeded")
+    )
+    assert "配额" in edquot_msg
+
+    perm_msg = format_io_error(
+        "读取产物", PermissionError(errno.EACCES, "Permission denied"), path="a.log"
+    )
+    assert "权限" in perm_msg or "不可读" in perm_msg
+
+    missing_msg = format_io_error(
+        "读取产物", FileNotFoundError(errno.ENOENT, "No such file"), path="b.log"
+    )
+    assert "不存在" in missing_msg or "缺失" in missing_msg
