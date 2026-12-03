@@ -3665,6 +3665,10 @@ async def test_tui_post_runtime_assembly_error_closes_boundary_and_lock(
         await wait_for(lambda: notices_containing(main, "loop 装配失败") != [])
         await wait_for(lambda: boundary.close_calls == 1)
         await wait_for(lambda: config.backend.aclose_calls == 1)
+        await wait_for(lambda: app._run_task is not None and app._run_task.done())
+        assert app._runtime is not None
+        assert app._runtime.close_result["cleanup_status"] == "ok"
+        assert app._engagement_lock is None
         assert app.run_handle is None
         acquired = acquire_engagement_lock(only_engagement_root(tmp_path))
         acquired.release()
