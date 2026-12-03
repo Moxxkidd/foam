@@ -882,11 +882,11 @@ async def test_slash_commands_and_completion_popup(tmp_path):
         dock = main.query_one("#inputdock", InputDock)
         popup = dock.popup
 
-        # 输入 "/" → 弹层出 15 条候选
-        # (R15 增 /tasks, R18 增 /finish, R17 增 /findings /verify-finding)
+        # 输入 "/" → 弹层出 16 条候选
+        # (R15 增 /tasks, R18 增 /finish, R17 增 /findings /verify-finding, 另增 /exit)
         await pilot.press("/")
         await wait_for(lambda: dock.popup_visible)
-        assert len(popup.children) == 15
+        assert len(popup.children) == 16
         # 继续输入 "sta" → 过滤到 /status;Enter 接受高亮(不直接提交)
         await pilot.press("s", "t", "a")
         await wait_for(lambda: len(popup.children) == 1)

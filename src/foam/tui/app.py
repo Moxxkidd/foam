@@ -213,7 +213,7 @@ _PLACEHOLDER_RUNNING = "插话进队列,或 / 命令"
 #: idle 待命(连续对话:输入即插话唤醒续段)。
 _PLACEHOLDER_IDLE = "待命;输入继续,/status 回顾,Ctrl-X kill"
 #: 真终态(stopped/killed/error;wait_on_finish 下 finished 不经过此处)。
-_PLACEHOLDER_ENDED = "run 已结束;/status 回顾,Ctrl-Q 退出"
+_PLACEHOLDER_ENDED = "run 已结束;/status 回顾,/exit 或 Ctrl-D/Ctrl-Q 退出"
 
 #: 主环纠正原因的中文标签(叙述流警告块用)。
 _CORRECTION_LABELS = {
@@ -237,6 +237,7 @@ _HELP_TEXT = """斜杠命令(输入 / 有补全):
   /model    裸命令=打开模型/profile 选择器;/model <id> 或 @<profile> 直接切换
   /target   裸命令=查看目标与指示;/target <t1> [t2...] 设置/更新目标
   /scope    裸命令=查看授权 scope;/scope <描述> 可选启用参数级护栏
+  /exit     退出 TUI(若任务仍在跑将触发 kill 并清理)
 输入与导航快捷键:
   Enter            显式发送;聚焦卡片/思考块时展开/折叠
   Ctrl+J           插入换行(Shift+Enter/Alt+Enter 同效)
@@ -247,7 +248,7 @@ _HELP_TEXT = """斜杠命令(输入 / 有补全):
   Tab / Shift+Tab  在输入框、弹窗与按钮间切换焦点
   Ctrl-X / Ctrl-C  紧急 kill(二次确认,Esc 取消;安全快捷键优先于输入框)
   Ctrl-P           暂停/继续切换
-  Ctrl-Q           退出 TUI(若任务仍在跑将触发 kill)
+  Ctrl-D / Ctrl-Q  退出 TUI(若任务仍在跑将触发 kill)
   F2               侧栏显隐(终端 <110 列时自动隐藏)
   F4               切换叙述流自动跟随(上翻不强拉到底)
 呼号说明: 默认自动解析操作员呼号,仅用于任务元数据与审计链归属(非阻塞门)。
@@ -566,7 +567,7 @@ class WelcomeScreen(Screen):
                 id="callsign",
             )
             yield Static("", id="gate-error")
-            yield Static("Enter 进入 · Ctrl-Q 退出", id="wm-hint")
+            yield Static("Enter 进入 · Ctrl-D / Ctrl-Q 退出", id="wm-hint")
 
     def on_mount(self) -> None:
         self.query_one("#callsign", Input).focus()
@@ -593,6 +594,7 @@ class LandingScreen(Screen):
 
     BINDINGS = [
         Binding("ctrl+c", "quit_landing", "Quit", show=False, priority=True),
+        Binding("ctrl+d", "quit_landing", "Quit", show=False, priority=True),
         Binding("ctrl+q", "quit_landing", "Quit", show=False, priority=True),
         Binding("ctrl+t", "open_tasks", "Tasks", show=False, priority=True),
         Binding("escape", "cancel_overlay", "Cancel", show=False),
@@ -655,7 +657,7 @@ class LandingScreen(Screen):
         keys.append(" · ", style="dim")
         keys.append("/model", style="bold #e6edf3")
         keys.append(" · ", style="dim")
-        keys.append("Ctrl+C", style="bold #e6edf3")
+        keys.append("Ctrl+C/D", style="bold #e6edf3")
         keys.append(" 退出", style="dim")
         self.query_one("#landing-keys", Static).update(keys)
 
@@ -793,6 +795,9 @@ class LandingScreen(Screen):
         raw = msg.text.strip()
         self._set_landing_draft_hint("")
         if "\n" not in raw:
+            if raw == "/exit":
+                self.action_quit_landing()
+                return
             if raw in ("/tasks", "/recent") or raw.startswith("/tasks "):
                 self.action_open_tasks()
                 return
@@ -833,7 +838,7 @@ class LandingScreen(Screen):
         self.app.run_worker(self.tui.open_tasks())
 
     def action_quit_landing(self) -> None:
-        self.app.exit()
+        self.app.run_worker(self.tui.action_quit())
 
 
 # ---------------------------------------------------------------------------
@@ -1387,6 +1392,8 @@ class MainScreen(Screen):
                 self._request_scope_change(argument)
             else:
                 self._show_scope()
+        elif command == "/exit":
+            self.app.run_worker(self.tui.action_quit())
         else:
             self.narrative.add_notice(
                 "error", f"未知命令 {command};/help 查看可用命令"
@@ -1887,6 +1894,10 @@ class TuiApp(App[None]):
     CSS_PATH = "styles.tcss"
     #: 命令面板用不上(控制面是斜杠命令),且其默认键 Ctrl-P 已让位给暂停。
     ENABLE_COMMAND_PALETTE = False
+    #: 除继承 App 默认 Ctrl-Q 外,增加 Ctrl-D(priority=True)规避 VS Code Ctrl-Q 冲突。
+    BINDINGS = [
+        Binding("ctrl+d", "quit", "Quit", show=False, priority=True),
+    ]
 
     def __init__(self, config: TUIConfig) -> None:
         super().__init__()

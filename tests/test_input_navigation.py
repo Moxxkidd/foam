@@ -577,3 +577,156 @@ async def test_callsign_audit_notice_and_config_excludes_history_and_secrets(
         await wait_for(lambda: isinstance(app_welcome.screen, WelcomeScreen))
         hint_w = str(app_welcome.screen.query_one("#wm-redline", Static).render())
         assert "审计" in hint_w
+
+
+# ---------------------------------------------------------------------------
+# /exit 与 Ctrl-D 退出快捷键回归（规避 VS Code Ctrl-Q 冲突）
+# ---------------------------------------------------------------------------
+
+
+async def test_exit_command_and_ctrl_d_quit_shortcuts(tmp_path: Path) -> None:
+    """/exit 与 Ctrl-D 支持全屏退出且不被输入框 delete_right 吞掉。"""
+    import asyncio
+
+    from foam.agent.backends.base import ToolCall
+    from foam.tui.app import _PLACEHOLDER_ENDED, LandingScreen
+    from tests.test_tui import ScriptedBackend
+
+    # 1) LandingScreen: 输入框有文本聚焦时按 Ctrl+D 正常关闭后端并退出
+    b_land_ctrl_d = _RoutedR19Backend()
+    app_land1 = TuiApp(
+        TUIConfig(
+            scope=None,
+            scope_source="",
+            backend=b_land_ctrl_d,
+            model_label="k3-r19",
+            engagements_dir=tmp_path / "eng_l1",
+            config_home=tmp_path / "home_l1",
+            wait_on_finish=True,
+            show_landing=True,
+        )
+    )
+    async with app_land1.run_test(headless=True, size=(100, 32)) as pilot:
+        await wait_for(lambda: isinstance(app_land1.screen, LandingScreen))
+        l_box = app_land1.screen.query_one("#landing-input")
+        l_box.focus()
+        await pilot.press(*"draft")
+        await pilot.press("ctrl+d")
+        await wait_for(lambda: not app_land1.is_running)
+    assert b_land_ctrl_d.aclose_calls == 1
+    assert app_land1._exit_code() == 0
+    assert app_land1.return_value == 0
+
+    # 2) LandingScreen: 多行粘贴 "/exit\n不退出" 不退出；显式提交 "/exit" 退出
+    b_land_cmd = _RoutedR19Backend()
+    app_land2 = TuiApp(
+        TUIConfig(
+            scope=None,
+            scope_source="",
+            backend=b_land_cmd,
+            model_label="k3-r19",
+            engagements_dir=tmp_path / "eng_l2",
+            config_home=tmp_path / "home_l2",
+            wait_on_finish=True,
+            show_landing=True,
+        )
+    )
+    async with app_land2.run_test(headless=True, size=(100, 32)) as pilot:
+        await wait_for(lambda: isinstance(app_land2.screen, LandingScreen))
+        l_box = app_land2.screen.query_one("#landing-input")
+        l_box.focus()
+        app_land2.post_message(events.Paste("/exit\n不退出"))
+        await wait_for(lambda: l_box.value == "/exit\n不退出")
+        await pilot.pause(0.1)
+        assert app_land2.is_running
+        assert isinstance(app_land2.screen, LandingScreen)
+
+        await pilot.press("escape")
+        await wait_for(lambda: l_box.value == "")
+        await pilot.press(*"/exit")
+        await pilot.press("enter")
+        await wait_for(lambda: not app_land2.is_running)
+    assert b_land_cmd.chat_count == 0
+    assert b_land_cmd.aclose_calls == 1
+    assert app_land2._exit_code() == 0
+    assert app_land2.return_value == 0
+
+    # 3) MainScreen: 终态 /status /help /exit（支持 wait_on_finish=False 后终态 /exit）
+    b_main_end = _RoutedR19Backend()
+    app_end = TuiApp(
+        TUIConfig(
+            scope=None,
+            scope_source="",
+            backend=b_main_end,
+            model_label="k3-r19",
+            engagements_dir=tmp_path / "eng_end",
+            config_home=tmp_path / "home_end",
+            wait_on_finish=False,
+            show_landing=False,
+        )
+    )
+    async with app_end.run_test(headless=True, size=(110, 36)) as pilot:
+        main = await enter_main(app_end, pilot)
+        app_end.submit_text("/help")
+        await wait_for(lambda: notices_containing(main, "Ctrl-D") != [])
+        help_txt = notices_containing(main, "Ctrl-D")[-1].content
+        assert "/exit" in help_txt
+
+        app_end.submit_text("完成单轮即终态")
+        await wait_for(
+            lambda: app_end._final_result is not None and app_end.runtime_closed
+        )
+        assert "Ctrl-D" in _PLACEHOLDER_ENDED and "/exit" in _PLACEHOLDER_ENDED
+        assert main.input_dock.input_box.placeholder == _PLACEHOLDER_ENDED
+
+        app_end.submit_text("/exit")
+        await wait_for(lambda: not app_end.is_running)
+    assert b_main_end.aclose_calls == 1
+    assert app_end._exit_code() == 0
+    assert app_end.return_value == 0
+
+    # 4) MainScreen 运行期: 首字符按 Delete 仍向右删字，按 Ctrl-D 杀任务退出
+    stuck_started = asyncio.Event()
+    stuck_release = asyncio.Event()
+
+    async def _blocking_turn(_messages):
+        stuck_started.set()
+        await stuck_release.wait()
+        return [ToolCall("t1", "run_command", {"command": "echo done"}), Usage(1, 1)]
+
+    b_run = ScriptedBackend([_blocking_turn])
+    app_run = TuiApp(
+        TUIConfig(
+            scope=None,
+            scope_source="",
+            backend=b_run,
+            model_label="k3-r19",
+            engagements_dir=tmp_path / "eng_run",
+            config_home=tmp_path / "home_run",
+            wait_on_finish=True,
+            show_landing=False,
+        )
+    )
+    async with app_run.run_test(headless=True, size=(110, 36)) as pilot:
+        main = await enter_main(app_run, pilot)
+        app_run.submit_text("长耗时运行测试")
+        await wait_for(lambda: stuck_started.is_set())
+
+        box = main.input_dock.input_box
+        box.focus()
+        await pilot.press(*"abc")
+        await wait_for(lambda: box.value == "abc")
+        await pilot.press("home")
+        await pilot.press("delete")
+        await wait_for(lambda: box.value == "bc")
+
+        # 光标处于首字符时 ctrl+d 必须触发退出而非删除 "b"
+        await pilot.press("ctrl+d")
+        await wait_for(lambda: not app_run.is_running)
+        assert box.value == "bc"
+    stuck_release.set()
+    assert app_run._final_result is not None
+    assert app_run._final_result.status == "killed"
+    assert app_run._exit_code() == 130
+    assert app_run.return_value == 130
+    assert b_run.aclose_calls == 1

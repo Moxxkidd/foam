@@ -1882,6 +1882,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/model", "查看/切换模型或 profile"),
     ("/target", "查看/设定授权目标(-t)"),
     ("/scope", "查看/启用可选 scope 护栏"),
+    ("/exit", "退出 TUI(若任务仍在跑将触发 kill)"),
 ]
 
 
@@ -1897,15 +1898,22 @@ _DEFAULT_INPUT_HINT = (
     "Enter 发送 · Ctrl+J 换行 · ↑/↓ 历史 · Esc 取消草稿(Ctrl+R 恢复)"
 )
 
+_TEXTAREA_REBOUND_ACTIONS = {
+    "cut": "super+x",
+    "copy": "super+c",
+    "delete_right": "delete",
+}
+
 
 def _textarea_bindings_without_safety() -> list[Binding]:
-    """保留 TextArea 编辑键位,移除 ctrl+c/ctrl+x 让安全终止控制面绝对优先。"""
+    """保留 TextArea 编辑键位,移除 ctrl+c/ctrl+x/ctrl+d 让安全与退出快捷键优先。"""
     cleaned: list[Binding] = []
     for b in TextArea.BINDINGS:
-        if b.action == "cut":
+        rebound_key = _TEXTAREA_REBOUND_ACTIONS.get(b.action)
+        if rebound_key is not None:
             cleaned.append(
                 Binding(
-                    "super+x",
+                    rebound_key,
                     b.action,
                     b.description,
                     show=b.show,
@@ -1917,22 +1925,7 @@ def _textarea_bindings_without_safety() -> list[Binding]:
                     group=b.group,
                 )
             )
-        elif b.action == "copy":
-            cleaned.append(
-                Binding(
-                    "super+c",
-                    b.action,
-                    b.description,
-                    show=b.show,
-                    key_display=b.key_display,
-                    priority=b.priority,
-                    tooltip=b.tooltip,
-                    id=b.id,
-                    system=b.system,
-                    group=b.group,
-                )
-            )
-        elif b.key not in ("ctrl+c", "ctrl+x"):
+        elif b.key not in ("ctrl+c", "ctrl+x", "ctrl+d"):
             cleaned.append(b)
     cleaned.append(Binding("ctrl+r", "restore_draft", "恢复草稿", show=False))
     return cleaned
