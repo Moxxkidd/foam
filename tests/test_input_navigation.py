@@ -673,10 +673,14 @@ async def test_exit_command_and_ctrl_d_quit_shortcuts(tmp_path: Path) -> None:
         assert "/exit" in help_txt
 
         app_end.submit_text("完成单轮即终态")
-        await wait_for(
-            lambda: app_end._final_result is not None and app_end.runtime_closed
-        )
         assert "Ctrl-D" in _PLACEHOLDER_ENDED and "/exit" in _PLACEHOLDER_ENDED
+        await wait_for(
+            lambda: (
+                app_end._final_result is not None
+                and app_end.runtime_closed
+                and main.input_dock.input_box.placeholder == _PLACEHOLDER_ENDED
+            )
+        )
         assert main.input_dock.input_box.placeholder == _PLACEHOLDER_ENDED
 
         app_end.submit_text("/exit")

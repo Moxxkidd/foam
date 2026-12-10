@@ -426,8 +426,17 @@ def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 1.0) -> bool
         return False
 
 
+def _stderr_offers_password_auth(stderr: str) -> bool:
+    """检查 OpenSSH BatchMode 拒绝消息中服务端是否宣告支持 password 认证。"""
+    m = re.search(r"Permission denied \(([^)]+)\)", stderr)
+    if not m:
+        return False
+    methods = {tok.strip().lower() for tok in m.group(1).split(",")}
+    return "password" in methods
+
+
 async def _ssh_would_prompt_password() -> bool:
-    """BatchMode + 仅密码探测:返回非 0 说明会走到交互口令提示。"""
+    """BatchMode + 仅密码探测:非 0 且服务端确含 password 认证才走交互提示测试。"""
     try:
         proc = await asyncio.create_subprocess_exec(
             "ssh", "-o", "BatchMode=yes", "-o", "PreferredAuthentications=password",
@@ -435,12 +444,20 @@ async def _ssh_would_prompt_password() -> bool:
             "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=3",
             "localhost", "true",
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, "LC_ALL": "C"},
         )
-        await asyncio.wait_for(proc.wait(), timeout=10)
-    except (OSError, TimeoutError):
+        try:
+            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=10)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return False
+    except OSError:
         return False
-    return proc.returncode != 0
+    if proc.returncode == 0:
+        return False
+    return _stderr_offers_password_auth(stderr_bytes.decode("utf-8", errors="replace"))
 
 
 async def test_ssh_localhost_password_prompt(tool):
@@ -461,6 +478,25 @@ async def test_ssh_localhost_password_prompt(tool):
     assert r["matched"] is True
     assert any(e["prompt_type"] == "password" for e in r["events"])
     await tool.session_close(s["session_id"])
+
+
+def test_ssh_password_auth_probe_parser():
+    """防止 AWS 等禁用口令仅回 Permission denied (publickey) 误触发提示测试。"""
+    assert _stderr_offers_password_auth(
+        "runner@localhost: Permission denied (publickey,password).\n"
+    )
+    assert _stderr_offers_password_auth("Permission denied (password).\n")
+    assert _stderr_offers_password_auth(
+        "runner@localhost: Permission denied "
+        "(publickey,keyboard-interactive,password).\n"
+    )
+    assert not _stderr_offers_password_auth(
+        "runner@localhost: Permission denied (publickey).\n"
+    )
+    assert not _stderr_offers_password_auth(
+        "ssh: connect to host localhost port 22: Connection refused\n"
+    )
+    assert not _stderr_offers_password_auth("")
 
 
 # ---------- 验收 4:msfconsole(非 Kali skip,待 Kali 实测补跑) ----------
