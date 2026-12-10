@@ -1537,3 +1537,9 @@ WP-13(整合)依赖全部
   2. **干净打包与独立隔离安装**：`/tmp` 构建 `foam-0.2.0` wheel（385547 B）/ sdist（354715 B）/ `SHA256SUMS`（178 B），sdist 白名单零泄漏、51/51 成员重构 SHA-256 全等；独立 Python 3.12.14 venv 隔离安装后通过 `foam/fm --version`、`doctor --json`、6 次 `127.0.0.1` OpenAI 兼容回环请求（`target_only` 与 `scope_guard` 均 `run_state="closed"`、`liveness="gone"`、`verify="pass"`）及已安装 TUI `TasksScreen -> TaskResultScreen` 无头只读冒烟；
   3. **CI、文档与全量门禁**：`db865cb` GitHub Actions run `46790321929`（`attempt=1`）5/5 job 全绿；补全 [v0.3.0.md](releases/v0.3.0.md) 交付 SHA 索引、迁移/兼容/回退说明与版本历史核实；修正 [test_tui.py](../tests/test_tui.py) 装配失败清理任务的时序等待竞态（不改生产代码）后，`ruff check .`、`git diff --check`、TUI 零硬编码品牌串全绿，沙盒外全量 `.venv/bin/python -m pytest -q` 通过 **`1066 passed, 41 skipped in 343.87s (0:05:43)`**。
 - **未闭环门与边界**：当前源码仍为 `0.2.0`（未 bump 版本、未打 `v0.3.0` tag、未建 GitHub Release）；发布门槛中的 **真人/真机总验收门（`R19-AC03` 真实终端与真实中文 IME、`R16-C`/`R17-C` 至少 3 位非开发者集中试用与 100 条发现查找计时）** 保持 `[ ]` 未勾选、公开标为未验证，等待按验收手册实测或用户明确裁定延期与发布授权。根目录未跟踪 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。
+
+
+## 当前状态（2026-12-10：v0.3.0 发布候选准备就绪，待 CI 与发版回验）
+
+- 2026-12-03 修复 VS Code 集成终端 `Ctrl+Q` 冲突（`ba6c53f`：新增 `/exit` 与 `Ctrl+D` 退出并同步 Kali `pipx` 安装）。2026-12-10 用户 1 人在 VS Code 集成终端 SSH 连 Kali 2025.3 实测 `/tmp/foam-trial-100/20261203-trial-100` 成果工作台、中文输入法与退出均正常；用户明确裁定：窄屏 `TaskResultScreen` UX 边界记档留后续优化，≥3 位非开发者集中试用（`R16-C`/`R17-C`）与多终端/本地 Linux 桌面原生 IME（`R19-AC03`）沿用 `v0.2.0` 先例公开标为未验证并延期放行，授权执行 `v0.3.0` 完整发版流程（不发 PyPI、不改历史 tag）。
+- 本轮候选准备已将 [pyproject.toml](../pyproject.toml) 与 [__init__.py](../src/foam/__init__.py) bump 至 `0.3.0`，同步归档 [R16](items/R16.md)、[R17](items/R17.md)、[R19](items/R19.md)、[v0.3.0.md](releases/v0.3.0.md) 与 [README.md](../README.md)；即将运行候选全量回归、CI、干净打包、隔离回环与 draft 下载回验。根目录未跟踪 `kimi-debug-session_-20261104-034209.zip` 继续排除。

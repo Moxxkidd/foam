@@ -41,11 +41,13 @@ Foam 之于授权安全测试。
   分别核验审计链、产物 hash、证据引用和覆盖状态,不改被检查数据。
 
 **边界**:PTY 会话命令与输入不经过 `run_command` 的命令级 scope 检查;
-审计可见不等于授权隔离。v0.2.0 的 protected 网络边界仅支持以 root 启动的
+审计可见不等于授权隔离。`protected` 网络边界仅支持以 root 启动的
 Linux 与 CIDR scope,不支持 raw socket/AF_PACKET 或入站监听;创建、恢复或换代
-失败会停止,不静默回退 legacy。真实 Kali 的受支持安装与 protected 用户旅程
-尚未验收并明确延期,既有 Docker/linuxkit 结果不冒充 Kali。本地哈希链也未外部
-锚定,不能证明未截尾或整体重写。
+失败会停止,不静默回退 legacy。真实 Kali(Kali Rolling 2025.3 /
+`6.12.38+kali-arm64` / Python 3.13.7)受支持安装与前置诊断已在 `main`
+完成 R29-B 验收并随 v0.3.0 交付(此前 `v0.2.0` tag 保持不动);`scope_guard`
+下的 `session_open` 参数级护栏排期 R31(v0.4.0)。本地哈希链也未外部锚定,
+不能证明未截尾或整体重写。
 
 ## 法律与边界
 
@@ -119,7 +121,7 @@ Python 或源码目录代替:
 
 ```bash
 sudo python3 -m venv /opt/foam
-sudo /opt/foam/bin/pip install /path/to/foam-0.2.0-py3-none-any.whl
+sudo /opt/foam/bin/pip install /path/to/foam-0.3.0-py3-none-any.whl
 ```
 
 `/opt`、`/opt/foam`、venv 解释器的解析路径以及安装后的 helper 源路径必须
@@ -161,15 +163,15 @@ Rolling 2025.3)默认 `sudo` 配置下 `HOME` 会重置为 `/root`,此时 profil
 `6.12.38+kali-arm64` / Python 3.13.7)完成 R29-B AC01–AC04 实测验收;此前已发布
 的 `v0.2.0` tag 保持不动,仅含 R29-A 文档与诊断约定。
 
-## v0.2.0 已知边界
+## v0.3.0 已知边界
 
-- 旧版本 TUI 不持单写者锁,不能与新版形成互斥;不得手删 `engagement.lock`。
-- macOS 进程身份使用秒级启动时间,同秒 PID reuse 仍可能误认;
-  `test_status_pid_reuse_and_stale` 曾因 fixture 共享时间戳在 CI 失败,现已改为每例独立时钟。
-- R14-A/B/D 只覆盖收窄的笔记上下文、已定位总结框架/命令与权限证据;其他表达
-  保持保守或通用路径。真实 token 节省(R22)与真实能力失败频率(R30)未证。
-- 本版没有新 SQLite schema;`heartbeat.json` 是独立 0600 活性快照,R14-C 的
-  JobExitEvent 新字段在末尾提供默认值。既有 v4 索引迁移与备份规则不变。
+- `--workdir DIR` 现已统一为精确 engagement 目录,传入父目录须改用 `--workdir-parent PARENT_DIR`;对既有子任务父目录或 `engagements` 目录传 `--workdir` 将以退出码 `2` 拒绝并打印迁移提示。
+- 默认 `legacy` / `target_only` 模式下命令行与 PTY 不施加参数级越界拦截;`scope_guard` 下的 `session_open` 参数级护栏已排期 R31(v0.4.0)。
+- TUI 成果工作台与 `state_query` 默认经 `mask_secret` 脱敏凭证,而 `foam report` 默认导出全值凭证(需分享请显式传 `--redact`)。
+- TUI 成果工作台(`TaskResultScreen`)在较窄终端面板(约 65–80 列)下,左列发现条目会截断末段 IP 与标题、筛选/翻页快捷键提示被裁,且按 `e` 预览区位于详情折叠区下方(需向下滚动查看),已记入边界待后续优化;VS Code 集成终端可使用 `/exit` 或 `Ctrl+D` 退出(规避 `Ctrl+Q` 冲突)。
+- 已完成 1 人在 VS Code 集成终端 SSH 连 Kali 2025.3 下的成果工作台、中文输入法与退出自测;**≥3 位非开发者集中试用与多终端/本地 Linux 桌面原生 IME(fcitx5/ibus)矩阵经裁定公开标为未验证并延期**。
+- 旧版本(v0.1.x 及更早)TUI 不持单写者锁,不能与新版并发写入同一目录;不得手删 `engagement.lock`。macOS 进程身份使用秒级启动时间,同秒 PID reuse 仍可能误认。
+- R14-A/B/D 只覆盖收窄的笔记上下文、已定位总结框架/命令与权限证据;真实 token 节省(R22)与真实能力失败频率(R30)未证。SQLite `SCHEMA_VERSION` 维持 `4`,无破坏性表结构迁移。
 
 ## 配置持久化
 
@@ -217,7 +219,7 @@ key/token/secret 字样的键一律剔除、不落盘。
 
 ## 文档
 
-- 当前候选、迁移/回退与发布证据:`docs/releases/v0.2.0.md`
+- 当前候选、迁移/回退与发布证据:`docs/releases/v0.3.0.md`
 - R 条目规格与逐条验收:`docs/items/README.md`
 - 战绩表与证据说明:`docs/track-record.md`
 - 实弹报告:`docs/e2e/scenario1-report.md`、`docs/demo/scenario2-report.md`、
@@ -227,6 +229,15 @@ key/token/secret 字样的键一律剔除、不落盘。
 - 历史 WP 规格与核销:`docs/work-packages/`、`docs/spec-verification.md`
 
 ## 项目状态
+
+**v0.3.0 发布候选验证中**(2026-12-10):涵盖 R29-B 真 Kali protected 验收、Strix
+Target + Instruction 默认体验对齐、`LandingScreen` 与 `/model`、完整任务体验
+R15–R20(统一 `/tasks` 与只读发现工作台、只读状态事件投影、`/finish` 优雅收尾、
+多行粘贴保护与 80/110/160 响应式导航、万级事件性能与 `ENOSPC` 韧性)及 VS Code
+`/exit`/`Ctrl+D` 退出适配。已完成 1 人 VS Code SSH 连 Kali 2025.3 自测;
+**≥3 位非开发者集中试用与多终端/本地 Linux 桌面原生 IME 矩阵经裁定公开标为未验证并延期**。
+当前正在运行发布候选 CI、干净构建与隔离安装回验,尚未创建 `v0.3.0` tag 或发布
+Release;详见 `docs/releases/v0.3.0.md`。
 
 **[v0.2.0 已发布](https://github.com/Moxxkidd/foam/releases/tag/v0.2.0)**
 (2026-11-14):包含 R10 研究结论、R11 Linux protected 执行边界、R12 预算与恢复、
