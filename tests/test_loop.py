@@ -2747,3 +2747,398 @@ async def test_loop_target_only_allows_commands_until_scope_enabled(tmp_path):
         if line.strip()
     ]
     assert any(r["kind"] == KIND_EXEC_DENIED for r in records_after)
+
+
+# ---------------------------------------------------------------------------
+# R31:session_open 参数级 scope 护栏对齐(仅检 session_open,禁检 session_send)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_violations", "reason_needle"),
+    [
+        ("ssh root@198.51.100.9", ["198.51.100.9"], "198.51.100.9"),
+        (
+            "ssh root@evil.testonly.invalid",
+            ["evil.testonly.invalid"],
+            "evil.testonly.invalid",
+        ),
+        (
+            "curl https://evil.testonly.invalid/admin",
+            ["https://evil.testonly.invalid/admin"],
+            "https://evil.testonly.invalid/admin",
+        ),
+        ("ssh 'unclosed", [], "无法静态解析"),
+    ],
+)
+async def test_r31_session_open_out_of_scope_denied(
+    tmp_path, monkeypatch, command, expected_violations, reason_needle
+):
+    """R31-AC01/AC05:scope_guard 下 session_open 越界或未闭合引号被拒绝,
+    不创建子进程与转录文件,触发 on_guard,单写 session_op(outcome="denied")
+    且绝不双写 exec_request/exec_denied。"""
+    session = SessionTool(tmp_path / "sess")
+    spawn_called = False
+
+    async def _guard_spy(command: str):
+        nonlocal spawn_called
+        spawn_called = True
+        return {"session_id": "s-spy0000001", "status": "running", "command": command}
+
+    monkeypatch.setattr(session, "session_open", _guard_spy)
+
+    decisions = []
+
+    class _GuardObserver(LoopObserver):
+        def on_guard(self, decision) -> None:
+            decisions.append(decision)
+
+    env = make_session_loop(
+        tmp_path,
+        [
+            [ToolCall("tc-deny", "session_open", {"command": command}), Usage(1, 1)],
+            [TextDelta("被护栏拦下,改用界内目标。"), Usage(1, 1)],
+        ],
+        session=session,
+        loop_kw={"observer": _GuardObserver()},
+    )
+    result = await env.loop.run("测试 session_open 越界拒绝")
+    assert result.status == "finished"
+
+    # 未触发底层 session_open,无子进程、无会话、无转录文件
+    assert spawn_called is False
+    assert (await session.session_list())["count"] == 0
+    assert list((tmp_path / "sess").iterdir()) == []
+
+    # 触发 observer.on_guard(decision)
+    assert len(decisions) == 1
+    assert decisions[0].allowed is False
+    assert list(decisions[0].violations) == expected_violations
+
+    # 返回同构 denied_by_scope_guard 纠正载荷给模型
+    tool_msgs = tool_messages(env, "tc-deny")
+    assert len(tool_msgs) == 1
+    payload = json.loads(tool_msgs[0].content)
+    assert payload["status"] == "denied_by_scope_guard"
+    assert payload["violations"] == expected_violations
+    assert reason_needle in payload["reason"]
+
+    # 审计链单写 1 条 session_op(outcome="denied"),严禁双写 exec_request/exec_denied
+    records = audit_records(env)
+    assert not any(
+        r["kind"] in (KIND_EXEC_REQUEST, KIND_EXEC_DENIED) for r in records
+    )
+    ops = session_op_payloads(env)
+    assert len(ops) == 1
+    p = ops[0]
+    assert_session_op_common(p, env, call_id="tc-deny", op="session_open")
+    assert p["outcome"] == "denied"
+    assert p["command"] == command
+    assert p["session_id"] is None
+    assert p["violations"] == expected_violations
+    assert p["error"] == "denied_by_scope_guard"
+    assert verify(env.audit_path)
+
+
+async def test_r31_session_open_in_scope_and_no_target_allowed(tmp_path):
+    """R31-AC02/AC05:scope_guard 下界内目标(127.0.0.1)与无网络目标命令
+    正常打开会话、零误拒,且同样不双写 exec_request。"""
+    decisions = []
+
+    class _GuardObserver(LoopObserver):
+        def on_guard(self, decision) -> None:
+            decisions.append(decision)
+
+    env = make_session_loop(
+        tmp_path,
+        [
+            [
+                ToolCall(
+                    "tc-in",
+                    "session_open",
+                    {"command": "echo ssh user@127.0.0.1 ; cat"},
+                ),
+                Usage(1, 1),
+            ],
+            [
+                ToolCall(
+                    "tc-notarget",
+                    "session_open",
+                    {"command": "python3 -c 'import sys; sys.stdin.read()'"},
+                ),
+                Usage(1, 1),
+            ],
+            [TextDelta("均已放行。"), Usage(1, 1)],
+        ],
+        loop_kw={"observer": _GuardObserver()},
+    )
+    result = await env.loop.run("测试界内与无目标 session_open")
+    assert result.status == "finished"
+
+    assert len(decisions) == 2
+    assert all(d.allowed is True for d in decisions)
+    assert decisions[0].targets == ("127.0.0.1",)
+    assert decisions[1].targets == ()
+
+    for cid in ("tc-in", "tc-notarget"):
+        msg = json.loads(tool_messages(env, cid)[0].content)
+        assert msg["session_id"].startswith("s-")
+        assert msg.get("status") != "denied_by_scope_guard"
+
+    records = audit_records(env)
+    assert not any(
+        r["kind"] in (KIND_EXEC_REQUEST, KIND_EXEC_DENIED) for r in records
+    )
+    ops = session_op_payloads(env)
+    assert [p["outcome"] for p in ops] == ["ok", "ok"]
+    assert verify(env.audit_path)
+
+
+async def test_r31_session_open_target_only_no_interception(tmp_path):
+    """R31-AC03:默认 target_only 模式(scope=None)下 session_open 100% 不介入,
+    不调 on_guard、不拦截、行为与既有逐字节一致。"""
+    session = SessionTool(tmp_path / "sess")
+    bash = BashTool(tmp_path / "outputs")
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    registry = ToolRegistry()
+    registry.register_module(TOOL_SCHEMAS, bash.dispatch)
+    registry.register_module(SESSION_TOOL_SCHEMAS, session.dispatch)
+    decisions = []
+
+    class _GuardObserver(LoopObserver):
+        def on_guard(self, decision) -> None:
+            decisions.append(decision)
+
+    backend = FakeBackend(
+        [
+            [
+                ToolCall(
+                    "tc-to",
+                    "session_open",
+                    {"command": "echo 198.51.100.9 ; cat"},
+                ),
+                Usage(1, 1),
+            ],
+            [TextDelta("target_only 正常完成。"), Usage(1, 1)],
+        ]
+    )
+    loop = AgentLoop(
+        backend=backend,
+        bash=bash,
+        scope=None,
+        audit=audit,
+        workdir=tmp_path,
+        system_prompt=build_system_prompt(workdir=tmp_path, guard_enabled=False),
+        registry=registry,
+        session=session,
+        observer=_GuardObserver(),
+    )
+    result = await loop.run("target_only 会话")
+    audit.close()
+    assert result.status == "finished"
+    assert decisions == []
+
+    tool_msg = next(
+        m for m in loop.messages if m.role == "tool" and m.tool_call_id == "tc-to"
+    )
+    payload = json.loads(tool_msg.content)
+    assert payload["session_id"].startswith("s-")
+
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert not any(
+        r["kind"] in (KIND_EXEC_REQUEST, KIND_EXEC_DENIED) for r in records
+    )
+    ops = [r["payload"] for r in records if r["kind"] == "session_op"]
+    assert len(ops) == 1
+    assert ops[0]["outcome"] == "ok"
+    assert verify(tmp_path / "audit.jsonl")
+
+
+async def test_r31_session_send_not_checked_and_no_plaintext_audit(tmp_path):
+    """R31-AC04:scope_guard 下 session_send 发送含单双引号口令或圈外 IP
+    字面量绝不触发参数级护栏拒绝,且审计链仍零明文泄漏(守住 R07-AC04)。"""
+    pw_quote = "P@ss'word1"
+    pw_dquote = 'P@ss"word2'
+    pw_ip = "Pass@198.51.100.9"
+    decisions = []
+    holder: dict = {}
+
+    class _GuardObserver(LoopObserver):
+        def on_guard(self, decision) -> None:
+            decisions.append(decision)
+
+    async def _send_quote(messages):
+        sid = _extract_session_id(messages, "tc-open")
+        holder["sid"] = sid
+        return [
+            ToolCall("tc-s1", "session_send", {"session_id": sid, "text": pw_quote}),
+            ToolCall("tc-s2", "session_send", {"session_id": sid, "text": pw_dquote}),
+            ToolCall("tc-s3", "session_send", {"session_id": sid, "text": pw_ip}),
+            ToolCall(
+                "tc-r",
+                "session_read",
+                {"session_id": sid, "wait_pattern": "GOT_ALL", "timeout_seconds": 5},
+            ),
+            ToolCall("tc-c", "session_close", {"session_id": sid}),
+            Usage(1, 1),
+        ]
+
+    env = make_session_loop(
+        tmp_path,
+        [
+            [
+                ToolCall(
+                    "tc-open",
+                    "session_open",
+                    {
+                        "command": (
+                            "python3 -c 'import sys; "
+                            "vals=[sys.stdin.readline().strip() for _ in range(3)]; "
+                            "print(\"GOT_ALL\" if all(vals) else \"FAIL\", flush=True)'"
+                        )
+                    },
+                ),
+                Usage(1, 1),
+            ],
+            _send_quote,
+            [TextDelta("发送完成。"), Usage(1, 1)],
+        ],
+        loop_kw={"observer": _GuardObserver()},
+    )
+    result = await env.loop.run("口令与圈外IP文本发送")
+    assert result.status == "finished"
+
+    # on_guard 仅对 session_open 触发 1 次,绝不对 session_send 触发
+    assert len(decisions) == 1
+    assert decisions[0].allowed is True
+
+    for cid in ("tc-s1", "tc-s2", "tc-s3"):
+        res = json.loads(tool_messages(env, cid)[0].content)
+        assert res.get("status") != "denied_by_scope_guard"
+        assert "error" not in res
+    read_res = json.loads(tool_messages(env, "tc-r")[0].content)
+    assert read_res["matched"] is True
+
+    # 守住 R07-AC04:audit.jsonl 全文不含口令明文或圈外 IP 文本
+    audit_text = env.audit_path.read_text(encoding="utf-8")
+    assert pw_quote not in audit_text
+    assert pw_dquote not in audit_text
+    assert pw_ip not in audit_text
+    assert "198.51.100.9" not in audit_text
+    sends = [p for p in session_op_payloads(env) if p["op"] == "session_send"]
+    assert [p["outcome"] for p in sends] == ["ok", "ok", "ok"]
+    assert [p["bytes"] for p in sends] == [
+        len(pw_quote.encode("utf-8")),
+        len(pw_dquote.encode("utf-8")),
+        len(pw_ip.encode("utf-8")),
+    ]
+    assert verify(env.audit_path)
+
+
+async def test_r31_session_open_empty_command_rejected_in_scope_guard(tmp_path):
+    """scope_guard 下空白 command 立即报错并落 session_op(outcome="error"),
+    不创建子进程、不调用 check_command/on_guard。"""
+    decisions = []
+
+    class _GuardObserver(LoopObserver):
+        def on_guard(self, decision) -> None:
+            decisions.append(decision)
+
+    env = make_session_loop(
+        tmp_path,
+        [
+            [ToolCall("tc-empty", "session_open", {"command": "   "}), Usage(1, 1)],
+            [TextDelta("收到错误。"), Usage(1, 1)],
+        ],
+        loop_kw={"observer": _GuardObserver()},
+    )
+    result = await env.loop.run("空白命令测试")
+    assert result.status == "finished"
+    assert decisions == []
+    payload = json.loads(tool_messages(env, "tc-empty")[0].content)
+    assert "非空字符串" in payload["error"]
+    ops = session_op_payloads(env)
+    assert len(ops) == 1
+    assert ops[0]["op"] == "session_open"
+    assert ops[0]["outcome"] == "error"
+    assert ops[0]["session_id"] is None
+    assert list((tmp_path / "sess").iterdir()) == []
+    assert verify(env.audit_path)
+
+
+async def test_r31_session_open_replace_scope_takes_effect(tmp_path):
+    """target_only 运行期经 replace_scope 启用 scope 后,后续 session_open 立即受检。"""
+    session = SessionTool(tmp_path / "sess")
+    bash = BashTool(tmp_path / "outputs")
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    registry = ToolRegistry()
+    registry.register_module(TOOL_SCHEMAS, bash.dispatch)
+    registry.register_module(SESSION_TOOL_SCHEMAS, session.dispatch)
+    idle_event = asyncio.Event()
+
+    class _IdleObserver(LoopObserver):
+        def on_status(self, status: str) -> None:
+            if status == "idle":
+                idle_event.set()
+
+    backend = FakeBackend(
+        [
+            [
+                ToolCall(
+                    "tc-1", "session_open", {"command": "echo 198.51.100.9 ; cat"}
+                ),
+                Usage(1, 1),
+            ],
+            [TextDelta("第一步已开"), Usage(1, 1)],
+            [
+                ToolCall(
+                    "tc-2", "session_open", {"command": "echo 198.51.100.9 ; cat"}
+                ),
+                Usage(1, 1),
+            ],
+            [TextDelta("热开启后被拦"), Usage(1, 1)],
+        ]
+    )
+    loop = AgentLoop(
+        backend=backend,
+        bash=bash,
+        scope=None,
+        audit=audit,
+        workdir=tmp_path,
+        system_prompt=build_system_prompt(workdir=tmp_path, guard_enabled=False),
+        registry=registry,
+        session=session,
+        observer=_IdleObserver(),
+        wait_on_finish=True,
+    )
+    task = asyncio.create_task(loop.run("target_only 转 scope_guard"))
+    await asyncio.wait_for(idle_event.wait(), timeout=5)
+    idle_event.clear()
+
+    await loop.replace_scope(parse_scope("127.0.0.0/8\n"))
+    loop.interject("再试一次")
+    await asyncio.wait_for(idle_event.wait(), timeout=5)
+    loop.kill("done")
+    result = await asyncio.wait_for(task, timeout=5)
+    assert result.status == "killed"
+    audit.close()
+
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert not any(
+        r["kind"] in (KIND_EXEC_REQUEST, KIND_EXEC_DENIED) for r in records
+    )
+    ops = [r["payload"] for r in records if r["kind"] == "session_op"]
+    assert [(p["call_id"], p["outcome"]) for p in ops] == [
+        ("tc-1", "ok"),
+        ("tc-2", "denied"),
+    ]
+    assert ops[1]["violations"] == ["198.51.100.9"]
+    assert verify(tmp_path / "audit.jsonl")

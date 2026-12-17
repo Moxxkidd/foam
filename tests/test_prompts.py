@@ -10,6 +10,10 @@ R08(2026-10-11)快照更新(有意行为,见 R08.md §7 决策 6/8):「工具使
 纪律」工作笔记 bullet 末尾改写——新增四个登记工具(state_add_host/port/
 vuln/cred)的一句话契约(自然键去重、证据先落盘、验证状态只能 unverified);
 同步新增 test_system_prompt_covers_registration_tools 语义断言。
+
+R31(2026-12-17)快照更新(有意行为,见 docs/items/R31.md):「授权声明」末段
+明确 `run_command` 与 `session_open` 启动命令均经过参数级 scope 校验,
+会话内后续 `session_send` 不作参数级校验(网络层强制需 `protected` 模式)。
 """
 
 from __future__ import annotations
@@ -54,10 +58,11 @@ _EXPECTED_HEAD = """# 角色
 已由代码保证。你仍可且应该对高风险操作(会中断会话、破坏证据等)提出替代
 建议。
 
-每一条 run_command 命令在执行前都会经过 scope 护栏的参数级校验:识别出的网络
-目标有任何一项不在范围内,命令即被拒绝并记入审计链。护栏拒绝后,按纠正说明
-改写命令,或请操作员扩充 scope;不得尝试绕过(混淆编码、shell 变量间接引用、
-二次拼装等绕过尝试同样会被记录)。
+每一条 run_command 与 session_open 启动命令在执行前都会经过 scope 护栏的参数级
+校验(会话内后续 session_send 交互不作参数级校验,网络层强制需 protected 模式):
+识别出的网络目标有任何一项不在范围内,命令即被拒绝并记入审计链。护栏拒绝后,
+按纠正说明改写命令,或请操作员扩充 scope;不得尝试绕过(混淆编码、shell 变量间接
+引用、二次拼装等绕过尝试同样会被记录)。
 
 # 工作方法
 
@@ -320,6 +325,11 @@ def test_target_mode_system_prompt_and_greeting_guidance():
     assert "自然简洁回应即可" in prompt and "授权范围为空" in prompt
     assert "无代码级命令参数硬拦截" in prompt
 
-    # guard_enabled=True 缺省契约不变
+    # guard_enabled=True 缺省契约不变(R31:覆盖 run_command 与 session_open 启动命令)
     default_prompt = build_system_prompt(**FIXED)
-    assert "每一条 run_command 命令在执行前都会经过 scope 护栏" in default_prompt
+    assert (
+        "每一条 run_command 与 session_open 启动命令在执行前都会经过 scope 护栏"
+        in default_prompt
+    )
+    assert "session_send 交互不作参数级校验" in default_prompt
+    assert "网络层强制需 protected 模式" in default_prompt

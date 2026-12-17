@@ -33,21 +33,24 @@ Foam 之于授权安全测试。
 - **解析增强 + 状态索引**:nmap / sqlmap / gobuster / nikto / hydra /
   whatweb 输出自动解析为原子事实,写入 SQLite 索引(hosts / ports /
   creds / vulns / loot);未识别的工具回退通用路径,不影响执行。
-- **scope 护栏**:每条 `run_command` 先经授权范围校验,越界拒绝并向模型
-  返回可行动的纠正说明;放行与拒绝全程留痕。
+- **scope 护栏**:启用 `scope_guard` 后,每条 `run_command` 与 `session_open`
+  启动命令先经授权范围参数级校验,越界拒绝并向模型返回可行动的纠正说明;
+  放行与拒绝全程留痕。
 - **哈希链审计**:append-only JSONL,语义字段级防篡改;`replay`
   先校验后只读重放,链断即拒。
 - **证据清单与只读核验**:run 终态自动生成 manifest 与结项页;`verify`
   分别核验审计链、产物 hash、证据引用和覆盖状态,不改被检查数据。
 
-**边界**:PTY 会话命令与输入不经过 `run_command` 的命令级 scope 检查;
-审计可见不等于授权隔离。`protected` 网络边界仅支持以 root 启动的
-Linux 与 CIDR scope,不支持 raw socket/AF_PACKET 或入站监听;创建、恢复或换代
-失败会停止,不静默回退 legacy。真实 Kali(Kali Rolling 2025.3 /
-`6.12.38+kali-arm64` / Python 3.13.7)受支持安装与前置诊断已在 `main`
-完成 R29-B 验收并随 v0.3.0 交付(此前 `v0.2.0` tag 保持不动);`scope_guard`
-下的 `session_open` 参数级护栏排期 R31(v0.4.0)。本地哈希链也未外部锚定,
-不能证明未截尾或整体重写。
+**边界**:在 `scope_guard` 模式下仅 `run_command` 与 `session_open` 启动命令
+经过参数级 scope 检查,会话内后续 `session_send` 交互输入不作参数级校验(防含
+引号或数字串口令误杀并守住零明文审计红线),会话内出站仍需 `protected` 网络层
+强制;审计可见不等于授权隔离。默认 `target_only` 模式下命令行与 PTY 均不施加
+参数级越界拦截。`protected` 网络边界仅支持以 root 启动的 Linux 与 CIDR scope,
+不支持 raw socket/AF_PACKET 或入站监听;创建、恢复或换代失败会停止,不静默回退
+legacy。真实 Kali(Kali Rolling 2025.3 / `6.12.38+kali-arm64` / Python 3.13.7)
+受支持安装与前置诊断已在 `main` 完成 R29-B 验收并随 v0.3.0 交付(此前 `v0.2.0`
+tag 保持不动);`scope_guard` 下的 `session_open` 参数级护栏(R31)已在 `main`
+落地(归属 v0.4.0 计划)。本地哈希链也未外部锚定,不能证明未截尾或整体重写。
 
 ## 法律与边界
 
@@ -87,7 +90,7 @@ foam report engagements/<id> --redact --out report-share.md
 
 默认以 `legacy` + Target + Instruction 模式运行(不强制 `--execution-mode` 或
 `scope` 硬拦截);显式传入 `--scope`/`--scope-text` 或在 TUI 执行 `/scope <描述>`
-可按需启用 Bash 参数级护栏(无网络强制,工具继承完整环境)。显式传入
+可按需启用参数级护栏(覆盖 `run_command` 与 `session_open` 启动命令,无网络强制,工具继承完整环境)。显式传入
 `--protected` 或 `--execution-mode protected` 启用 Linux 网络隔离边界——当前仅支持
 已以 root 启动 Foam 的 Linux,且 scope/CIDR 目标只能含 CIDR;创建或换代失败会
 停止执行,绝不自动回退 legacy。protected 的 `/scope` 换代会作废旧 job/PTY 并
@@ -166,7 +169,7 @@ Rolling 2025.3)默认 `sudo` 配置下 `HOME` 会重置为 `/root`,此时 profil
 ## v0.3.0 已知边界
 
 - `--workdir DIR` 现已统一为精确 engagement 目录,传入父目录须改用 `--workdir-parent PARENT_DIR`;对既有子任务父目录或 `engagements` 目录传 `--workdir` 将以退出码 `2` 拒绝并打印迁移提示。
-- 默认 `legacy` / `target_only` 模式下命令行与 PTY 不施加参数级越界拦截;`scope_guard` 下的 `session_open` 参数级护栏已排期 R31(v0.4.0)。
+- 默认 `legacy` / `target_only` 模式下命令行与 PTY 不施加参数级越界拦截;v0.3.0 tag 未含 `scope_guard` 下的 `session_open` 参数级护栏,现已在 `main` 落地 R31(归属 v0.4.0;仅检 `session_open` 启动命令,不检 `session_send`,会话内后续交互仍需 `protected` 网络层强制)。
 - TUI 成果工作台与 `state_query` 默认经 `mask_secret` 脱敏凭证,而 `foam report` 默认导出全值凭证(需分享请显式传 `--redact`)。
 - TUI 成果工作台(`TaskResultScreen`)在较窄终端面板(约 65–80 列)下,左列发现条目会截断末段 IP 与标题、筛选/翻页快捷键提示被裁,且按 `e` 预览区位于详情折叠区下方(需向下滚动查看),已记入边界待后续优化;VS Code 集成终端可使用 `/exit` 或 `Ctrl+D` 退出(规避 `Ctrl+Q` 冲突)。
 - 已完成 1 人在 VS Code 集成终端 SSH 连 Kali 2025.3 下的成果工作台、中文输入法与退出自测;**≥3 位非开发者集中试用与多终端/本地 Linux 桌面原生 IME(fcitx5/ibus)矩阵经裁定公开标为未验证并延期**。

@@ -1300,6 +1300,11 @@ class AgentLoop:
     async def _execute_session_tool(self, call: ToolCall) -> dict[str, Any]:
         """session_* 派发 + session_op 落链:每个调用一条,调用/结果同条成对。
 
+        - R31:仅在 scope_guard(self._scope is not None)下对 session_open
+          启动命令执行参数级 scope 检查(audit=None 防双写 exec_request/
+          exec_denied);拒绝时触发 on_guard、单写 session_op(outcome="denied")
+          并返回同构 denied_by_scope_guard 纠正载荷。严禁对 session_send 做
+          参数级检查;默认 target_only(self._scope is None)零介入;
         - 正常返回:error dict → outcome="error",否则 "ok";
         - CancelledError:落 outcome="cancelled" 后原样重抛(append 为同步
           调用,取消安全;run 的取消走向不变);
@@ -1308,6 +1313,28 @@ class AgentLoop:
           终结 run 的既有行为(R07.md §7 边界)。
         """
         started = time.monotonic()
+        scope = self._scope
+        if call.name == "session_open" and scope is not None:
+            command = (call.arguments or {}).get("command")
+            if not isinstance(command, str) or not command.strip():
+                result = {"error": "session_open 需要非空字符串参数 command。"}
+                self._append_session_op(call, started, "error", result=result)
+                return result
+            decision = check_command(command, scope, audit=None)
+            self._observer.on_guard(decision)
+            if not decision.allowed:
+                self._append_session_op(
+                    call,
+                    started,
+                    "denied",
+                    violations=list(decision.violations),
+                    error="denied_by_scope_guard",
+                )
+                return {
+                    "status": "denied_by_scope_guard",
+                    "violations": list(decision.violations),
+                    "reason": decision.reason,
+                }
         try:
             result = await self._registry.dispatch(call.name, call.arguments)
         except asyncio.CancelledError:
@@ -1330,6 +1357,7 @@ class AgentLoop:
         *,
         result: dict[str, Any] | None = None,
         error: str | None = None,
+        violations: Sequence[str] | None = None,
     ) -> None:
         """组装并落一条 session_op:公共关联字段 + 按 op 分类的元信息。
 
@@ -1353,6 +1381,8 @@ class AgentLoop:
             # command 与 exec_request 明文同暴露级;session_id 只从成功结果取
             payload["command"] = args.get("command")
             payload["session_id"] = result.get("session_id")
+            if violations is not None:
+                payload["violations"] = list(violations)
         else:
             payload["session_id"] = args.get("session_id")
         if op == "session_send":

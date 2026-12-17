@@ -1552,3 +1552,16 @@ WP-13(整合)依赖全部
   - **Tag 与 Release**：annotated tag `v0.3.0`（tag object `8f805716b79e61f73918a11320d9540e9c793405`，peeled commit `746d4c4e48d7beff48351505d2e5ca7b91960f66`）已推送 `origin`；GitHub Release 已公开并设为 `latest`：<https://github.com/Moxxkidd/foam/releases/tag/v0.3.0>（资产：`foam-0.3.0-py3-none-any.whl` `386648 B`、`foam-0.3.0.tar.gz` `355907 B`、`SHA256SUMS` `178 B`，经 draft 下载校验、`51/51` sdist 重构全等、隔离 venv `127.0.0.1` 6 次回环请求 + TUI 只读冒烟及第二干净 venv 重装通过）。未发布 PyPI，未修改历史 tag，未改动 [v0.2.0.md](releases/v0.2.0.md)。
 - **公开边界与延期项**：沿用 `v0.2.0` 先例并遵照用户 2026-12-10 裁定，已归档 1 人 VS Code SSH 连 Kali 2025.3 自测结果；**≥3 位非开发者集中试用（`R16-C`/`R17-C`）与多终端/本地 Linux 桌面原生 IME 矩阵（`R19-AC03`）明确公开标为未验证并延期**；窄屏（约 65–80 列）`TaskResultScreen` 列表截断与按 `e` 预览位于折叠区下方需滚动记入已知 UX 边界待后续优化。
 - **下一步入口**：按 [v0.4.0 版本清单](releases/v0.4.0.md) 与 [2026-11-30 战力重排](reviews/2026-11-30-roadmap-and-r16-r32-optimization.md) 推进 v0.4.0 首位 **[R22](items/R22.md)**（真 Kali 现代工具实弹/复现对比）与 **[R31](items/R31.md)**（`scope_guard` 下 `session_open` 参数级护栏对齐）；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除。
+
+
+## 当前状态（2026-12-17：v0.4.0 首位条目 R31 完成）
+
+- 已完成 v0.4.0 首位条目 **[R31](items/R31.md)**（`session_open` 参数级 scope 护栏对齐，核销 `R31-AC01`–`R31-AC05`，基线 `9fa9b59`）：
+  - [loop.py](../src/foam/agent/loop.py) `_execute_session_tool` 仅当 `call.name == "session_open" and self._scope is not None` 时在创建子进程与转录文件前校验非空 `command` 并调用 `check_command(command, scope, audit=None)` 与 `self._observer.on_guard(decision)`；拒绝时单写 1 条 `KIND_SESSION_OP`（`op="session_open"`, `outcome="denied"`, `session_id=None`, `violations=...`, `error="denied_by_scope_guard"`，严禁双写 `exec_request`/`exec_denied`）并返回同构 `denied_by_scope_guard` 纠正载荷。`session.py`、`widgets.py`、`app.py` 零改动（TUI 天然复用既有 `⊘ 护栏拒绝` 自动展开卡片）。
+  - 严守红线：绝不对 `session_send` 执行 `check_command`（防单双引号/类 IP 口令误杀并守住 R07-AC04 零明文审计）；默认 `target_only` 模式（`_scope is None`）100% 不介入；`session_read`/`session_close`/`session_list` 行为零变动。
+  - [replay.py](../src/foam/replay.py) `format_record` 补充 `session_op(outcome="denied")` 越界摘要渲染，`audit_stats` 沿用 R07-C 扁平键 `session_op:session_open:denied` 统计且不虚增 `exec_denied`；同步更新 [prompts.py](../src/foam/agent/prompts.py)（及 [test_prompts.py](../tests/test_prompts.py) 快照）与 [README.md](../README.md) 公开边界措辞（明确仅 `session_open` 启动命令过参数级检查，会话内后续交互仍需 `protected` 网络层强制）。
+- **验证证据（macOS 26.3 arm64 / Python 3.12.14 / ruff 0.16.3）**：
+  - 红灯基线：`test_loop -k r31` `7 failed, 1 passed`、`test_replay -k r31` `1 failed`、`test_tui -k r31` `1 failed`、`test_prompts` `2 failed, 10 passed`；
+  - 三项失败对照突变自检（双写 `audit=self._audit`、误检 `session_send`、屏蔽 `replay` 拒绝渲染）均捕获预期红灯后还原；
+  - 沙盒外合入前全量：`.venv/bin/python -m pytest -q` = **`1079 passed, 41 skipped in 488.09s (0:08:08)`**（净增 11 例，41 skip 为既有环境/opt-in 门控，R31 零跳过），`.venv/bin/ruff check .` = **`All checks passed!`**，`git diff --check` 无输出。
+- **下一步入口**：按 [v0.4.0 版本清单](releases/v0.4.0.md) 推进 **[R22](items/R22.md)**（可复现靶场与真 Kali 实弹评测），未打 tag、未发版；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。

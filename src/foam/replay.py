@@ -269,12 +269,24 @@ def format_record(record: dict[str, Any]) -> str:
             f"{payload.get('budget')})"
         )
     if kind == KIND_SESSION_OP:
-        # R07:一条 = 一次调用(成功/失败/取消);session_id 可为 None(open 失败/列表)
+        # R07/R31:一条 = 一次调用(成功/失败/取消/护栏拒绝);
+        # session_id 可为 None(open 失败/拒绝/列表)
         sid = payload.get("session_id") or "-"
+        outcome = payload.get("outcome")
         line = (
             f"会话操作:{payload.get('op')} {sid} → "
-            f"{payload.get('outcome')}({payload.get('duration_ms')}ms)"
+            f"{outcome}({payload.get('duration_ms')}ms)"
         )
+        if outcome == "denied":
+            cmd = payload.get("command")
+            if cmd:
+                line += f" 护栏拒绝:{_clip(cmd)}"
+            violations = ",".join(str(v) for v in (payload.get("violations") or []))
+            if violations:
+                line += f"  [越界: {violations}]"
+            elif payload.get("error"):
+                line += f"  [{_clip(str(payload['error']))}]"
+            return head + line
         if payload.get("error"):
             line += f",error={_clip(str(payload['error']))}"
         return head + line
@@ -374,9 +386,10 @@ def audit_stats(records: list[dict[str, Any]]) -> dict[str, int]:
     """run 次数 / LLM 轮数 / 命令数 / 拒绝数 / 插话数 / kill 数 / 拒答数
     (报告与简报共用;拒答为 WP-14 纯观测计数,供授权段措辞迭代供数)。
 
-    R07 增量:``session_ops``(会话操作总数,一条记录 = 一次调用,成功/失败/
-    取消都计)、``session_prompts``(提示检测数),并按
-    ``session_op:{op}:{outcome}`` 扁平键给出分解(仅出现过的组合在场)。
+    R07/R31 增量:``session_ops``(会话操作总数,一条记录 = 一次调用,成功/失败/
+    取消/护栏拒绝都计)、``session_prompts``(提示检测数),并按
+    ``session_op:{op}:{outcome}`` 扁平键给出分解(含 ``session_op:session_open:denied``,
+    仅出现过的组合在场,旧链无 denied 保持零影响)。
     R14-D 另计真实能力失败与 blocked,并按 tool/category 给扁平分解;旧链为零。
     """
     stats = {

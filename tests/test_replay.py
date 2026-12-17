@@ -1008,3 +1008,105 @@ def test_format_record_renders_model_changed():
         }
     )
     assert "模型切换:openai_compat/k3 → claude/claude-sonnet-5 (profile=anthro)" in line
+
+
+def test_r31_session_open_denied_replay_stats_and_verify(tmp_path, capsys):
+    """R31-AC05:session_op(op="session_open", outcome="denied") 在 replay
+    时间线渲染越界摘要、纳入 audit_stats 分解、报告可见,且 foam verify 正常通过。"""
+    from foam.evidence import verify_engagement, write_manifest
+
+    engagement = Engagement.create(
+        base_dir=tmp_path, objective="R31 审计兼容", engagement_id="eng-r31"
+    )
+    root = engagement.paths.root
+    scope = parse_scope("127.0.0.0/8\nlocalhost\n")
+    audit = AuditLog(engagement.paths.audit_jsonl)
+    audit.append(KIND_SCOPE_LOADED, scope_payload(scope, "scopes/lab.scope"))
+    audit.append(
+        KIND_RUN_STARTED,
+        {
+            "objective": "R31 审计兼容",
+            "provider": "fake",
+            "workdir": str(root),
+            "run_id": "r31run000001",
+            "guard_mode": "scope_guard",
+        },
+    )
+    audit.append(
+        KIND_SESSION_OP,
+        {
+            "op_id": "op3100000001",
+            "run_id": "r31run000001",
+            "call_id": "tc-1",
+            "op": "session_open",
+            "session_id": None,
+            "outcome": "denied",
+            "duration_ms": 0,
+            "ended_at": "2026-12-17T00:00:01+00:00",
+            "command": "ssh root@198.51.100.9",
+            "violations": ["198.51.100.9"],
+            "error": "denied_by_scope_guard",
+        },
+    )
+    audit.append(
+        KIND_SESSION_OP,
+        {
+            "op_id": "op3100000002",
+            "run_id": "r31run000001",
+            "call_id": "tc-2",
+            "op": "session_open",
+            "session_id": None,
+            "outcome": "denied",
+            "duration_ms": 0,
+            "ended_at": "2026-12-17T00:00:02+00:00",
+            "command": "ssh 'unclosed",
+            "violations": [],
+            "error": "denied_by_scope_guard",
+        },
+    )
+    audit.append(
+        KIND_RUN_FINISHED,
+        {
+            "run_id": "r31run000001",
+            "status": "finished",
+            "rounds": 2,
+            "input_tokens": 10,
+            "output_tokens": 5,
+        },
+    )
+    audit.close()
+
+    assert verify(engagement.paths.audit_jsonl)
+    records = read_records(engagement.paths.audit_jsonl)
+    assert session_coverage(records) == "tracked"
+
+    stats = audit_stats(records)
+    assert stats["session_ops"] == 2
+    assert stats["session_op:session_open:denied"] == 2
+    assert stats["commands"] == 0
+    assert stats["denied"] == 0  # 不伪造 exec_denied
+
+    lines = format_timeline(records)
+    op_lines = [line for line in lines if "会话操作:" in line]
+    assert len(op_lines) == 2
+    assert "session_open" in op_lines[0]
+    assert "denied" in op_lines[0]
+    assert "护栏拒绝:ssh root@198.51.100.9" in op_lines[0]
+    assert "[越界: 198.51.100.9]" in op_lines[0]
+    assert "护栏拒绝:ssh 'unclosed" in op_lines[1]
+    assert "[denied_by_scope_guard]" in op_lines[1]
+
+    report = build_report(root)
+    assert "会话审计:tracked(会话操作 2 次 / 提示 0 次)" in report
+    assert "session_open denied 2" in report
+    assert "护栏拒绝:ssh root@198.51.100.9" in report
+
+    write_manifest(root)
+    vresult = verify_engagement(root)
+    assert vresult.overall == "pass"
+    assert cli_main(["replay", str(root)]) == 0
+    replay_out = capsys.readouterr().out
+    assert "护栏拒绝:ssh root@198.51.100.9  [越界: 198.51.100.9]" in replay_out
+    assert cli_main(["verify", str(root)]) == 0
+    verify_out = capsys.readouterr().out
+    assert "会话审计 tracked" in verify_out

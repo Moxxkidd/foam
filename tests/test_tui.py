@@ -4688,3 +4688,89 @@ async def test_tui_two_chinese_sessions_same_day_do_not_collide(tmp_path):
     dirs = sorted(p.name for p in eng_dir.iterdir() if p.is_dir())
     assert len(dirs) == 3
     assert legacy_id in dirs
+
+
+async def test_r31_tui_session_open_denied_card_and_target_only_allows(tmp_path):
+    """R31-AC01/AC03/AC05:TUI 下 scope_guard 拒绝越界 session_open 并复用
+    ⊘ 护栏拒绝 自动展开卡片(单写 session_op,零转录文件);target_only 下零拦截。"""
+    # 1) scope_guard 模式:越界 session_open 被拒绝且卡片自动展开
+    denied_script = [
+        [
+            TextDelta("尝试连接圈外主机。\n"),
+            ToolCall(
+                id="s-deny",
+                name="session_open",
+                arguments={"command": "echo ssh root@198.51.100.9"},
+            ),
+            Usage(4, 2),
+        ],
+        [TextDelta("被护栏拦截,停止连接。"), Usage(4, 2)],
+    ]
+    guarded_dir = tmp_path / "guarded"
+    guarded_dir.mkdir(parents=True, exist_ok=True)
+    app = TuiApp(
+        make_config(
+            guarded_dir,
+            denied_script,
+            engagements_dir=guarded_dir / "engagements",
+            config_home=guarded_dir / "home",
+        )
+    )
+    async with app.run_test(headless=True, size=(140, 40)) as pilot:
+        await pilot.pause(0.2)
+        main = await enter_main(app, pilot)
+        await start_run_and_wait(app, pilot)
+        card = narrative_blocks(main, ToolCard)[0]
+        assert card.expanded is True
+        header = await wait_card_part(card, ".card-header")
+        assert header.startswith("⊘") and "护栏拒绝" in header
+        assert "198.51.100.9" in header
+        body = await wait_card_part(card, ".card-body")
+        assert "198.51.100.9" in body
+        sessions_dir = app.engagement.paths.outputs / "sessions"
+        assert not sessions_dir.exists() or list(sessions_dir.iterdir()) == []
+        records = audit_records(app)
+        assert not any(
+            r["kind"] in ("exec_request", "exec_denied") for r in records
+        )
+        ops = [r["payload"] for r in records if r["kind"] == "session_op"]
+        assert len(ops) == 1
+        assert ops[0]["op"] == "session_open"
+        assert ops[0]["outcome"] == "denied"
+        assert ops[0]["session_id"] is None
+        assert ops[0]["violations"] == ["198.51.100.9"]
+        assert ops[0]["error"] == "denied_by_scope_guard"
+
+    # 2) target_only 模式(scope=None):session_open 零拦截、零护栏拒绝提示
+    target_dir = tmp_path / "target_only"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    allowed_script = [
+        [
+            ToolCall(
+                id="s-ok",
+                name="session_open",
+                arguments={"command": "echo 198.51.100.9 ; cat"},
+            ),
+            Usage(4, 2),
+        ],
+        [TextDelta("会话正常开启。"), Usage(4, 2)],
+    ]
+    app2 = TuiApp(
+        make_config(
+            target_dir,
+            allowed_script,
+            scope=None,
+            scope_source="",
+            engagements_dir=target_dir / "engagements",
+            config_home=target_dir / "home",
+        )
+    )
+    async with app2.run_test(headless=True, size=(140, 40)) as pilot:
+        await pilot.pause(0.2)
+        main2 = await enter_main(app2, pilot)
+        await start_run_and_wait(app2, pilot)
+        card2 = narrative_blocks(main2, ToolCard)[0]
+        assert card2.expanded is False
+        header2 = await wait_card_part(card2, ".card-header")
+        assert header2.startswith("✓") and "已开" in header2
+        assert "护栏拒绝" not in header2
