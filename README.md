@@ -219,7 +219,7 @@ key/token/secret 字样的键一律剔除、不落盘。
 
 ## 文档
 
-- 当前候选、迁移/回退与发布证据:`docs/releases/v0.3.0.md`
+- 当前发布、迁移/回退与发布证据:`docs/releases/v0.3.0.md`
 - R 条目规格与逐条验收:`docs/items/README.md`
 - 战绩表与证据说明:`docs/track-record.md`
 - 实弹报告:`docs/e2e/scenario1-report.md`、`docs/demo/scenario2-report.md`、
@@ -230,14 +230,20 @@ key/token/secret 字样的键一律剔除、不落盘。
 
 ## 项目状态
 
-**v0.3.0 发布候选验证中**(2026-12-10):涵盖 R29-B 真 Kali protected 验收、Strix
-Target + Instruction 默认体验对齐、`LandingScreen` 与 `/model`、完整任务体验
-R15–R20(统一 `/tasks` 与只读发现工作台、只读状态事件投影、`/finish` 优雅收尾、
-多行粘贴保护与 80/110/160 响应式导航、万级事件性能与 `ENOSPC` 韧性)及 VS Code
-`/exit`/`Ctrl+D` 退出适配。已完成 1 人 VS Code SSH 连 Kali 2025.3 自测;
-**≥3 位非开发者集中试用与多终端/本地 Linux 桌面原生 IME 矩阵经裁定公开标为未验证并延期**。
-当前正在运行发布候选 CI、干净构建与隔离安装回验,尚未创建 `v0.3.0` tag 或发布
-Release;详见 `docs/releases/v0.3.0.md`。
+**[v0.3.0 已发布](https://github.com/Moxxkidd/foam/releases/tag/v0.3.0)**
+(2026-12-10):涵盖 R29-B 真 Kali protected 验收、Strix Target + Instruction
+默认体验对齐、`LandingScreen` 与 `/model`、完整任务体验 R15–R20(统一 `/tasks`
+与只读发现工作台、只读状态事件投影、`/finish` 优雅收尾、多行粘贴保护与
+80/110/160 响应式导航、万级事件性能与 `ENOSPC` 韧性)及 VS Code `/exit`/
+`Ctrl+D` 退出适配。annotated tag 指向 `746d4c4`;wheel/sdist/SHA256SUMS
+已经 draft 下载回验与二次重装后公开并设 `latest`。最终提交完整 **1068
+passed + 41 skipped**,五 job CI 全绿,独立隔离安装与回环旅程通过;完整证据
+和资产 hash 见 `docs/releases/v0.3.0.md`。
+
+已完成 1 人经 VS Code 集成终端 SSH 连 Kali 2025.3 自测;**≥3 位非开发者集中
+试用(`R16-C`/`R17-C`)与多终端/本地 Linux 桌面原生 IME(`R19-AC03`)矩阵经用户
+裁定公开标为未验证并延期**(不以 1 人自测或 `pilot` 冒充),窄屏
+`TaskResultScreen` 截断与预览滚动体验记入已知边界待后续优化。
 
 **[v0.2.0 已发布](https://github.com/Moxxkidd/foam/releases/tag/v0.2.0)**
 (2026-11-14):包含 R10 研究结论、R11 Linux protected 执行边界、R12 预算与恢复、

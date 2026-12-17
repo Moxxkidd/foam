@@ -1543,3 +1543,12 @@ WP-13(整合)依赖全部
 
 - 2026-12-03 修复 VS Code 集成终端 `Ctrl+Q` 冲突（`ba6c53f`：新增 `/exit` 与 `Ctrl+D` 退出并同步 Kali `pipx` 安装）。2026-12-10 用户 1 人在 VS Code 集成终端 SSH 连 Kali 2025.3 实测 `/tmp/foam-trial-100/20261203-trial-100` 成果工作台、中文输入法与退出均正常；用户明确裁定：窄屏 `TaskResultScreen` UX 边界记档留后续优化，≥3 位非开发者集中试用（`R16-C`/`R17-C`）与多终端/本地 Linux 桌面原生 IME（`R19-AC03`）沿用 `v0.2.0` 先例公开标为未验证并延期放行，授权执行 `v0.3.0` 完整发版流程（不发 PyPI、不改历史 tag）。
 - 本轮候选准备已将 [pyproject.toml](../pyproject.toml) 与 [__init__.py](../src/foam/__init__.py) bump 至 `0.3.0`，同步归档 [R16](items/R16.md)、[R17](items/R17.md)、[R19](items/R19.md)、[v0.3.0.md](releases/v0.3.0.md) 与 [README.md](../README.md)；即将运行候选全量回归、CI、干净打包、隔离回环与 draft 下载回验。根目录未跟踪 `kimi-debug-session_-20261104-034209.zip` 继续排除。
+
+
+## 当前状态（2026-12-10：v0.3.0 已正式发布）
+
+- **正式发布实录（详情见 [v0.3.0.md](releases/v0.3.0.md)）**：
+  - **最终发布提交与 CI**：`746d4c4e48d7beff48351505d2e5ca7b91960f66`（在 `302903b` 后纯测试侧修正 [test_input_navigation.py](../tests/test_input_navigation.py) 占位等待竞态与 [test_session.py](../tests/test_session.py) SSH 口令探测假阳性；零产品代码修改，旧 `302903b` CI run `48514769768` 留档作历史失败记录）。本提交本地全量 `.venv/bin/python -m pytest -q` = **`1068 passed, 41 skipped`**、`.venv/bin/ruff check .` = `All checks passed!`、`git diff --check` 无输出；GitHub Actions CI run [`48518946594`](https://github.com/Moxxkidd/foam/actions/runs/48518946594)（`attempt=1`）5 个 job 全绿。
+  - **Tag 与 Release**：annotated tag `v0.3.0`（tag object `8f805716b79e61f73918a11320d9540e9c793405`，peeled commit `746d4c4e48d7beff48351505d2e5ca7b91960f66`）已推送 `origin`；GitHub Release 已公开并设为 `latest`：<https://github.com/Moxxkidd/foam/releases/tag/v0.3.0>（资产：`foam-0.3.0-py3-none-any.whl` `386648 B`、`foam-0.3.0.tar.gz` `355907 B`、`SHA256SUMS` `178 B`，经 draft 下载校验、`51/51` sdist 重构全等、隔离 venv `127.0.0.1` 6 次回环请求 + TUI 只读冒烟及第二干净 venv 重装通过）。未发布 PyPI，未修改历史 tag，未改动 [v0.2.0.md](releases/v0.2.0.md)。
+- **公开边界与延期项**：沿用 `v0.2.0` 先例并遵照用户 2026-12-10 裁定，已归档 1 人 VS Code SSH 连 Kali 2025.3 自测结果；**≥3 位非开发者集中试用（`R16-C`/`R17-C`）与多终端/本地 Linux 桌面原生 IME 矩阵（`R19-AC03`）明确公开标为未验证并延期**；窄屏（约 65–80 列）`TaskResultScreen` 列表截断与按 `e` 预览位于折叠区下方需滚动记入已知 UX 边界待后续优化。
+- **下一步入口**：按 [v0.4.0 版本清单](releases/v0.4.0.md) 与 [2026-11-30 战力重排](reviews/2026-11-30-roadmap-and-r16-r32-optimization.md) 推进 v0.4.0 首位 **[R22](items/R22.md)**（真 Kali 现代工具实弹/复现对比）与 **[R31](items/R31.md)**（`scope_guard` 下 `session_open` 参数级护栏对齐）；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除。
