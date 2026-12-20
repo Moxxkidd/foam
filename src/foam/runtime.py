@@ -152,10 +152,21 @@ async def _close_run_impl(
         except Exception as exc:
             errors.append(f"audit 关闭异常: {exc!r}")
 
-    # 4. 关闭后端
-    if runtime.backend is not None:
+    # 4. 关闭后端(含 R21-C 运行期 fallback 切换后的活动后端与已退休旧后端,按对象去重)
+    backends: list[Any] = []
+    seen_backends: set[int] = set()
+    candidates: list[Any] = [runtime.backend]
+    if runtime.loop is not None:
+        candidates.append(getattr(runtime.loop, "backend", None))
+        candidates.extend(getattr(runtime.loop, "retired_backends", ()) or ())
+    for backend in candidates:
+        if backend is None or id(backend) in seen_backends:
+            continue
+        seen_backends.add(id(backend))
+        backends.append(backend)
+    for backend in backends:
         try:
-            await runtime.backend.aclose()
+            await backend.aclose()
         except Exception as exc:
             errors.append(f"backend 关闭异常: {exc!r}")
 

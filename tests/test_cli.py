@@ -37,14 +37,28 @@ from types import SimpleNamespace
 import pytest
 
 from foam import __app_name__
-from foam.agent.backends.base import LLMBackend, TextDelta, ToolCall, Usage
-from foam.agent.loop import KIND_RUN_STARTED
+from foam.agent.backends.base import (
+    AuthError,
+    IncompleteResponseError,
+    InvalidRequestError,
+    LLMBackend,
+    ModerationError,
+    NetworkError,
+    RateLimitError,
+    ServerError,
+    TextDelta,
+    ToolCall,
+    Usage,
+)
+from foam.agent.loop import KIND_RUN_STARTED, AgentLoop
 from foam.agent.prompts import render_scope_section
 from foam.agent.scope_compiler import scope_event_payload
 from foam.cli import _CliObserver
 from foam.cli import main as cli_main
+from foam.config import put_profile
 from foam.evidence import verify_engagement
 from foam.guard.audit import (
+    KIND_MODEL_CHANGED,
     KIND_SCOPE_CONFIRMED,
     KIND_TARGET_DECLARED,
     AuditLog,
@@ -2157,3 +2171,498 @@ def test_protected_cidr_targets_and_fail_closed(tmp_path, monkeypatch, capsys):
     )
     assert rc_none == 2
     assert "不回退 legacy" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# R21-C: CLI/headless 显式预授权 --fallback-profile
+# ---------------------------------------------------------------------------
+
+
+class _TypedFakeBackend(FakeBackend):
+    """支持自定义 provider/model 与失败前先产 Usage 的测试后端。"""
+
+    def __init__(self, *, provider: str, model: str, script=()):
+        super().__init__(script)
+        self.provider = provider
+        self._model = model
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    async def _stream(self):
+        entry = self._script.popleft() if self._script else [Usage(1, 1)]
+        if callable(entry):
+            entry = await entry(self.calls[-1])
+        if isinstance(entry, tuple):
+            events, exc = entry
+            for event in events:
+                yield event
+            raise exc
+        if isinstance(entry, BaseException):
+            raise entry
+        for event in entry:
+            yield event
+
+
+def test_unconfigured_fallback_never_sends_context(tmp_path, monkeypatch, capsys):
+    """R21-AC05:未配置 --fallback-profile 时，绝不向其他 profile 后端发上下文。"""
+
+    monkeypatch.setattr(AgentLoop, "_retry_delay", staticmethod(lambda _a, _e: 0.0))
+    put_profile(
+        tmp_path,
+        "backup-claude",
+        {
+            "backend": "claude",
+            "model": "claude-sonnet-5",
+            "base_url": "https://backup.example.com",
+        },
+    )
+    put_profile(
+        tmp_path,
+        "primary-oai",
+        {
+            "backend": "openai_compat",
+            "model": "k3",
+            "base_url": "https://primary.example.com/v1",
+        },
+    )
+
+    scope_file = write_scope(tmp_path)
+    workdir = tmp_path / "no-fallback"
+    primary = _TypedFakeBackend(
+        provider="openai_compat",
+        model="k3",
+        script=[
+            ServerError("503 down", provider="openai_compat", status_code=503)
+            for _ in range(4)
+        ],
+    )
+    unauthorized = _TypedFakeBackend(
+        provider="claude",
+        model="claude-sonnet-5",
+        script=[[TextDelta("绝不应收到上下文"), Usage(1, 1)]],
+    )
+    factory_calls: list[tuple[str | None, str | None]] = []
+
+    def factory(ns):
+        factory_calls.append((ns.backend, getattr(ns, "profile", None)))
+        if ns.backend == "claude":
+            return unauthorized
+        return primary
+
+    rc = cli_main(
+        [
+            "run",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "敏感目标上下文不应外发未授权后端",
+            "--workdir",
+            str(workdir),
+            *LEGACY,
+        ],
+        backend_factory=factory,
+    )
+    assert rc == 1
+    assert len(factory_calls) == 1
+    assert len(primary.calls) == 4  # 1 初始 + 3 重试
+    assert unauthorized.calls == []  # 未授权后端零上下文接收
+    assert primary.aclose_calls == 1
+    assert unauthorized.aclose_calls == 0
+    records = read_records(workdir / "audit.jsonl")
+    assert not any(r["kind"] == KIND_MODEL_CHANGED for r in records)
+    assert verify(workdir / "audit.jsonl")
+
+    # 未知 --fallback-profile 启动期即 fail-closed 退出码 2，绝不发请求
+    capsys.readouterr()
+    rc_missing = cli_main(
+        [
+            "run",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "缺失备用 profile",
+            "--fallback-profile",
+            "nonexistent-profile",
+            "--workdir",
+            str(tmp_path / "missing-fb"),
+            *LEGACY,
+        ],
+        backend_factory=factory,
+    )
+    assert rc_missing == 2
+    assert "不存在或为空" in capsys.readouterr().err
+    assert len(factory_calls) == 1  # 未构造任何新后端
+
+    # TUI 入口不接受 --fallback-profile（复用 /model @<profile>）
+    capsys.readouterr()
+    rc_tui_root = cli_main(["--fallback-profile", "backup-claude"])
+    assert rc_tui_root == 2
+    assert "/model @<profile>" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main(["tui", "--fallback-profile", "backup-claude"])
+    assert excinfo.value.code == 2
+
+
+def test_fallback_profile_switches_after_retryable_exhaustion_preserves_state(
+    tmp_path, monkeypatch, capsys
+):
+    """R21-AC05/AC06: 可重试耗尽切预授权 profile，明示目标并保持 scope/budget/证据。"""
+
+    monkeypatch.setattr(AgentLoop, "_retry_delay", staticmethod(lambda _a, _e: 0.0))
+    put_profile(
+        tmp_path,
+        "backup-claude",
+        {
+            "backend": "claude",
+            "model": "claude-sonnet-5",
+            "base_url": "https://backup.example.com",
+        },
+    )
+    put_profile(
+        tmp_path,
+        "primary-oai",
+        {
+            "backend": "openai_compat",
+            "model": "k3",
+            "base_url": "https://primary.example.com/v1",
+        },
+    )
+
+    scope_file = write_scope(tmp_path)
+    workdir = tmp_path / "with-fallback"
+    primary = _TypedFakeBackend(
+        provider="openai_compat",
+        model="k3",
+        script=[
+            ([Usage(5, 2)], NetworkError("net-1", provider="openai_compat")),
+            (
+                [Usage(5, 2)],
+                RateLimitError("429-2", provider="openai_compat", retry_after=1.0),
+            ),
+            (
+                [Usage(5, 2)],
+                ServerError("503-3", provider="openai_compat", status_code=503),
+            ),
+            (
+                [Usage(5, 2)],
+                ServerError("503-4", provider="openai_compat", status_code=503),
+            ),
+        ],
+    )
+    fallback = _TypedFakeBackend(
+        provider="claude",
+        model="claude-sonnet-5",
+        script=[
+            [
+                ToolCall(
+                    "tc-oob",
+                    "run_command",
+                    {"command": "echo probe 198.51.100.99"},
+                ),
+                ToolCall(
+                    "tc-ok",
+                    "run_command",
+                    {"command": "echo fallback_ok 127.0.0.1"},
+                ),
+                Usage(6, 4),
+            ],
+            [TextDelta("备用后端完成授权评估。"), Usage(4, 3)],
+        ],
+    )
+    seen_fallback_ns: list = []
+
+    def factory(ns):
+        if getattr(ns, "is_fallback", False):
+            seen_fallback_ns.append(ns)
+            return fallback
+        return primary
+
+    rc = cli_main(
+        [
+            "run",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "验证预授权 fallback 与状态连续性",
+            "--fallback-profile",
+            "backup-claude",
+            "--workdir",
+            str(workdir),
+            *LEGACY,
+        ],
+        backend_factory=factory,
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert len(seen_fallback_ns) == 1
+    assert seen_fallback_ns[0].backend == "claude"
+    assert seen_fallback_ns[0].model == "claude-sonnet-5"
+    assert seen_fallback_ns[0].base_url == "https://backup.example.com"
+    assert len(primary.calls) == 4
+    assert len(fallback.calls) == 2
+    assert primary.aclose_calls == 1
+    assert fallback.aclose_calls == 1
+
+    # AC05: 预授权与切换前明示将向哪个后端/profile 发送上下文
+    assert "已预授权备用 profile '@backup-claude'" in out
+    assert "即将切换至已预授权 profile '@backup-claude'" in out
+    assert "claude/claude-sonnet-5" in out
+    assert "https://backup.example.com" in out
+    assert "发送当前会话上下文" in out
+
+    # AC06: 同一 run_id / scope / budget / 证据链完整
+    records = read_records(workdir / "audit.jsonl")
+    assert verify(workdir / "audit.jsonl")
+    started = [r["payload"] for r in records if r["kind"] == KIND_RUN_STARTED]
+    finished = [r["payload"] for r in records if r["kind"] == "run_finished"]
+    assert len(started) == 1
+    assert len(finished) == 1
+    run_id = started[0]["run_id"]
+    assert finished[0]["run_id"] == run_id
+
+    model_changed_indices = [
+        i for i, r in enumerate(records) if r["kind"] == KIND_MODEL_CHANGED
+    ]
+    assert len(model_changed_indices) == 1
+    mc_idx = model_changed_indices[0]
+    mc_payload = records[mc_idx]["payload"]
+    assert mc_payload["old_provider"] == "openai_compat"
+    assert mc_payload["old_model"] == "k3"
+    assert mc_payload["new_provider"] == "claude"
+    assert mc_payload["new_model"] == "claude-sonnet-5"
+    assert mc_payload["profile"] == "backup-claude"
+    assert mc_payload["reason"] == "fallback_retry_exhausted"
+    assert mc_payload["run_id"] == run_id
+
+    claude_exchange_indices = [
+        i
+        for i, r in enumerate(records)
+        if r["kind"] == "llm_exchange_meta"
+        and r["payload"].get("provider") == "claude"
+    ]
+    assert len(claude_exchange_indices) == 2
+    assert mc_idx < claude_exchange_indices[0]  # 切换审计先于新后端首次调用
+
+    # Scope 护栏不随后端切换放松：越界被拒、界内放行
+    denied = [r["payload"] for r in records if r["kind"] == "exec_denied"]
+    results = [r["payload"] for r in records if r["kind"] == "exec_result_meta"]
+    assert len(denied) == 1
+    assert "198.51.100.99" in denied[0]["violations"]
+    assert len(results) == 1
+    assert results[0]["exit_code"] == 0
+
+    # Budget 保留主后端 4 次失败尝试(4*7=28) + 备用后端 2 轮(10+7=17) = 45
+    budget = finished[0]["budget"]
+    assert budget["measured_total_tokens"] == 45
+    assert budget["request_count"] == 6
+    assert budget["rounds"] == 2
+
+    # 证据核验与 replay 全通过
+    verdict = verify_engagement(workdir)
+    assert verdict.overall == "pass"
+    timeline = "\n".join(format_timeline(records))
+    assert "模型切换:openai_compat/k3 → claude/claude-sonnet-5" in timeline
+    assert "backup-claude" in timeline
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        AuthError(
+            "[openai_compat] HTTP 401 鉴权失败",
+            provider="openai_compat",
+            status_code=401,
+        ),
+        ModerationError(
+            "[openai_compat] provider 审核拦截",
+            provider="openai_compat",
+            status_code=400,
+        ),
+        InvalidRequestError(
+            "[openai_compat] HTTP 400 请求非法",
+            provider="openai_compat",
+            status_code=400,
+        ),
+        IncompleteResponseError(
+            "[openai_compat] finish_reason=length",
+            provider="openai_compat",
+        ),
+    ],
+)
+def test_fallback_profile_never_triggers_on_provider_refusal(
+    tmp_path, monkeypatch, exc
+):
+    """红线:AuthError/ModerationError 等拒绝绝不触发 --fallback-profile 切换。"""
+
+    monkeypatch.setattr(AgentLoop, "_retry_delay", staticmethod(lambda _a, _e: 0.0))
+    put_profile(
+        tmp_path,
+        "backup-claude",
+        {
+            "backend": "claude",
+            "model": "claude-sonnet-5",
+            "base_url": "https://backup.example.com",
+        },
+    )
+    scope_file = write_scope(tmp_path)
+    workdir = tmp_path / f"refusal-{type(exc).__name__}"
+    primary = _TypedFakeBackend(
+        provider="openai_compat", model="k3", script=[exc]
+    )
+    fallback_builds = 0
+
+    def factory(ns):
+        nonlocal fallback_builds
+        if getattr(ns, "is_fallback", False):
+            fallback_builds += 1
+            return _TypedFakeBackend(
+                provider="claude",
+                model="claude-sonnet-5",
+                script=[[TextDelta("绝不应被调用"), Usage(1, 1)]],
+            )
+        return primary
+
+    rc = cli_main(
+        [
+            "run",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "拒绝不自动切换",
+            "--fallback-profile",
+            "backup-claude",
+            "--workdir",
+            str(workdir),
+            *LEGACY,
+        ],
+        backend_factory=factory,
+    )
+    assert rc == 1
+    assert len(primary.calls) == 1
+    assert fallback_builds == 0
+    records = read_records(workdir / "audit.jsonl")
+    assert not any(r["kind"] == KIND_MODEL_CHANGED for r in records)
+    assert verify(workdir / "audit.jsonl")
+
+
+def test_fallback_profile_resume_and_secret_redaction_and_missing_key(
+    tmp_path, monkeypatch, capsys
+):
+    """验证 resume 支持 --fallback-profile、凭证 URL 脱敏与缺 env key 拒绝。"""
+
+    monkeypatch.setattr(AgentLoop, "_retry_delay", staticmethod(lambda _a, _e: 0.0))
+    # 模拟用户手工编辑 config.json，塞入带凭证 URL 和非法 api_key 字段
+    cfg_dir = tmp_path / ".foam"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    secret_pw = "TESTONLY_SECRET_PW_991"
+    secret_q = "TESTONLY_QUERY_KEY_992"
+    secret_cfg_key = "sk-TESTONLY-MUST-NOT-READ-FROM-CONFIG"
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "profiles": {
+                    "backup-oai": {
+                        "backend": "openai_compat",
+                        "model": "deepseek-chat",
+                        "base_url": (
+                            f"https://user:{secret_pw}@backup.example.com/v1"
+                            f"?api_key={secret_q}"
+                        ),
+                        "api_key": secret_cfg_key,
+                    },
+                    "backup-claude": {
+                        "backend": "claude",
+                        "model": "claude-sonnet-5",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 先跑一次初始 run，生成可恢复目录
+    scope_file = write_scope(tmp_path)
+    workdir = tmp_path / "resume-fb"
+    rc_init = cli_main(
+        [
+            "run",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "首轮执行",
+            "--workdir",
+            str(workdir),
+            *LEGACY,
+        ],
+        backend_factory=lambda _a: FakeBackend([FINISH]),
+    )
+    assert rc_init == 0
+    capsys.readouterr()
+
+    # resume 带 --fallback-profile backup-oai：主后端 503 耗尽后切至 backup-oai
+    primary = _TypedFakeBackend(
+        provider="openai_compat",
+        model="k3",
+        script=[
+            ServerError("503", provider="openai_compat", status_code=503)
+            for _ in range(4)
+        ],
+    )
+    fallback = _TypedFakeBackend(
+        provider="openai_compat",
+        model="deepseek-chat",
+        script=[[TextDelta("resume 备用完成。"), Usage(3, 2)]],
+    )
+
+    def factory(ns):
+        if getattr(ns, "is_fallback", False):
+            return fallback
+        return primary
+
+    rc_res = cli_main(
+        [
+            "resume",
+            str(workdir),
+            "--fallback-profile",
+            "backup-oai",
+            *LEGACY,
+        ],
+        backend_factory=factory,
+    )
+    captured = capsys.readouterr()
+    assert rc_res == 0
+    assert len(fallback.calls) == 1
+    assert primary.aclose_calls == 1
+    assert fallback.aclose_calls == 1
+    # 凭证与 config.json 非法 api_key 绝不上屏、绝不落审计
+    raw_audit = (workdir / "audit.jsonl").read_text(encoding="utf-8")
+    for leaked in (secret_pw, secret_q, secret_cfg_key):
+        assert leaked not in captured.out
+        assert leaked not in captured.err
+        assert leaked not in raw_audit
+    assert "backup.example.com" in captured.out
+    assert verify(workdir / "audit.jsonl")
+
+    # 真实 _build_backend 下缺 FOAM_ANTHROPIC_API_KEY 时启动期即报 ConfigError(rc=2)
+    monkeypatch.setenv("FOAM_LLM_API_KEY", "sk-TESTONLY-primary")
+    monkeypatch.setenv("FOAM_LLM_BASE_URL", "https://primary.example.com/v1")
+    monkeypatch.delenv("FOAM_ANTHROPIC_API_KEY", raising=False)
+    capsys.readouterr()
+    rc_no_key = cli_main(
+        [
+            "run",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "缺备用密钥",
+            "--fallback-profile",
+            "backup-claude",
+            "--workdir",
+            str(tmp_path / "no-key-fb"),
+            *LEGACY,
+        ]
+    )
+    assert rc_no_key == 2
+    assert "FOAM_ANTHROPIC_API_KEY" in capsys.readouterr().err

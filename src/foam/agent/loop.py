@@ -54,8 +54,11 @@ from foam.agent.backends.base import (
     LLMBackend,
     MalformedToolCallError,
     Message,
+    NetworkError,
+    RateLimitError,
     ReasoningDelta,
     RequestTimeoutError,
+    ServerError,
     TextDelta,
     ToolCall,
     ToolSpec,
@@ -79,6 +82,7 @@ from foam.guard.audit import (
     KIND_JOB_EXIT,
     KIND_KILL_SWITCH,
     KIND_LLM_EXCHANGE_META,
+    KIND_MODEL_CHANGED,
     KIND_OPERATOR_INTERJECT,
     KIND_SESSION_OP,
     KIND_SESSION_PROMPT,
@@ -109,6 +113,14 @@ DEFAULT_KEEP_RECENT_MESSAGES = 6
 DEFAULT_MAX_RETRIES = 3
 #: 单次重试退避等待上界(秒):防止异常巨大的 Retry-After 导致无限阻塞。
 MAX_RETRY_DELAY_SECONDS = 60.0
+#: R21-C:仅允许在可重试网络/超时/429/5xx 耗尽后触发预授权 fallback;
+#: AuthError/ModerationError/InvalidRequestError/ConfigError/IncompleteResponseError
+#: 等 provider 拒绝或非网络故障绝不可触发自动切换。
+FALLBACK_ELIGIBLE_ERRORS: tuple[type[BackendError], ...] = (
+    NetworkError,
+    RateLimitError,
+    ServerError,
+)
 #: 单条 tool 结果的字符上限(防模型用 read_output 一页拉回整文件灌爆上下文)。
 MAX_TOOL_RESULT_CHARS = 200_000
 #: 解析层(WP-11 接线)读取落盘输出的字节预算。预算内读全文(解析器按
@@ -391,6 +403,26 @@ class LoopObserver:
         """执行子阶段只读活动通知(model/waiting_input/closing),不改持久状态。"""
         pass
 
+    def on_fallback(self, info: dict[str, Any]) -> None:
+        """切换至已预授权备用后端前触发(R21-C:切换前明示上下文发送目标)。"""
+        pass
+
+
+# ---------------------------------------------------------------------------
+# R21-C: 预授权备用后端描述
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FallbackTarget:
+    """CLI/headless 显式预授权的备用后端目标(绝不包含 API key)。"""
+
+    profile_name: str
+    provider: str
+    model: str
+    endpoint: str
+    build_backend: Callable[[], LLMBackend]
+
 
 # ---------------------------------------------------------------------------
 # 运行结果与单轮产出
@@ -475,6 +507,7 @@ class AgentLoop:
         max_wall_time: float = 0.0,
         wait_on_finish: bool = False,
         budget: BudgetLedger | None = None,
+        fallback: FallbackTarget | None = None,
     ) -> None:
         if first_event_timeout <= 0:
             raise ValueError("首事件超时必须为正(默认 30s,见 K3 实测)")
@@ -490,6 +523,9 @@ class AgentLoop:
         self._budget = budget
         self._max_context_tokens = budget.limits.context_tokens
         self._backend = backend
+        self._fallback = fallback
+        self._fallback_used = False
+        self._retired_backends: list[LLMBackend] = []
         self._bash = bash
         self._scope = scope
         self._audit = audit
@@ -588,6 +624,16 @@ class AgentLoop:
     @property
     def messages(self) -> list[Message]:
         return list(self._messages)
+
+    @property
+    def backend(self) -> LLMBackend:
+        """当前活动后端实例(含运行期切换后的最新后端)。"""
+        return self._backend
+
+    @property
+    def retired_backends(self) -> tuple[LLMBackend, ...]:
+        """运行期被 fallback 替换下线的旧后端,供 runtime.close_run 统一关闭。"""
+        return tuple(self._retired_backends)
 
     # ---------- 操作员控制面 ----------
 
@@ -1045,6 +1091,9 @@ class AgentLoop:
             self._raise_budget_stop()
             attempt += 1
             if attempt > self._max_retries:
+                if self._try_activate_fallback(error):
+                    attempt = 0
+                    continue
                 raise error
             self._audit.append(
                 KIND_LLM_RETRY,
@@ -1071,6 +1120,41 @@ class AgentLoop:
         ):
             return min(float(retry_after), MAX_RETRY_DELAY_SECONDS)
         return float(min(2 ** (attempt - 1), 8))
+
+    def _try_activate_fallback(self, error: BackendError) -> bool:
+        """R21-C:仅当可重试网络/429/5xx 耗尽且已显式预授权时切换一次备用后端。"""
+        target = self._fallback
+        if target is None or self._fallback_used:
+            return False
+        if not (isinstance(error, FALLBACK_ELIGIBLE_ERRORS) and error.retryable):
+            return False
+        if self._kill_requested or self._finish_requested or self._dispatch_stopped:
+            return False
+        self._fallback_used = True
+        old_backend = self._backend
+        old_provider = old_backend.provider
+        old_model = old_backend.model
+        new_backend = target.build_backend()
+        new_provider = new_backend.provider
+        new_model = new_backend.model or target.model
+        info: dict[str, Any] = {
+            "old_provider": old_provider,
+            "old_model": old_model,
+            "new_provider": new_provider,
+            "new_model": new_model,
+            "profile": target.profile_name,
+            "endpoint": target.endpoint,
+            "reason": "fallback_retry_exhausted",
+            "trigger_error_type": type(error).__name__,
+            "trigger_error": str(error)[:300],
+            "run_id": self._run_id,
+        }
+        # AC05:切换前先明示上下文发往目标并落 KIND_MODEL_CHANGED 审计,再换后端
+        self._emit_fallback(info)
+        self._audit.append(KIND_MODEL_CHANGED, info)
+        self.set_backend(new_backend)
+        self._retired_backends.append(old_backend)
+        return True
 
     async def _collect_round(self, *, attempt: int = 0) -> _RoundOutcome:
         request_id = f"req-{uuid.uuid4().hex}"
@@ -2124,3 +2208,8 @@ class AgentLoop:
         handler = getattr(self._observer, "on_activity", None)
         if handler is not None:
             handler(kind, detail)
+
+    def _emit_fallback(self, info: dict[str, Any]) -> None:
+        handler = getattr(self._observer, "on_fallback", None)
+        if handler is not None:
+            handler(info)

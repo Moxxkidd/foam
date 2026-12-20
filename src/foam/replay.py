@@ -309,6 +309,8 @@ def format_record(record: dict[str, Any]) -> str:
         new_m = payload.get("new_model") or "?"
         profile = payload.get("profile")
         suffix = f" (profile={profile})" if profile else ""
+        if payload.get("reason") == "fallback_retry_exhausted":
+            suffix += " [fallback]"
         return head + f"模型切换:{old_p}/{old_m} → {new_p}/{new_m}{suffix}"
     if kind == KIND_FINDING_VERIFIED:
         record_id = payload.get("record_id") or "?"

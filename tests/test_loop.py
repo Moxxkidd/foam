@@ -47,6 +47,7 @@ from foam.agent.loop import (
     FIRST_EVENT_TIMEOUT_SECONDS,
     MAX_RETRY_DELAY_SECONDS,
     AgentLoop,
+    FallbackTarget,
     LoopObserver,
     ToolRegistry,
     describe_exit_code,
@@ -4310,3 +4311,92 @@ async def test_retry_backoff_bounded_and_wall_time_accumulates(tmp_path, monkeyp
     assert env_c.backend.chat_count == 2
     assert len([r for r in audit_records(env_c) if r["kind"] == "llm_retry"]) == 1
     assert verify(env_c.audit_path)
+
+
+# ---------------------------------------------------------------------------
+# R21-C: 主环 FallbackTarget 预算守卫与单次切换上界
+# ---------------------------------------------------------------------------
+
+
+async def test_fallback_blocked_when_budget_exhausted_and_switches_at_most_once(
+    tmp_path, monkeypatch
+):
+    """R21-C: 预算耗尽时不激活 fallback；fallback 自身失败时仅切一次不死循环。"""
+
+    async def no_sleep(_delay: float) -> None:
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+
+    # 1) 主后端失败前用量已耗尽 max_total_tokens=10 → 预算先停，fallback 绝不被构建/调用
+    fb_built = {"n": 0}
+
+    def build_unused():
+        fb_built["n"] += 1
+        return FakeBackend([[TextDelta("不应调用"), Usage(1, 1)]])
+
+    env_budget = make_loop(
+        tmp_path / "budget-stop",
+        [([Usage(6, 4)], ServerError("503", provider="fake", status_code=503))],
+        loop_kw={
+            "max_total_tokens": 10,
+            "max_retries": 0,
+            "fallback": FallbackTarget(
+                profile_name="backup",
+                provider="claude",
+                model="claude-sonnet-5",
+                endpoint="https://backup.example.com",
+                build_backend=build_unused,
+            ),
+        },
+    )
+    res_budget = await env_budget.loop.run("预算优先于 fallback")
+    assert res_budget.status == "stopped"
+    assert res_budget.stop_reason == "total_tokens"
+    assert fb_built["n"] == 0
+    assert not any(r["kind"] == "model_changed" for r in audit_records(env_budget))
+    assert verify(env_budget.audit_path)
+
+    # 2) fallback 自身也耗尽可重试错误时仅切换一次，不循环切换
+    fb_backend = FakeBackend(
+        [
+            ServerError("fb-503-1", provider="claude", status_code=503),
+            ServerError("fb-503-2", provider="claude", status_code=503),
+        ]
+    )
+    fb_backend.provider = "claude"
+    builds_once = {"n": 0}
+
+    def build_once():
+        builds_once["n"] += 1
+        return fb_backend
+
+    env_once = make_loop(
+        tmp_path / "once",
+        [
+            ServerError("p-503-1", provider="fake", status_code=503),
+            ServerError("p-503-2", provider="fake", status_code=503),
+        ],
+        loop_kw={
+            "max_retries": 1,
+            "fallback": FallbackTarget(
+                profile_name="backup",
+                provider="claude",
+                model="claude-sonnet-5",
+                endpoint="https://backup.example.com",
+                build_backend=build_once,
+            ),
+        },
+    )
+    res_once = await env_once.loop.run("单次切换上界")
+    assert res_once.status == "error"
+    assert env_once.backend.chat_count == 2
+    assert builds_once["n"] == 1
+    assert fb_backend.chat_count == 2
+    assert len(env_once.loop.retired_backends) == 1
+    assert env_once.loop.retired_backends[0] is env_once.backend
+    assert env_once.loop.backend is fb_backend
+    assert (
+        len([r for r in audit_records(env_once) if r["kind"] == "model_changed"]) == 1
+    )
+    assert verify(env_once.audit_path)

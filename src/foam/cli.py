@@ -127,11 +127,29 @@ from pathlib import Path
 from typing import Any
 
 from foam import __app_name__, __version__
-from foam.agent.backends.base import ConfigError, LLMBackend, ToolCall
-from foam.agent.backends.claude import DEFAULT_BASE_URL, ClaudeBackend
+from foam.agent.backends.base import (
+    ConfigError,
+    LLMBackend,
+    ToolCall,
+    require_env_key,
+)
+from foam.agent.backends.claude import (
+    DEFAULT_BASE_URL,
+    ClaudeBackend,
+)
+from foam.agent.backends.claude import ENV_API_KEY as CLAUDE_ENV_API_KEY
+from foam.agent.backends.openai_compat import (
+    ENV_API_KEY as OPENAI_ENV_API_KEY,
+)
 from foam.agent.backends.openai_compat import OpenAICompatBackend
 from foam.agent.budget import BudgetLedger, BudgetLimits, format_budget
-from foam.agent.loop import AgentLoop, LoopObserver, RunResult, ToolRegistry
+from foam.agent.loop import (
+    AgentLoop,
+    FallbackTarget,
+    LoopObserver,
+    RunResult,
+    ToolRegistry,
+)
 from foam.agent.prompts import build_system_prompt, render_scope_section
 from foam.agent.scope_compiler import (
     ScopeCompileError,
@@ -315,6 +333,15 @@ class _CliObserver(LoopObserver):
         if status in ("paused", "killed", "error"):
             self._line(f"[status] {status}")
 
+    def on_fallback(self, info: dict[str, Any]) -> None:
+        self._line(
+            f"\n[fallback] 主后端 {info['old_provider']}/{info['old_model'] or '?'} "
+            f"可重试错误已耗尽({info['trigger_error_type']}),"
+            f"即将切换至已预授权 profile '@{_printable(str(info['profile']))}' "
+            f"({info['new_provider']}/{info['new_model'] or '?'}, "
+            f"endpoint={info['endpoint']}) 并向其发送当前会话上下文"
+        )
+
 
 # ---------------------------------------------------------------------------
 # 参数面
@@ -366,6 +393,18 @@ def _add_backend_args(parser: argparse.ArgumentParser) -> None:
         "--protected",
         action="store_true",
         help="启用 protected 执行边界(等价 --execution-mode protected;不回退 legacy)",
+    )
+
+
+def _add_fallback_arg(parser: argparse.ArgumentParser) -> None:
+    """R21-C:仅 CLI/headless 预授权 --fallback-profile(TUI 用 /model @profile)。"""
+    parser.add_argument(
+        "--fallback-profile",
+        default=None,
+        metavar="NAME",
+        help="可选(仅 CLI/headless):显式预授权的备用 profile 名"
+        "(仅在主后端可重试网络/429/5xx 耗尽时切换并明示上下文发送目标;"
+        "鉴权/审核拒绝绝不自动切换;TUI 请直接用 /model @<profile>)",
     )
 
 
@@ -491,6 +530,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_target_args(run)
     _add_backend_args(run)
+    _add_fallback_arg(run)
     _add_loop_args(run)
 
     resume = sub.add_parser(
@@ -510,6 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"简报携带的最近轮数(默认 {DEFAULT_RECENT_ROUNDS})",
     )
     _add_backend_args(resume)
+    _add_fallback_arg(resume)
     _add_loop_args(resume)
 
     replay = sub.add_parser(
@@ -648,6 +689,7 @@ def _build_root_launch_parser() -> argparse.ArgumentParser:
     )
     _add_target_args(parser)
     _add_backend_args(parser)
+    _add_fallback_arg(parser)
     _add_loop_args(parser)
     return parser
 
@@ -883,6 +925,80 @@ def _build_backend(args: argparse.Namespace) -> LLMBackend:
     return OpenAICompatBackend(base_url=base_url, model=model or DEFAULT_OPENAI_MODEL)
 
 
+def _resolve_fallback_target(
+    args: argparse.Namespace, backend_factory: BackendFactory
+) -> FallbackTarget | None:
+    """R21-C:按显式 --fallback-profile 解析并预检备用后端(严格 fail-closed)。
+
+    - 未指定 --fallback-profile 时返回 None(绝不隐式借用 config.json 中其他 profile);
+    - 仅从白名单 profile 读 backend/model/base_url,绝不从配置文件读密钥;
+    - 展示/审计用 endpoint 过 sanitize_url(fail-closed,含凭证脱敏);
+    - 默认 _build_backend 路径启动期即校验目标后端环境变量密钥是否存在。
+    """
+    raw_name = getattr(args, "fallback_profile", None)
+    if not raw_name:
+        return None
+    name = str(raw_name)
+    reason = validate_profile_name(name)
+    if reason is not None:
+        raise ConfigError(f"--fallback-profile 的 profile 名非法:{reason}")
+    config = load_config(Path.home())
+    profile = get_profile(config, name)
+    if profile is None:
+        raise ConfigError(
+            f"--fallback-profile '{_printable(name)}' 不存在或为空;"
+            "请先在 ~/.foam/config.json 保存该 profile 后再显式授权 fallback"
+        )
+    fb_backend = profile.get("backend")
+    if fb_backend not in _VALID_BACKENDS:
+        raise ConfigError(
+            f"--fallback-profile '{_printable(name)}' 的 backend 必须显式声明为 "
+            f"{'/'.join(_VALID_BACKENDS)}"
+        )
+    fb_model = profile.get("model") or (
+        DEFAULT_CLAUDE_MODEL if fb_backend == "claude" else DEFAULT_OPENAI_MODEL
+    )
+    fb_base_url = profile.get("base_url") or (
+        DEFAULT_BASE_URL if fb_backend == "claude" else None
+    )
+    if fb_backend == "openai_compat" and not fb_base_url:
+        raise ConfigError(
+            f"--fallback-profile '{_printable(name)}' 缺少 base_url"
+            "(openai_compat 备用后端必须显式指定 base_url)"
+        )
+    try:
+        display_endpoint = (
+            sanitize_url(fb_base_url) if fb_base_url else DEFAULT_BASE_URL
+        )
+    except ValueError as exc:
+        raise ConfigError(
+            f"--fallback-profile '{_printable(name)}' 的 base_url 无法安全解析({exc})"
+        ) from None
+    if backend_factory is _build_backend:
+        env_var = CLAUDE_ENV_API_KEY if fb_backend == "claude" else OPENAI_ENV_API_KEY
+        require_env_key(env_var, provider=fb_backend)
+    fallback_ns = argparse.Namespace(
+        backend=fb_backend,
+        model=fb_model,
+        base_url=fb_base_url,
+        profile=name,
+        is_fallback=True,
+    )
+    print(
+        f"[fallback] 已预授权备用 profile '@{_printable(name)}': "
+        f"backend={fb_backend} model={fb_model} endpoint={display_endpoint}"
+        "(仅在主后端可重试网络/429/5xx 耗尽时切换并向该后端发送当前会话上下文)",
+        flush=True,
+    )
+    return FallbackTarget(
+        profile_name=name,
+        provider=fb_backend,
+        model=fb_model,
+        endpoint=display_endpoint,
+        build_backend=lambda: backend_factory(fallback_ns),
+    )
+
+
 @dataclass
 class _Runtime(RunRuntime):
     """一次 run/resume 的装配产物(R03:资源句柄集归 RunRuntime,close_run 收口)。"""
@@ -1054,6 +1170,7 @@ def _assemble_runtime(
     budget: BudgetLedger | None = None,
     targets: Sequence[str] = (),
     instruction: str = "",
+    fallback: FallbackTarget | None = None,
 ) -> _Runtime:
     """engagement 布局 + 三组工具 + 主环的一次性装配(WP-10 接线点①③)。
 
@@ -1135,6 +1252,7 @@ def _assemble_runtime(
         index=state.index,  # WP-11:解析层 facts 与 state 工具共用同一连接
         max_rounds=args.max_rounds or 0,
         budget=budget or _budget_from_args(args),
+        fallback=fallback,
         **loop_kwargs,
     )
     heartbeat.run_id = loop._run_id
@@ -1406,6 +1524,7 @@ async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) ->
             return EXIT_USAGE
 
     try:
+        fallback = _resolve_fallback_target(args, backend_factory)
         backend = backend_factory(args)
         _save_profile_if_requested(args)  # 装配成功才落盘:坏配置/坏名不留痕
     except ConfigError as exc:
@@ -1454,6 +1573,7 @@ async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) ->
                 observer=_CliObserver(),
                 targets=targets,
                 instruction=instruction,
+                fallback=fallback,
             )
         except BoundaryError as exc:
             print(_format_protected_boundary_error(exc), file=sys.stderr)
@@ -1493,6 +1613,7 @@ async def _cmd_run_nl(
     链上顺序:llm_exchange_meta → scope_confirmed → scope_loaded(D9 同构)。
     """
     try:
+        fallback = _resolve_fallback_target(args, backend_factory)
         backend = backend_factory(args)
         _save_profile_if_requested(args)  # 装配成功才落盘:坏配置/坏名不留痕
     except ConfigError as exc:
@@ -1574,6 +1695,7 @@ async def _cmd_run_nl(
                 budget=budget,
                 targets=targets,
                 instruction=instruction,
+                fallback=fallback,
             )
         except BoundaryError as exc:
             print(_format_protected_boundary_error(exc), file=sys.stderr)
@@ -1635,6 +1757,7 @@ async def _cmd_resume(args: argparse.Namespace, backend_factory: BackendFactory)
     driven = False
     try:
         try:
+            fallback = _resolve_fallback_target(args, backend_factory)
             backend = backend_factory(args)
             _save_profile_if_requested(args)  # 装配成功才落盘:坏配置/坏名不留痕
         except ConfigError as exc:
@@ -1662,6 +1785,7 @@ async def _cmd_resume(args: argparse.Namespace, backend_factory: BackendFactory)
                 budget=budget,
                 targets=targets,
                 instruction=instruction,
+                fallback=fallback,
             )
         except BoundaryError as exc:
             print(_format_protected_boundary_error(exc), file=sys.stderr)
@@ -1863,6 +1987,13 @@ def _cmd_tui(args: argparse.Namespace) -> int:
     ImportError 兜底为合理防御(2026-09-11 注):TUI 已交付,此处失败意味
     textual 依赖缺失或安装损坏,按可行动指引报错。
     """
+    if getattr(args, "fallback_profile", None):
+        print(
+            "[错误] --fallback-profile 仅适用于 CLI/headless 模式(run/resume/-n);"
+            "TUI 请直接在运行期使用 /model @<profile> 手动切换",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     try:
         from foam.tui.app import main as tui_main
     except ImportError:
