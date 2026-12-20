@@ -36,6 +36,7 @@ import asyncio
 import dataclasses
 import hashlib
 import json
+import math
 import re
 import shlex
 import sqlite3
@@ -106,6 +107,8 @@ DEFAULT_MAX_CONTEXT_TOKENS = DEFAULT_CONTEXT_TOKEN_LIMIT
 DEFAULT_KEEP_RECENT_MESSAGES = 6
 #: 可重试后端错误(网络/超时/限流/5xx)的最大重试次数。
 DEFAULT_MAX_RETRIES = 3
+#: 单次重试退避等待上界(秒):防止异常巨大的 Retry-After 导致无限阻塞。
+MAX_RETRY_DELAY_SECONDS = 60.0
 #: 单条 tool 结果的字符上限(防模型用 read_output 一页拉回整文件灌爆上下文)。
 MAX_TOOL_RESULT_CHARS = 200_000
 #: 解析层(WP-11 接线)读取落盘输出的字节预算。预算内读全文(解析器按
@@ -1050,9 +1053,24 @@ class AgentLoop:
             self._observer.on_retry(attempt, str(error))
             if self._kill_requested or self._finish_requested:
                 raise error
-            retry_after = getattr(error, "retry_after", None)
-            delay = retry_after if retry_after else min(2 ** (attempt - 1), 8)
+            delay = self._retry_delay(attempt, error)
             await asyncio.sleep(delay)
+            if self._kill_requested or self._finish_requested:
+                raise error
+            self._raise_budget_stop()
+
+    @staticmethod
+    def _retry_delay(attempt: int, error: BackendError) -> float:
+        """计算有界退避秒数:优先合法正有限 retry_after(封顶 60s),否则指数退避。"""
+        retry_after = getattr(error, "retry_after", None)
+        if (
+            isinstance(retry_after, (int, float))
+            and not isinstance(retry_after, bool)
+            and math.isfinite(retry_after)
+            and retry_after > 0
+        ):
+            return min(float(retry_after), MAX_RETRY_DELAY_SECONDS)
+        return float(min(2 ** (attempt - 1), 8))
 
     async def _collect_round(self, *, attempt: int = 0) -> _RoundOutcome:
         request_id = f"req-{uuid.uuid4().hex}"

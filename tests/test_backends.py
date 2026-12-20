@@ -34,6 +34,7 @@ from foam.agent.backends.base import (
     ToolSpec,
     Usage,
     event_to_canonical_json,
+    parse_retry_after,
     redact_secret,
 )
 
@@ -1700,3 +1701,54 @@ async def test_partial_stream_never_yields_tool_call(
             assert usages[0].measurement_status == "unknown"
         else:
             assert usages[0] == Usage(input_tokens=42, output_tokens=17)
+
+
+# ---------------------------------------------------------------------------
+# R21-B: Retry-After 边界校验与支持矩阵真实现状契约
+# ---------------------------------------------------------------------------
+
+
+def test_parse_retry_after_rejects_negative_and_non_finite():
+    assert parse_retry_after("7") == 7.0
+    assert parse_retry_after("0.5") == 0.5
+    assert parse_retry_after("0") is None
+    assert parse_retry_after("-5") is None
+    assert parse_retry_after("nan") is None
+    assert parse_retry_after("inf") is None
+    assert parse_retry_after("-inf") is None
+    assert parse_retry_after("not-a-number") is None
+    assert parse_retry_after(None) is None
+
+
+def test_support_matrix_honest_status_and_ci_isolation():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    matrix_path = root / "docs" / "backend-support-matrix.md"
+    assert matrix_path.is_file(), "缺少支持矩阵文档 docs/backend-support-matrix.md"
+    text = matrix_path.read_text(encoding="utf-8")
+    for required in (
+        "离线通过",
+        "未验证",
+        "openai_compat",
+        "claude",
+        "Kimi",
+        "DeepSeek",
+        "GLM",
+        "OpenRouter",
+        "FOAM_BACKEND_LIVE=1",
+    ):
+        assert required in text, f"支持矩阵缺少必要条目或状态声明: {required}"
+    # 无凭据后端不得被伪造为当前版本 live 通过
+    for line in text.splitlines():
+        if any(
+            marker in line
+            for marker in ("| `claude`", "DeepSeek", "GLM", "OpenRouter")
+        ):
+            if line.strip().startswith("|"):
+                assert "未验证" in line, f"无凭据后端行必须如实标未验证: {line}"
+    ci_text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    active_ci = "\n".join(
+        line for line in ci_text.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "FOAM_BACKEND_LIVE" not in active_ci

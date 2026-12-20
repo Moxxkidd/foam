@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Sequence
@@ -407,13 +408,16 @@ def require_env_key(env_var: str, *, provider: str) -> str:
 
 
 def parse_retry_after(value: str | None) -> float | None:
-    """解析 Retry-After 响应头(仅支持秒数形式;解析失败返回 None)。"""
+    """解析 Retry-After 响应头(仅支持正有限秒数;非法/非正/非有限返回 None)。"""
     if value is None:
         return None
     try:
-        return float(value)
+        parsed = float(value)
     except ValueError:
         return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
 
 
 def redact_secret(text: str, secret: str) -> str:

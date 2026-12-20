@@ -27,11 +27,16 @@ import pytest
 from foam.agent.backends import claude as claude_backend
 from foam.agent.backends import openai_compat as openai_backend
 from foam.agent.backends.base import (
+    AuthError,
+    ConfigError,
     IncompleteResponseError,
+    InvalidRequestError,
     LLMBackend,
     MalformedToolCallError,
     Message,
     ModerationError,
+    NetworkError,
+    RateLimitError,
     ServerError,
     TextDelta,
     ToolCall,
@@ -40,6 +45,7 @@ from foam.agent.backends.base import (
 from foam.agent.budget import BudgetLedger, format_budget
 from foam.agent.loop import (
     FIRST_EVENT_TIMEOUT_SECONDS,
+    MAX_RETRY_DELAY_SECONDS,
     AgentLoop,
     LoopObserver,
     ToolRegistry,
@@ -4185,3 +4191,122 @@ async def test_partial_stream_never_executes_tool(
         assert result.stop_reason == "token_usage_unknown"
         assert tool_invocations == []
         assert exchanges[0]["measurement_status"] == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# R21-B: 鉴权/配置错误不循环重试 + 有界重试不清空预算与墙钟
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        AuthError("[fake] HTTP 401 鉴权失败", provider="fake", status_code=401),
+        ConfigError("[fake] 缺少 API key", provider="fake"),
+        InvalidRequestError(
+            "[fake] HTTP 400 模型不存在", provider="fake", status_code=400
+        ),
+        ModerationError("[fake] provider 审核拦截", provider="fake", status_code=400),
+        IncompleteResponseError("[fake] finish_reason=length", provider="fake"),
+    ],
+)
+async def test_auth_and_config_errors_never_retry(tmp_path, exc):
+    """R21-AC03: 鉴权/配置/坏请求/审核/截断错误绝不循环重试。"""
+    env = make_loop(tmp_path, [exc], loop_kw={"max_retries": 3})
+    result = await env.loop.run("不可重试错误校验")
+    assert result.status == "error"
+    assert env.backend.chat_count == 1
+    records = audit_records(env)
+    assert not any(r["kind"] == "llm_retry" for r in records)
+    exchanges = [r["payload"] for r in records if r["kind"] == "llm_exchange_meta"]
+    assert len(exchanges) == 1
+    assert exchanges[0]["outcome"] == "error"
+    assert exchanges[0]["error_type"] == type(exc).__name__
+    assert result.budget["request_count"] == 1
+    assert verify(env.audit_path)
+
+
+async def test_retry_backoff_bounded_and_wall_time_accumulates(tmp_path, monkeypatch):
+    """R21-AC02/AC03: 异常 Retry-After 被封顶，重试退避耗时计入墙钟预算且不清零。"""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    # 1) 极端 Retry-After(99999 / inf / -5) 必须有界，重试总次数受 max_retries 约束
+    budget_a = BudgetLedger(monotonic=lambda: now[0])
+    env_a = make_loop(
+        tmp_path / "a",
+        [
+            (
+                [Usage(3, 2)],
+                RateLimitError("429 huge", provider="fake", retry_after=99999.0),
+            ),
+            (
+                [Usage(4, 1)],
+                RateLimitError("429 inf", provider="fake", retry_after=float("inf")),
+            ),
+            (
+                [Usage(2, 3)],
+                RateLimitError("429 neg", provider="fake", retry_after=-5.0),
+            ),
+        ],
+        loop_kw={"budget": budget_a, "max_retries": 2},
+    )
+    res_a = await env_a.loop.run("有界退避校验")
+    assert res_a.status == "error"
+    assert env_a.backend.chat_count == 3  # 1 初始 + 2 重试，有界终止
+    assert len(sleeps) == 2
+    assert sleeps[0] == MAX_RETRY_DELAY_SECONDS
+    assert sleeps[1] == 2  # 非有限 retry_after 回退指数退避 2^(2-1)=2
+    assert res_a.budget["measured_total_tokens"] == 15  # 3 次尝试用量全计入
+    assert res_a.budget["wall_time_seconds"] >= MAX_RETRY_DELAY_SECONDS + 2
+    assert verify(env_a.audit_path)
+
+    # 2) 重试退避 sleep 本身把墙钟推过 max_wall_time 时，不得继续发起下一重试请求
+    now_b = [0.0]
+    sleeps_b: list[float] = []
+
+    async def fake_sleep_b(delay: float) -> None:
+        sleeps_b.append(delay)
+        now_b[0] += delay
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep_b)
+    budget_b = BudgetLedger(monotonic=lambda: now_b[0])
+    budget_b.change_limit("wall_time", 5.0)
+
+    async def fail_at_2s(_messages):
+        now_b[0] += 2.0
+        raise RateLimitError("429", provider="fake", retry_after=4.0)
+
+    env_b = make_loop(
+        tmp_path / "b",
+        [fail_at_2s, [TextDelta("不应发出第二次请求"), Usage(1, 1)]],
+        loop_kw={"budget": budget_b, "max_retries": 2},
+    )
+    res_b = await env_b.loop.run("墙钟截断重试")
+    assert res_b.status == "stopped"
+    assert res_b.stop_reason == "wall_time"
+    assert env_b.backend.chat_count == 1
+    assert sleeps_b == [4.0]
+    assert res_b.budget["wall_time_seconds"] == 6.0
+    assert verify(env_b.audit_path)
+
+    # 3) NetworkError 同样在 max_retries 后有界停止且保留累计用量
+    env_c = make_loop(
+        tmp_path / "c",
+        [
+            NetworkError("net-1", provider="fake"),
+            NetworkError("net-2", provider="fake"),
+        ],
+        loop_kw={"max_retries": 1},
+    )
+    res_c = await env_c.loop.run("网络错误有界")
+    assert res_c.status == "error"
+    assert env_c.backend.chat_count == 2
+    assert len([r for r in audit_records(env_c) if r["kind"] == "llm_retry"]) == 1
+    assert verify(env_c.audit_path)
