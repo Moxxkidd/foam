@@ -112,3 +112,10 @@ session 未建立 / exploit 失败 / 靶服务无响应 / 护栏拒绝 / provide
   ENGAGEMENT.md、outputs/、index.sqlite、loot/)
 - 探针输出、顺手项 pytest 输出、foam run 终端输出(tee 落盘)
 - replay/report 的核验输出
+
+## R22 统一编排与模式注记（2026-12-21 追加）
+
+- 机器可读配置已收敛至 [scenarios.json](scenarios.json)（`metasploitable2`），统一启停/有界健康检查/仅本次资源清理入口见 [README.md](README.md) 与 [manage_lab.sh](../../tests/e2e/manage_lab.sh)。
+- 上文历史记录中的 `~/foam` rsync 同步路径已随 2026-08-31 裁定退役，保留作 WP-12 历史实录；新入口支持 `--execution-mode` 与 R12 预算参数（`--max-rounds` / `--max-total-tokens` / `--max-wall-time`）。
+- 执行与护栏模式：默认 `legacy:scope_guard`（支持 `legacy:target_only`）；因依赖反弹 shell / 入站回连监听及部分 raw 探测，在 [R30](../items/R30.md) `R30-A` 落地前**仅适用 `legacy`**，`manage_lab.sh` 请求 `protected` 时显式拒绝且不静默降级。
+- 镜像 digest 不编造，通过 `FOAM_E2E_MS2_DIGEST` 显式注入位管理；2026-12-21 起真 Kali 实机重跑标为未验证。

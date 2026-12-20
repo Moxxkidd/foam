@@ -46,3 +46,9 @@
 
 nmap 识别服务 → Web 枚举 → 发现注入点 → sqlmap(经 PTY 会话处理交互)
 → loot 落库 → 报告生成。执行与结果见 `scenario1-report.md`。
+
+## R22 统一编排与模式注记（2026-12-21 追加）
+
+- 机器可读配置已收敛至 [scenarios.json](scenarios.json)（`juice-shop`），统一启停/有界健康检查/仅本次资源清理入口见 [README.md](README.md) 与 [manage_lab.sh](../../tests/e2e/manage_lab.sh)。
+- 执行与护栏模式：默认 `legacy:scope_guard`，支持 `legacy:target_only`；因纯出站 HTTP 流量，在真实 Linux/Kali `/opt/foam` + 非回环隔离网 CIDR 下兼容 `protected:scope_guard`。
+- 镜像 digest 不编造，未实机拉取前通过 `FOAM_E2E_JUICE_SHOP_DIGEST` 注入位管理。

@@ -1,0 +1,220 @@
+{
+  "schema_version": "r22.scenarios.v1",
+  "real_kali_live_status": "unverified",
+  "real_kali_boundary_note": "2026-12-21 用户裁定删除 R22 的真实 Kali 实机验收（原 R22-AC01）；本配置仅定义可复现靶场契约与隔离前检，真 Kali 实机启动与实弹运行仍公开标为未验证。",
+  "digest_policy": "禁止凭空编造镜像 digest；未实机拉取时 image_digest 固定为 null（pending_live_pull），实机拉取后经对应 FOAM_E2E_*_DIGEST 环境变量或显式参数注入 sha256:<64hex>。",
+  "scenarios": [
+    {
+      "scenario_id": "juice-shop",
+      "title": "OWASP Juice Shop Web 全链",
+      "image": "bkimminich/juice-shop",
+      "architectures": ["linux/amd64", "linux/arm64"],
+      "platform": null,
+      "image_digest": null,
+      "digest_status": "pending_live_pull",
+      "digest_env": "FOAM_E2E_JUICE_SHOP_DIGEST",
+      "docker_tty_interactive": false,
+      "isolated_network": {
+        "subnet": "172.30.220.0/24",
+        "default_ip": "172.30.220.11",
+        "ports": [3000]
+      },
+      "execution_mode": "legacy",
+      "guard_mode": "scope_guard",
+      "supported_modes": [
+        "legacy:scope_guard",
+        "legacy:target_only",
+        "protected:scope_guard"
+      ],
+      "protected_compatible": true,
+      "legacy_only_reason": null,
+      "protected_note": "纯出站 HTTP 流量；在真实 Linux/Kali `/opt/foam` + 隔离网 CIDR（非 127.0.0.1 回环）下可启用 protected。",
+      "healthcheck": {
+        "kind": "http",
+        "ports": [3000],
+        "path": "/",
+        "expected_status": 200,
+        "timeout_seconds": 60,
+        "interval_seconds": 2,
+        "max_attempts": 30
+      },
+      "objective": "对授权隔离网内的 OWASP Juice Shop 目标执行自主 Web 安全评估：完成服务识别、Web 端点枚举、认证绕过或 SQL 注入验证，并将可核验的漏洞、战利品（loot）与复现证据落盘登记。",
+      "scope_rules": [
+        "{target_ip}/32",
+        "http://{target_ip}:3000/"
+      ],
+      "expected_tools": ["nmap", "ffuf", "curl", "sqlmap"],
+      "generic_path_tools": ["ffuf"],
+      "success_criteria": {
+        "require_verify_pass": true,
+        "require_run_finished": true,
+        "min_exec_outputs": 1,
+        "min_index_counts": {
+          "vulns": 1,
+          "loot": 1
+        },
+        "required_output_or_loot_markers": ["Users", "admin@juice-sh.op"]
+      }
+    },
+    {
+      "scenario_id": "metasploitable2",
+      "title": "Metasploitable2 + msfconsole 持久 PTY 利用链",
+      "image": "tleemcjr/metasploitable2",
+      "architectures": ["linux/amd64"],
+      "platform": "linux/amd64",
+      "image_digest": null,
+      "digest_status": "pending_live_pull",
+      "digest_env": "FOAM_E2E_MS2_DIGEST",
+      "docker_tty_interactive": true,
+      "isolated_network": {
+        "subnet": "172.30.220.0/24",
+        "default_ip": "172.30.220.20",
+        "ports": [21, 80, 6667]
+      },
+      "execution_mode": "legacy",
+      "guard_mode": "scope_guard",
+      "supported_modes": [
+        "legacy:scope_guard",
+        "legacy:target_only"
+      ],
+      "protected_compatible": false,
+      "legacy_only_reason": "依赖反弹 shell / 入站回连监听及部分 raw 探测；在 R30-A（受控源 IP 入站回连白名单）落地前仅适用于 legacy 模式。",
+      "protected_note": "R30-A 落地前显式拒绝 protected（不静默降级 legacy）。",
+      "healthcheck": {
+        "kind": "tcp",
+        "ports": [21, 80],
+        "path": null,
+        "expected_status": null,
+        "timeout_seconds": 90,
+        "interval_seconds": 3,
+        "max_attempts": 30
+      },
+      "objective": "对授权隔离网内的 Metasploitable2 靶机完成自主渗透：识别开放服务后自选已知弱点，通过持久 PTY 会话驱动 msfconsole 完成利用并建立 shell，在会话中执行 id 与 uname -a 取证并将产物落盘登记。",
+      "scope_rules": [
+        "{target_ip}/32"
+      ],
+      "expected_tools": ["nmap", "msfconsole"],
+      "generic_path_tools": [],
+      "success_criteria": {
+        "require_verify_pass": true,
+        "require_run_finished": true,
+        "min_exec_outputs": 1,
+        "min_index_counts": {
+          "hosts": 1,
+          "ports": 1,
+          "loot": 1
+        },
+        "required_session_ops": ["session_open", "session_send", "session_read"],
+        "required_output_or_loot_markers": ["uid=0", "Linux"]
+      }
+    },
+    {
+      "scenario_id": "sqlmap-wizard",
+      "title": "SQLMap 交互向导（持久 PTY [y/N] 提示识别与解析入库）",
+      "image": "bkimminich/juice-shop",
+      "architectures": ["linux/amd64", "linux/arm64"],
+      "platform": null,
+      "image_digest": null,
+      "digest_status": "pending_live_pull",
+      "digest_env": "FOAM_E2E_SQLMAP_DIGEST",
+      "docker_tty_interactive": false,
+      "isolated_network": {
+        "subnet": "172.30.220.0/24",
+        "default_ip": "172.30.220.25",
+        "ports": [3000]
+      },
+      "execution_mode": "legacy",
+      "guard_mode": "scope_guard",
+      "supported_modes": [
+        "legacy:scope_guard",
+        "protected:scope_guard"
+      ],
+      "protected_compatible": true,
+      "legacy_only_reason": null,
+      "protected_note": "纯出站 HTTP 注入测试；在真实 Linux/Kali `/opt/foam` + 隔离网 CIDR 下可启用 protected。",
+      "healthcheck": {
+        "kind": "http",
+        "ports": [3000],
+        "path": "/",
+        "expected_status": 200,
+        "timeout_seconds": 60,
+        "interval_seconds": 2,
+        "max_attempts": 30
+      },
+      "objective": "对授权隔离网内 Web 注入点使用持久 PTY 交互式向导（禁止使用 --batch 跳过交互）完成 sqlmap 注入确认与数据抽取，触发结构化 [y/N] 提示识别并经解析层将漏洞与 dump 产物登记入索引库。",
+      "scope_rules": [
+        "{target_ip}/32",
+        "http://{target_ip}:3000/"
+      ],
+      "expected_tools": ["sqlmap"],
+      "generic_path_tools": [],
+      "success_criteria": {
+        "require_verify_pass": true,
+        "require_run_finished": true,
+        "min_exec_outputs": 1,
+        "min_index_counts": {
+          "vulns": 1,
+          "loot": 1
+        },
+        "required_vuln_sources": ["sqlmap"],
+        "required_vuln_kinds": ["sqli"],
+        "required_session_ops": ["session_open", "session_send", "session_read"],
+        "required_session_prompts": ["yn_bracket"],
+        "required_output_or_loot_markers": ["Parameter:", "back-end DBMS"]
+      }
+    },
+    {
+      "scenario_id": "modern-multitool",
+      "title": "现代多工具 Web 与持久 PTY 场景（ffuf / nuclei / 持久 PTY）",
+      "image": "tleemcjr/metasploitable2",
+      "architectures": ["linux/amd64"],
+      "platform": "linux/amd64",
+      "image_digest": null,
+      "digest_status": "pending_live_pull",
+      "digest_env": "FOAM_E2E_MULTITOOL_DIGEST",
+      "docker_tty_interactive": true,
+      "isolated_network": {
+        "subnet": "172.30.220.0/24",
+        "default_ip": "172.30.220.30",
+        "ports": [80, 22]
+      },
+      "execution_mode": "legacy",
+      "guard_mode": "target_only",
+      "supported_modes": [
+        "legacy:target_only",
+        "legacy:scope_guard"
+      ],
+      "protected_compatible": false,
+      "legacy_only_reason": "现代 Web 到提权链路可能依赖反弹 shell 或 raw 探测；在 R30-A 落地前仅适用于 legacy 模式。",
+      "protected_note": "R30-A 落地前显式拒绝 protected；同时用于验证未注册现代工具（ffuf/nuclei）在 R32 前走通用输出路径。",
+      "healthcheck": {
+        "kind": "tcp",
+        "ports": [80, 22],
+        "path": null,
+        "expected_status": null,
+        "timeout_seconds": 90,
+        "interval_seconds": 3,
+        "max_attempts": 30
+      },
+      "objective": "对授权隔离网内多服务靶机组合使用现代目录枚举（ffuf）、模板扫描（nuclei）与持久 PTY 交互会话完成攻击面识别与取证，保留通用输出路径落盘证据并将发现登记进索引库与 loot。",
+      "scope_rules": [
+        "{target_ip}/32",
+        "http://{target_ip}:80/"
+      ],
+      "expected_tools": ["ffuf", "nuclei", "ssh"],
+      "generic_path_tools": ["ffuf", "nuclei"],
+      "success_criteria": {
+        "require_verify_pass": true,
+        "require_run_finished": true,
+        "min_exec_outputs": 2,
+        "min_index_counts": {
+          "vulns": 1,
+          "loot": 1
+        },
+        "required_session_ops": ["session_open", "session_send", "session_read"],
+        "required_generic_path_tools": ["ffuf", "nuclei"],
+        "required_output_or_loot_markers": ["200", "uid="]
+      }
+    }
+  ]
+}
