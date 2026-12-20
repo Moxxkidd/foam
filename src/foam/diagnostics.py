@@ -461,14 +461,41 @@ def _tools_check() -> Check:
             message=f"工具盘点失败:{exc}",
             remediation="检查本机 PATH/dpkg 查询后重试;不会自动安装",
         )
+    if counts["unknown"] > 0:
+        status = "unknown"
+        remediation = (
+            "dpkg 查询失败导致部分工具状态未知;"
+            "检查本机 dpkg 数据库与 PATH 后重试,不会自动安装"
+        )
+    elif scan.dpkg_error:
+        status = "warn"
+        remediation = (
+            "dpkg 查询失败,但目录工具已由 PATH/目录命中;检查本机 dpkg 状态后重试"
+        )
+    else:
+        status = "pass"
+        remediation = ""
+    message = (
+        f"工具可执行 {counts['executable_present']}/{counts['total']},"
+        f"仅包/目录 {counts['package_only']},"
+        f"缺失 {counts['missing']}"
+        + (f",未知 {counts['unknown']}" if counts["unknown"] else "")
+        + f";dpkg={scan.dpkg_available}"
+        + (f"({scan.dpkg_error})" if scan.dpkg_error else "")
+    )
     return Check(
         code="tools.inventory",
-        status="pass",
-        message=(
-            f"工具 {counts['available']}/{counts['total']} 可用,"
-            f"缺失 {counts['missing']};dpkg={scan.dpkg_available}"
-        ),
-        details={**counts, "dpkg_available": scan.dpkg_available},
+        status=status,
+        message=message,
+        remediation=remediation,
+        details={
+            **counts,
+            "dpkg_available": scan.dpkg_available,
+            "dpkg_error": scan.dpkg_error,
+            "package_only_tools": [s.entry.name for s in scan.package_only],
+            "version_probe": "not_probed",
+            "cache": "none",
+        },
     )
 
 

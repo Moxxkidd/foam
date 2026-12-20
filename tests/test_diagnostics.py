@@ -760,3 +760,165 @@ def test_doctor_protected_host_prerequisite_remediation(tmp_path, monkeypatch, c
     assert "/opt/foam" in protected["remediation"]
     assert "conntrack" in protected["remediation"]
     assert "net.ipv6.conf.all.forwarding=1" in protected["remediation"]
+
+
+def test_doctor_tools_inventory_stratified_and_live_refresh(
+    tmp_path, monkeypatch, capsys
+):
+    """R23-AC01/03/04/05:foam doctor(含 --json)分层统计、实时直扫且零缓存写入。"""
+    import foam.agent.toolmap as toolmap
+
+    home = tmp_path / "home"
+    cwd = tmp_path / "cwd"
+    xdg_cache = tmp_path / "xdg_cache"
+    fake_bin = tmp_path / "fake_bin"
+    fake_opt = tmp_path / "fake_opt"
+    for directory in (home, cwd, xdg_cache, fake_bin, fake_opt):
+        directory.mkdir()
+
+    trap_log = tmp_path / "tool_executed.log"
+    trap_script = (
+        f"#!{sys.executable}\n"
+        "import pathlib\n"
+        f"pathlib.Path({str(trap_log)!r}).write_text('BOOM', encoding='utf-8')\n"
+    )
+    ffuf_bin = fake_bin / "ffuf"
+    ffuf_bin.write_text(trap_script, encoding="utf-8")
+    ffuf_bin.chmod(0o755)
+    gobuster_noexec = fake_bin / "gobuster"
+    gobuster_noexec.write_text("#!/bin/sh\n", encoding="utf-8")
+    gobuster_noexec.chmod(0o644)
+    (fake_opt / "nikto").mkdir()  # 空目录 -> package_only
+
+    dpkg_payload = tmp_path / "dpkg_state.txt"
+    dpkg_payload.write_text(
+        "ii  exploitdb  2026.1  all  ExploitDB\n"
+        "ii  nuclei     3.0     amd64 Nuclei\n",
+        encoding="utf-8",
+    )
+    fake_dpkg = fake_bin / "dpkg"
+    fake_dpkg.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        f"p = pathlib.Path({str(dpkg_payload)!r})\n"
+        "sys.stdout.write(p.read_text(encoding='utf-8') if p.exists() else '')\n",
+        encoding="utf-8",
+    )
+    fake_dpkg.chmod(0o755)
+
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_cache))
+    monkeypatch.setenv("PATH", str(fake_bin))
+    monkeypatch.setenv("FOAM_LLM_API_KEY", "sk-TESTONLY-r23")
+    monkeypatch.setenv("FOAM_LLM_BASE_URL", "https://example.com")
+    monkeypatch.setattr(toolmap, "EXTRA_PROBE_DIRS", (str(fake_opt),))
+
+    home_before = tree_snapshot(home)
+    cwd_before = tree_snapshot(cwd)
+    cache_before = tree_snapshot(xdg_cache)
+
+    assert cli_main(["doctor"]) == 0
+    human_out = capsys.readouterr().out
+    assert cli_main(["doctor", "--json"]) == 0
+    json_out = capsys.readouterr().out
+    data = json.loads(json_out)
+    inv = next(c for c in data["checks"] if c["code"] == "tools.inventory")
+    assert inv["status"] == "pass"
+    assert inv["message"] in human_out
+    assert "可执行 1/" in inv["message"]
+    assert "仅包/目录 3" in inv["message"]
+    details = inv["details"]
+    assert details["executable_present"] == 1
+    assert details["available"] == 1
+    assert details["package_only"] == 3
+    assert details["unknown"] == 0
+    assert (
+        details["executable_present"]
+        + details["package_only"]
+        + details["missing"]
+        + details["unknown"]
+        == details["total"]
+    )
+    assert set(details["package_only_tools"]) == {"searchsploit", "nuclei", "nikto"}
+    assert details["dpkg_available"] is True
+    assert details["dpkg_error"] is None
+    assert details["version_probe"] == "not_probed"
+    assert details["cache"] == "none"
+    assert details["groups"]["web"]["executable_present"] == 1
+    assert details["groups"]["vuln"]["package_only"] == 3
+    assert not trap_log.exists()
+
+    # 下次扫描前变动 PATH/dpkg/目录 -> 立即可见(无缓存)
+    gobuster_noexec.chmod(0o755)
+    (fake_opt / "nikto").rmdir()
+    dpkg_payload.write_text("ii  exploitdb  2026.1  all  ExploitDB\n", encoding="utf-8")
+    assert cli_main(["doctor", "--json"]) == 0
+    data2 = json.loads(capsys.readouterr().out)
+    inv2 = next(c for c in data2["checks"] if c["code"] == "tools.inventory")
+    assert inv2["details"]["executable_present"] == 2
+    assert inv2["details"]["package_only"] == 1
+    assert inv2["details"]["package_only_tools"] == ["searchsploit"]
+    assert not trap_log.exists()
+
+    # dpkg 查询失败 -> tools.inventory 标 unknown 且 rc=3(不映射为已装或缺失)
+    fake_dpkg.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.exit(1)\n", encoding="utf-8"
+    )
+    fake_dpkg.chmod(0o755)
+    assert cli_main(["doctor", "--json"]) == 3
+    data3 = json.loads(capsys.readouterr().out)
+    inv3 = next(c for c in data3["checks"] if c["code"] == "tools.inventory")
+    assert inv3["status"] == "unknown"
+    assert inv3["details"]["executable_present"] == 2
+    assert inv3["details"]["package_only"] == 0
+    assert inv3["details"]["missing"] == 0
+    assert inv3["details"]["unknown"] == inv3["details"]["total"] - 2
+    assert inv3["details"]["dpkg_error"]
+    assert inv3["remediation"]
+
+    # 全程零缓存/配置写入
+    assert tree_snapshot(home) == home_before
+    assert tree_snapshot(cwd) == cwd_before
+    assert tree_snapshot(xdg_cache) == cache_before
+
+
+def test_doctor_subprocess_no_tool_cache_with_fake_dpkg(tmp_path):
+    """R23-AC02/04/05:真实禁网子进程 foam doctor --json 不写工具缓存且分层字段自洽。"""
+    home = tmp_path / "home"
+    cwd = tmp_path / "cwd"
+    xdg_cache = tmp_path / "xdg_cache"
+    fake_bin = tmp_path / "fake_bin"
+    for directory in (home, cwd, xdg_cache, fake_bin):
+        directory.mkdir()
+    fake_dpkg = fake_bin / "dpkg"
+    fake_dpkg.write_text(
+        f"#!{sys.executable}\nprint('ii  exploitdb  2026.1  all  ExploitDB')\n",
+        encoding="utf-8",
+    )
+    fake_dpkg.chmod(0o755)
+    before = tree_snapshot(tmp_path)
+
+    res = run_cli(
+        ["doctor", "--json"],
+        cwd=cwd,
+        home=home,
+        env_changes={
+            "PATH": str(fake_bin),
+            "XDG_CACHE_HOME": str(xdg_cache),
+        },
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    inv = next(c for c in data["checks"] if c["code"] == "tools.inventory")
+    assert inv["status"] == "pass"
+    d = inv["details"]
+    assert d["dpkg_available"] is True
+    assert d["dpkg_error"] is None
+    assert d["cache"] == "none"
+    assert d["version_probe"] == "not_probed"
+    assert (
+        d["executable_present"] + d["package_only"] + d["missing"] + d["unknown"]
+        == d["total"]
+    )
+    assert tree_snapshot(tmp_path) == before

@@ -1604,3 +1604,14 @@ WP-13(整合)依赖全部
 - **验证证据（macOS 26.3 arm64 / Python 3.12.14 / ruff 0.16.3）**：三分片均完成红基线 → 最小实现 → 失败对照突变自检并还原；沙盒外全量 `.venv/bin/python -m pytest -q` 通过 **`1142 passed, 44 skipped in 359.89s (0:05:59)`**（较 `5531e5e` 净增 +50 离线回归与 +2 `FOAM_BACKEND_LIVE=1` opt-in skip），`.venv/bin/ruff check .` = **`All checks passed!`**，`git diff --check` 无输出。
 - **公开边界**：当前 `0.3.0` 环境未提供真实外网 API 密钥，[支持矩阵](backend-support-matrix.md) 中所有后端的 `0.3.0` live 状态均如实标为**未验证**（Kimi K3 保留 `0.0.1`–`0.1.0` 历史实测归档，不冒充本次新跑）；真实 Kali 实机启动与实弹继续标为未验证；未打 tag、未发版。
 - **下一步入口**：按 [v0.4.0 版本清单](releases/v0.4.0.md) 推进 **[R23](items/R23.md)** `R23-A`（工具盘点可执行性分层），随后接 **[R32](items/R32.md)**（现代高频工具解析与压缩事实锚定）与 **[R30](items/R30.md)** `R30-A/B`；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。
+
+
+## 当前状态（2026-12-21：R23-A 完成）
+
+- 已完成 v0.4.0 瘦身 S 级唯一必选片 **[R23](items/R23.md)** `R23-A`（工具盘点可执行性与包存在分层探测，基线 `ca6b93c`，核销 `R23-AC01`–`R23-AC05`；已裁剪的 `R23-B` 磁盘缓存与 `R23-C` 批量 `--version` 子进程保持暂缓未实施）：
+  - [toolmap.py](../src/foam/agent/toolmap.py)：`ToolStatus`/`ScanResult`/`_probe()` 严格分层为 `executable_present`（`which` 或常见目录/`/opt/<dir>/<tool>` 满足执行位与 `X_OK`）、`package_only`（仅 `dpkg -l` `ii` 包存在或空/无直接入口 `/opt/<dir>`）、`missing` 与 `unknown`（`dpkg -l` 超时/非零失败时不映射为已装或缺失）；保持无缓存实时直扫、`dpkg -l` 15s 有界超时、零目录工具子进程派生、零自动安装；`render_tool_map()` 在 `2048B` 预算内保留顶部与各组分层计数并通过 `0(phase=None)` → `-1` 紧凑回落避免硬截断丢失尾组可执行工具，`render_startup_line()` 同步呈现仅包/未知分层。
+  - [diagnostics.py](../src/foam/diagnostics.py)：`_tools_check()` 扩展 `tools.inventory` 人读与 `--json` 同源分层统计（`executable_present`/`package_only`/`missing`/`unknown`/`package_only_tools`/`dpkg_error`/`version_probe="not_probed"`/`cache="none"`），`unknown > 0` 时返回 `status="unknown"`（退出码 `3`）及中文处置。`tool_catalog.py`、`cli.py`、`tui/app.py` 经复核无需改动。
+  - [test_toolmap.py](../tests/test_toolmap.py) 与 [test_diagnostics.py](../tests/test_diagnostics.py)：新增 `test_package_present_but_executable_missing`（fake `dpkg`/`PATH`、空 `/opt/<dir>`、未登记工具经 `BashTool` `run_command` 自由运行）、实时刷新零缓存快照、零工具子进程派生与 `dpkg` 超时/失败 `unknown`、`2048B` 分层预算保真及 `foam doctor`（含禁网子进程 `--json`）回归。
+- **验证证据（macOS 26.3 arm64 / Python 3.12.14 / ruff 0.16.3）**：红基线 `8 failed, 36 passed in 9.84s` → 针对性 `113 passed in 14.29s` → 三项失败对照突变自检（仅包/空目录误归可执行、`dpkg` 失败误降 `missing`、移除 `render_tool_map` 紧凑回落）均捕获预期红灯并还原；本机 macOS `foam doctor --json` 实测 `tools.inventory` 返回 `可执行 22/137,仅包/目录 0,缺失 115;dpkg=False`；沙盒外全量 `.venv/bin/python -m pytest -q` = **`1148 passed, 44 skipped in 362.19s (0:06:02)`**（净增 +6 离线回归，本片 0 skip），`.venv/bin/ruff check .` = **`All checks passed!`**，`git diff --check` 无输出。
+- **公开边界**：`X_OK` 不证明运行期共享库/环境依赖完整；本轮未连接真 Kali 实机，真 Kali 实机复核仍公开标为**未验证**（离线与 macOS 实测不冒充真 Kali）；未打 tag、未发版。
+- **下一步入口**：按 [v0.4.0 版本清单](releases/v0.4.0.md) 推进 **[R32](items/R32.md)**（`ffuf`/`nuclei`/`netexec` 解析扩编与上下文压缩 `≤1.5 KiB` 事实锚定），随后接 **[R30](items/R30.md)** `R30-A/B`；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。
