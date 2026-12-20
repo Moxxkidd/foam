@@ -1565,3 +1565,12 @@ WP-13(整合)依赖全部
   - 三项失败对照突变自检（双写 `audit=self._audit`、误检 `session_send`、屏蔽 `replay` 拒绝渲染）均捕获预期红灯后还原；
   - 沙盒外合入前全量：`.venv/bin/python -m pytest -q` = **`1079 passed, 41 skipped in 488.09s (0:08:08)`**（净增 11 例，41 skip 为既有环境/opt-in 门控，R31 零跳过），`.venv/bin/ruff check .` = **`All checks passed!`**，`git diff --check` 无输出。
 - **下一步入口**：按 [v0.4.0 版本清单](releases/v0.4.0.md) 推进 **[R22](items/R22.md)**（可复现靶场与真 Kali 实弹评测），未打 tag、未发版；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。
+
+
+## 当前状态（2026-12-20：R22 因真实 Kali 暂不可用登记阻塞）
+
+- 基线 `368fa94`。按授权完成 **[R22](items/R22.md)** 实施前代码/规格复核（核对 R09/R11/R14/R29/R31 依赖、`docs/e2e/` 与 `tests/e2e/` 缺口、单后端与 `legacy`/`protected` 边界）及真实 Kali 环境核验：
+  - `vmrun list` 输出 `Total running VMs: 0`，`192.168.13.134` SSH 超时；本地原 Kali VM（`/Users/an/Documents/kali/Debian 12.x 64 位 Arm.vmwarevm`，上次于 `2026-12-15` 挂起）经用户两次授权分别尝试直接 `vmrun start ... nogui`（报 `The file is already in use`）及移出 `2026-11-23` 陈旧锁（备份至 `/tmp/kali-vmx-lck-backup-20261220-211641`）后重试，均未能恢复（`vmware-vmx` 挂载后卡在 0% CPU 且访问 `~/Documents/kali/` 阻塞，已中止且确认无残留进程）。
+- 用户明确裁定当前真实 Kali 暂不可用，立即停止并按规则登记阻塞：**[R22](items/R22.md)**（含 `R22-A`/`R22-B`/`R22-C`）标为**阻塞**，`R22-AC01`–`R22-AC06` 与 [v0.4.0](releases/v0.4.0.md) 对应发布门槛全部保持未勾。
+- **关键边界**：未改动产品代码、`docs/e2e/`、`tests/e2e/` 或 `docs/track-record.md`；未编造镜像 digest，未调用真实 LLM，绝不以 macOS 或普通容器替代真实 Kali；本次纯文档变更仅做链接/格式/一致性检查，不重跑无意义的产品 pytest，亦不将历史测试结果标为本次新跑。
+- **下一步入口**：待真实 Kali（VMware Fusion GUI 手动恢复/启动本地 Kali VM，或提供其他可达的真 Kali 主机）恢复可用后，重启 `R22-A → 闸门确认 → R22-B → R22-C`；若阻塞期间需继续推进 v0.4.0，可按 [v0.4.0 版本清单](releases/v0.4.0.md) 评审并推进不强依赖真 Kali 实弹的条目（如 [R21](items/R21.md) 或 [R23](items/R23.md) `R23-A`）。根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。
