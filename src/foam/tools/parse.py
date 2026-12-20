@@ -41,6 +41,7 @@ source=工具名、有 output_path 时带 evidence_refs=[output_path]
 from __future__ import annotations
 
 import csv
+import hashlib
 import re
 import shlex
 import sqlite3
@@ -226,11 +227,23 @@ def apply_facts(index: Index, facts: list[dict[str, Any]]) -> dict[str, int]:
                 )
                 stats["vulns"] += 1
             elif kind == "loot":
+                loot_path = str(fact["path"])
+                loot_sha = fact.get("sha256")
+                if loot_sha is None:
+                    # R09/R22：解析器登记本机既有 loot（如 sqlmap dump CSV）时补采
+                    # 登记时 sha256 快照，保证 foam verify 闭环且不改旧 fact 形态。
+                    try:
+                        p = Path(loot_path)
+                        if p.is_file():
+                            loot_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                    except OSError:
+                        loot_sha = None
                 index.add_loot(
-                    fact["path"],
+                    loot_path,
                     kind=fact.get("lkind"),
                     note=fact.get("note"),
                     size_bytes=fact.get("size_bytes"),
+                    sha256=loot_sha,
                 )
                 stats["loot"] += 1
             else:
