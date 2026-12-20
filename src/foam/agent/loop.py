@@ -1063,6 +1063,7 @@ class AgentLoop:
         usage = Usage()
         malformed: MalformedToolCallError | None = None
         outcome = "completed"
+        error_type: str | None = None
         try:
             self._emit_activity(
                 "model",
@@ -1088,7 +1089,9 @@ class AgentLoop:
                     break
                 except MalformedToolCallError as exc:
                     malformed = exc
+                    tool_calls.clear()
                     outcome = "malformed"
+                    error_type = type(exc).__name__
                     break
                 if isinstance(event, TextDelta):
                     text_parts.append(event.text)
@@ -1104,6 +1107,7 @@ class AgentLoop:
             outcome = (
                 "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
             )
+            error_type = type(exc).__name__
             raise
         finally:
             try:
@@ -1113,6 +1117,7 @@ class AgentLoop:
                 outcome = (
                     "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
                 )
+                error_type = type(exc).__name__
                 raise
             finally:
                 self._budget.record_usage(
@@ -1157,6 +1162,10 @@ class AgentLoop:
                         "measurement_status": usage.measurement_status,
                     }
                 )
+                if self._backend.model:
+                    payload["model"] = self._backend.model
+                if error_type is not None:
+                    payload["error_type"] = error_type
                 if outcome in ("completed", "malformed"):
                     payload["round"] = self._rounds + 1
                 reasoning = "".join(reasoning_parts)

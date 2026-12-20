@@ -25,6 +25,7 @@ from foam.agent.backends.base import (
     ModerationError,
     NetworkError,
     RateLimitError,
+    ReasoningDelta,
     RequestTimeoutError,
     ServerError,
     StreamError,
@@ -1117,3 +1118,585 @@ async def test_backends_probe_connection_statuses(monkeypatch):
     assert "403" in res_cl_403.detail
     assert FAKE_CLAUDE_KEY not in res_cl_403.detail
     await cl_401.aclose()
+
+
+# ---------------------------------------------------------------------------
+# R21-A: Claude Extended Thinking(thinking_delta → ReasoningDelta) 与部分流契约
+# ---------------------------------------------------------------------------
+
+
+class _DisconnectingStream(httpx.AsyncByteStream):
+    """先发出部分 SSE 块，随后模拟传输层断线。"""
+
+    def __init__(self, chunks: list[bytes], exc: Exception) -> None:
+        self._chunks = chunks
+        self._exc = exc
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk
+        raise self._exc
+
+
+def _sse_bytes(payloads: list) -> bytes:
+    lines = []
+    for payload in payloads:
+        data = (
+            payload
+            if isinstance(payload, str)
+            else json.dumps(payload, ensure_ascii=False)
+        )
+        lines.append(f"data: {data}\n\n")
+    return "".join(lines).encode("utf-8")
+
+
+async def _collect_until_error(backend) -> tuple[list, Exception | None]:
+    seen: list = []
+    caught: Exception | None = None
+    async with backend:
+        try:
+            async for event in backend.chat(MESSAGES, TOOLS):
+                seen.append(event)
+        except Exception as exc:
+            caught = exc
+    return seen, caught
+
+
+async def test_claude_thinking_delta_normalizes_and_matches_openai(harness: Harness):
+    """Claude thinking_delta 归一化为 ReasoningDelta，与 OpenAI 逐字节一致。"""
+
+    def oai_handler(_request: httpx.Request) -> httpx.Response:
+        return _sse(
+            [
+                _oai_chunk({"role": "assistant", "reasoning_content": "先确认目标"}),
+                _oai_chunk({"reasoning_content": "再规划扫描"}),
+                _oai_chunk({"content": "开始扫描"}),
+                _oai_chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "tc-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_command",
+                                    "arguments": '{"command": "id"}',
+                                },
+                            }
+                        ]
+                    }
+                ),
+                _oai_chunk({}, "tool_calls"),
+                _oai_usage_chunk(),
+                "[DONE]",
+            ]
+        )
+
+    def claude_handler(_request: httpx.Request) -> httpx.Response:
+        return _sse(
+            [
+                _claude_message_start(),
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "thinking", "thinking": ""},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": "先确认目标"},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": "再规划扫描"},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "signature_delta",
+                        "signature": "sig-must-be-ignored",
+                    },
+                },
+                {"type": "content_block_stop", "index": 0},
+                {
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {
+                        "type": "redacted_thinking",
+                        "data": "opaque-must-be-ignored",
+                    },
+                },
+                {"type": "content_block_stop", "index": 1},
+                {
+                    "type": "content_block_start",
+                    "index": 2,
+                    "content_block": {"type": "text", "text": ""},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": {"type": "text_delta", "text": "开始扫描"},
+                },
+                {"type": "content_block_stop", "index": 2},
+                {
+                    "type": "content_block_start",
+                    "index": 3,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "tc-1",
+                        "name": "run_command",
+                        "input": {},
+                    },
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 3,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"command": "id"}',
+                    },
+                },
+                {"type": "content_block_stop", "index": 3},
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                    "usage": {"output_tokens": 17},
+                },
+                {"type": "message_stop"},
+            ]
+        )
+
+    oai_events = await collect(
+        harness.make("openai", transport=httpx.MockTransport(oai_handler))
+    )
+    claude_events = await collect(
+        harness.make("claude", transport=httpx.MockTransport(claude_handler))
+    )
+    assert canonical(oai_events) == canonical(claude_events)
+    assert claude_events == [
+        ReasoningDelta(text="先确认目标"),
+        ReasoningDelta(text="再规划扫描"),
+        TextDelta(text="开始扫描"),
+        ToolCall(id="tc-1", name="run_command", arguments={"command": "id"}),
+        Usage(input_tokens=42, output_tokens=17),
+    ]
+
+
+@pytest.mark.parametrize("kind", ["openai", "claude"])
+@pytest.mark.parametrize(
+    "case,expected_exc,expected_retryable",
+    [
+        ("partial_args_truncated", StreamError, True),
+        ("partial_args_complete_with_prefix_tool", MalformedToolCallError, False),
+        ("disconnect_after_first_tool", NetworkError, True),
+        ("duplicate_chunk_same_id", StreamError, True),
+        ("duplicate_chunk_replayed_block", StreamError, True),
+        ("token_limit_with_tool", IncompleteResponseError, False),
+        ("missing_usage_truncated", StreamError, True),
+    ],
+)
+async def test_partial_stream_never_yields_tool_call(
+    harness: Harness,
+    kind: str,
+    case: str,
+    expected_exc: type[Exception],
+    expected_retryable: bool,
+):
+    """任何非完整终态/重复/截断/坏参流在失败前绝不提前产出 ToolCall。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if kind == "openai":
+            if case == "partial_args_truncated":
+                return _sse(
+                    [
+                        _oai_chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "tc-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": '{"command": "echo 1"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        ),
+                        _oai_chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": 1,
+                                        "id": "tc-2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": '{"command": "echo 2',
+                                        },
+                                    }
+                                ]
+                            }
+                        ),
+                    ]
+                )
+            if case == "partial_args_complete_with_prefix_tool":
+                return _sse(
+                    [
+                        _oai_chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "tc-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": '{"command": "echo 1"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        ),
+                        _oai_chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": 1,
+                                        "id": "tc-2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": '{"command": "echo 2',
+                                        },
+                                    }
+                                ]
+                            }
+                        ),
+                        _oai_chunk({}, "tool_calls"),
+                        _oai_usage_chunk(),
+                        "[DONE]",
+                    ]
+                )
+            if case == "disconnect_after_first_tool":
+                raw = _sse_bytes(
+                    [
+                        _oai_chunk({"content": "中断前文本"}),
+                        _oai_chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "tc-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": '{"command": "echo 1"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        ),
+                    ]
+                )
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_DisconnectingStream(
+                        [raw], httpx.RemoteProtocolError("peer closed", request=request)
+                    ),
+                )
+            if case == "duplicate_chunk_same_id":
+                dup = _oai_chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "tc-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_command",
+                                    "arguments": '{"command": "echo 1"}',
+                                },
+                            }
+                        ]
+                    }
+                )
+                return _sse([dup, dup, _oai_chunk({}, "tool_calls"), "[DONE]"])
+            if case == "duplicate_chunk_replayed_block":
+                return _sse(
+                    [
+                        _oai_chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "tc-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": '{"command": "echo 1"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        ),
+                        _oai_chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": 1,
+                                        "id": "tc-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": '{"command": "echo 1"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        ),
+                        _oai_chunk({}, "tool_calls"),
+                        "[DONE]",
+                    ]
+                )
+            if case == "token_limit_with_tool":
+                return _sse(_length_openai_payloads())
+            # missing_usage_truncated
+            return _sse(_nousage_openai_payloads()[:-1])
+
+        # claude
+        if case == "partial_args_truncated":
+            return _sse(
+                [
+                    _claude_message_start(),
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tc-1",
+                            "name": "run_command",
+                            "input": {},
+                        },
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"command": "echo 1"}',
+                        },
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tc-2",
+                            "name": "run_command",
+                            "input": {},
+                        },
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"command": "echo 2',
+                        },
+                    },
+                ]
+            )
+        if case == "partial_args_complete_with_prefix_tool":
+            return _sse(
+                [
+                    _claude_message_start(),
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tc-1",
+                            "name": "run_command",
+                            "input": {},
+                        },
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"command": "echo 1"}',
+                        },
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tc-2",
+                            "name": "run_command",
+                            "input": {},
+                        },
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"command": "echo 2',
+                        },
+                    },
+                    {"type": "content_block_stop", "index": 1},
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                        "usage": {"output_tokens": 17},
+                    },
+                    {"type": "message_stop"},
+                ]
+            )
+        if case == "disconnect_after_first_tool":
+            raw = _sse_bytes(
+                [
+                    _claude_message_start(),
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tc-1",
+                            "name": "run_command",
+                            "input": {},
+                        },
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"command": "echo 1"}',
+                        },
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                ]
+            )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_DisconnectingStream(
+                    [raw], httpx.RemoteProtocolError("peer closed", request=request)
+                ),
+            )
+        if case == "duplicate_chunk_same_id":
+            block_seq = [
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "tc-1",
+                        "name": "run_command",
+                        "input": {},
+                    },
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"command": "echo 1"}',
+                    },
+                },
+                {"type": "content_block_stop", "index": 0},
+            ]
+            return _sse(
+                [
+                    _claude_message_start(),
+                    *block_seq,
+                    *block_seq,
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                        "usage": {"output_tokens": 17},
+                    },
+                    {"type": "message_stop"},
+                ]
+            )
+        if case == "duplicate_chunk_replayed_block":
+            return _sse(
+                [
+                    _claude_message_start(),
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tc-1",
+                            "name": "run_command",
+                            "input": {},
+                        },
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"command": "echo 1"}',
+                        },
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tc-1",
+                            "name": "run_command",
+                            "input": {},
+                        },
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"command": "echo 1"}',
+                        },
+                    },
+                    {"type": "content_block_stop", "index": 1},
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                        "usage": {"output_tokens": 17},
+                    },
+                    {"type": "message_stop"},
+                ]
+            )
+        if case == "token_limit_with_tool":
+            return _sse(_length_claude_payloads())
+        # missing_usage_truncated
+        return _sse(_nousage_claude_payloads()[:-1])
+
+    backend = harness.make(kind, transport=httpx.MockTransport(handler))
+    seen, caught = await _collect_until_error(backend)
+    assert isinstance(caught, expected_exc), f"got {caught!r}"
+    assert getattr(caught, "retryable", None) is expected_retryable
+    assert not any(isinstance(ev, ToolCall) for ev in seen)
+    if case in (
+        "partial_args_complete_with_prefix_tool",
+        "token_limit_with_tool",
+        "missing_usage_truncated",
+    ):
+        usages = [ev for ev in seen if isinstance(ev, Usage)]
+        assert len(usages) == 1
+        if case == "missing_usage_truncated":
+            assert usages[0].measurement_status == "unknown"
+        else:
+            assert usages[0] == Usage(input_tokens=42, output_tokens=17)

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -20,8 +21,11 @@ import signal
 from collections import deque
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
+from foam.agent.backends import claude as claude_backend
+from foam.agent.backends import openai_compat as openai_backend
 from foam.agent.backends.base import (
     IncompleteResponseError,
     LLMBackend,
@@ -3142,3 +3146,1042 @@ async def test_r31_session_open_replace_scope_takes_effect(tmp_path):
     ]
     assert ops[1]["violations"] == ["198.51.100.9"]
     assert verify(tmp_path / "audit.jsonl")
+
+
+# ---------------------------------------------------------------------------
+# R21-A: Claude Extended Thinking 审计哈希闭环 + 部分流零重复工具派发
+# ---------------------------------------------------------------------------
+
+
+class _LoopDisconnectStream(httpx.AsyncByteStream):
+    def __init__(self, body: bytes, exc: Exception) -> None:
+        self._body = body
+        self._exc = exc
+
+    async def __aiter__(self):
+        yield self._body
+        raise self._exc
+
+
+def _r21_sse(payloads: list) -> bytes:
+    return "".join(
+        f"data: {p if isinstance(p, str) else json.dumps(p, ensure_ascii=False)}\n\n"
+        for p in payloads
+    ).encode("utf-8")
+
+
+async def test_claude_thinking_delta_audit_hash_only_end_to_end(tmp_path, monkeypatch):
+    """R21-A: Claude thinking_delta → observer 明文上屏,审计链只记 sha256 不落明文。"""
+    monkeypatch.setenv(claude_backend.ENV_API_KEY, "sk-ant-TESTONLY-r21")
+    secret_thought = "R21-CLAUDE-SECRET-THINKING-DO-NOT-AUDIT-PLAINTEXT"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        body = _r21_sse(
+            [
+                {
+                    "type": "message_start",
+                    "message": {"usage": {"input_tokens": 11, "output_tokens": 1}},
+                },
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "thinking", "thinking": ""},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "thinking_delta",
+                        "thinking": secret_thought[:20],
+                    },
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "thinking_delta",
+                        "thinking": secret_thought[20:],
+                    },
+                },
+                {"type": "content_block_stop", "index": 0},
+                {
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {"type": "text", "text": ""},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "text_delta", "text": "评估完成。"},
+                },
+                {"type": "content_block_stop", "index": 1},
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 9},
+                },
+                {"type": "message_stop"},
+            ]
+        )
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=body
+        )
+
+    observed_reasoning: list[str] = []
+
+    class _Obs(LoopObserver):
+        def on_reasoning_delta(self, text: str) -> None:
+            observed_reasoning.append(text)
+
+    audit_path = tmp_path / "audit.jsonl"
+    audit = AuditLog(audit_path)
+    bash = BashTool(tmp_path / "outputs")
+    backend = claude_backend.ClaudeBackend(
+        model="claude-sonnet-5",
+        base_url="http://fake.test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        loop = AgentLoop(
+            backend=backend,
+            bash=bash,
+            scope=parse_scope(SCOPE_TEXT),
+            audit=audit,
+            workdir=tmp_path,
+            system_prompt=build_system_prompt(workdir=tmp_path),
+            observer=_Obs(),
+        )
+        result = await loop.run("验证 Claude 思考流")
+    finally:
+        await backend.aclose()
+        audit.close()
+
+    assert result.status == "finished"
+    assert "".join(observed_reasoning) == secret_thought
+    raw_audit = audit_path.read_text(encoding="utf-8")
+    assert secret_thought not in raw_audit
+    records = [json.loads(line) for line in raw_audit.splitlines() if line.strip()]
+    exchanges = [r["payload"] for r in records if r["kind"] == "llm_exchange_meta"]
+    assert len(exchanges) == 1
+    assert exchanges[0]["provider"] == "claude"
+    assert exchanges[0]["reasoning_sha256"] == hashlib.sha256(
+        secret_thought.encode("utf-8")
+    ).hexdigest()
+    assert exchanges[0]["reasoning_chars"] == len(secret_thought)
+    assert verify(audit_path)
+
+
+@pytest.mark.parametrize("kind", ["openai", "claude"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "partial_args_then_recover",
+        "partial_args_complete_with_prefix_tool",
+        "disconnect_then_recover",
+        "disconnect_exhausted_no_false_summary",
+        "duplicate_chunk_then_recover",
+        "token_truncation_no_tool_and_no_success",
+        "missing_usage_truncated_then_recover",
+        "missing_usage_finite_budget_blocks_tool",
+    ],
+)
+async def test_partial_stream_never_executes_tool(
+    tmp_path, monkeypatch, kind: str, scenario: str
+):
+    """R21-A: 半段参数/断线/重复 chunk/token 截断/缺 usage 均不提前或重复执行工具。"""
+    monkeypatch.setenv(openai_backend.ENV_API_KEY, "sk-TESTONLY-r21")
+    monkeypatch.setenv(claude_backend.ENV_API_KEY, "sk-ant-TESTONLY-r21")
+
+    async def no_sleep(_delay: float) -> None:
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+
+    tool_invocations: list[str] = []
+
+    def _ok_tool_response() -> httpx.Response:
+        if kind == "openai":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_r21_sse(
+                    [
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "tc-good",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "ping_once",
+                                                    "arguments": '{"tag": "ok"}',
+                                                },
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": None,
+                                }
+                            ]
+                        },
+                        {
+                            "choices": [
+                                {"index": 0, "delta": {}, "finish_reason": "tool_calls"}
+                            ]
+                        },
+                        {
+                            "choices": [],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                        },
+                        "[DONE]",
+                    ]
+                ),
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_r21_sse(
+                [
+                    {
+                        "type": "message_start",
+                        "message": {"usage": {"input_tokens": 10, "output_tokens": 1}},
+                    },
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tc-good",
+                            "name": "ping_once",
+                            "input": {},
+                        },
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"tag": "ok"}',
+                        },
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "tool_use"},
+                        "usage": {"output_tokens": 5},
+                    },
+                    {"type": "message_stop"},
+                ]
+            ),
+        )
+
+    def _final_text_response() -> httpx.Response:
+        if kind == "openai":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_r21_sse(
+                    [
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": "全部完成。"},
+                                    "finish_reason": "stop",
+                                }
+                            ]
+                        },
+                        {
+                            "choices": [],
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 4},
+                        },
+                        "[DONE]",
+                    ]
+                ),
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_r21_sse(
+                [
+                    {
+                        "type": "message_start",
+                        "message": {"usage": {"input_tokens": 8, "output_tokens": 1}},
+                    },
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "text", "text": ""},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": "全部完成。"},
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn"},
+                        "usage": {"output_tokens": 4},
+                    },
+                    {"type": "message_stop"},
+                ]
+            ),
+        )
+
+    def _bad_response(request: httpx.Request) -> httpx.Response:
+        if kind == "openai":
+            if scenario == "partial_args_then_recover":
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=_r21_sse(
+                        [
+                            {
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "id": "tc-prefix",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "ping_once",
+                                                        "arguments": '{"tag": "bad1"}',
+                                                    },
+                                                }
+                                            ]
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ]
+                            },
+                            {
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": 1,
+                                                    "id": "tc-half",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "ping_once",
+                                                        "arguments": '{"tag": "half',
+                                                    },
+                                                }
+                                            ]
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ]
+                            },
+                        ]
+                    ),
+                )
+            if scenario == "partial_args_complete_with_prefix_tool":
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=_r21_sse(
+                        [
+                            {
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "id": "tc-prefix",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "ping_once",
+                                                        "arguments": '{"tag": "bad1"}',
+                                                    },
+                                                }
+                                            ]
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ]
+                            },
+                            {
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": 1,
+                                                    "id": "tc-half",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "ping_once",
+                                                        "arguments": '{"tag": "half',
+                                                    },
+                                                }
+                                            ]
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ]
+                            },
+                            {
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": "tool_calls",
+                                    }
+                                ]
+                            },
+                            {
+                                "choices": [],
+                                "usage": {"prompt_tokens": 9, "completion_tokens": 3},
+                            },
+                            "[DONE]",
+                        ]
+                    ),
+                )
+            if scenario in (
+                "disconnect_then_recover",
+                "disconnect_exhausted_no_false_summary",
+            ):
+                raw = _r21_sse(
+                    [
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": "中断前看似完成的文本"},
+                                    "finish_reason": None,
+                                }
+                            ]
+                        },
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "tc-drop",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "ping_once",
+                                                    "arguments": '{"tag": "drop"}',
+                                                },
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": None,
+                                }
+                            ]
+                        },
+                    ]
+                )
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_LoopDisconnectStream(
+                        raw,
+                        httpx.RemoteProtocolError("mid-stream drop", request=request),
+                    ),
+                )
+            if scenario == "duplicate_chunk_then_recover":
+                dup = {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "tc-dup",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "ping_once",
+                                            "arguments": '{"tag": "dup"}',
+                                        },
+                                    }
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ]
+                }
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=_r21_sse(
+                        [
+                            dup,
+                            dup,
+                            {
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": "tool_calls",
+                                    }
+                                ]
+                            },
+                            "[DONE]",
+                        ]
+                    ),
+                )
+            if scenario == "token_truncation_no_tool_and_no_success":
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=_r21_sse(
+                        [
+                            {
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": "截断前看似完成摘要"},
+                                        "finish_reason": None,
+                                    }
+                                ]
+                            },
+                            {
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "id": "tc-len",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "ping_once",
+                                                        "arguments": '{"tag": "len"}',
+                                                    },
+                                                }
+                                            ]
+                                        },
+                                        "finish_reason": "length",
+                                    }
+                                ]
+                            },
+                            {
+                                "choices": [],
+                                "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+                            },
+                            "[DONE]",
+                        ]
+                    ),
+                )
+            if scenario == "missing_usage_truncated_then_recover":
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=_r21_sse(
+                        [
+                            {
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "id": "tc-nu",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "ping_once",
+                                                        "arguments": '{"tag": "nu"}',
+                                                    },
+                                                }
+                                            ]
+                                        },
+                                        "finish_reason": "tool_calls",
+                                    }
+                                ]
+                            }
+                        ]
+                    ),
+                )
+            # missing_usage_finite_budget_blocks_tool
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_r21_sse(
+                    [
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "tc-nu-ok",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "ping_once",
+                                                    "arguments": '{"tag": "nu"}',
+                                                },
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ]
+                        },
+                        "[DONE]",
+                    ]
+                ),
+            )
+
+        # claude
+        if scenario == "partial_args_then_recover":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_r21_sse(
+                    [
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "usage": {"input_tokens": 9, "output_tokens": 1}
+                            },
+                        },
+                        {
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": "tc-prefix",
+                                "name": "ping_once",
+                                "input": {},
+                            },
+                        },
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": '{"tag": "bad1"}',
+                            },
+                        },
+                        {"type": "content_block_stop", "index": 0},
+                        {
+                            "type": "content_block_start",
+                            "index": 1,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": "tc-half",
+                                "name": "ping_once",
+                                "input": {},
+                            },
+                        },
+                        {
+                            "type": "content_block_delta",
+                            "index": 1,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": '{"tag": "half',
+                            },
+                        },
+                    ]
+                ),
+            )
+        if scenario == "partial_args_complete_with_prefix_tool":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_r21_sse(
+                    [
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "usage": {"input_tokens": 9, "output_tokens": 1}
+                            },
+                        },
+                        {
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": "tc-prefix",
+                                "name": "ping_once",
+                                "input": {},
+                            },
+                        },
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": '{"tag": "bad1"}',
+                            },
+                        },
+                        {"type": "content_block_stop", "index": 0},
+                        {
+                            "type": "content_block_start",
+                            "index": 1,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": "tc-half",
+                                "name": "ping_once",
+                                "input": {},
+                            },
+                        },
+                        {
+                            "type": "content_block_delta",
+                            "index": 1,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": '{"tag": "half',
+                            },
+                        },
+                        {"type": "content_block_stop", "index": 1},
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "tool_use"},
+                            "usage": {"output_tokens": 3},
+                        },
+                        {"type": "message_stop"},
+                    ]
+                ),
+            )
+        if scenario in (
+            "disconnect_then_recover",
+            "disconnect_exhausted_no_false_summary",
+        ):
+            raw = _r21_sse(
+                [
+                    {
+                        "type": "message_start",
+                        "message": {"usage": {"input_tokens": 9, "output_tokens": 1}},
+                    },
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "text", "text": ""},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {
+                            "type": "text_delta",
+                            "text": "中断前看似完成的文本",
+                        },
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tc-drop",
+                            "name": "ping_once",
+                            "input": {},
+                        },
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"tag": "drop"}',
+                        },
+                    },
+                    {"type": "content_block_stop", "index": 1},
+                ]
+            )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_LoopDisconnectStream(
+                    raw, httpx.RemoteProtocolError("mid-stream drop", request=request)
+                ),
+            )
+        if scenario == "duplicate_chunk_then_recover":
+            dup_block = [
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "tc-dup",
+                        "name": "ping_once",
+                        "input": {},
+                    },
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"tag": "dup"}',
+                    },
+                },
+                {"type": "content_block_stop", "index": 0},
+            ]
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_r21_sse(
+                    [
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "usage": {"input_tokens": 9, "output_tokens": 1}
+                            },
+                        },
+                        *dup_block,
+                        *dup_block,
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "tool_use"},
+                            "usage": {"output_tokens": 3},
+                        },
+                        {"type": "message_stop"},
+                    ]
+                ),
+            )
+        if scenario == "token_truncation_no_tool_and_no_success":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_r21_sse(
+                    [
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "usage": {"input_tokens": 12, "output_tokens": 1}
+                            },
+                        },
+                        {
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {"type": "text", "text": ""},
+                        },
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {
+                                "type": "text_delta",
+                                "text": "截断前看似完成摘要",
+                            },
+                        },
+                        {"type": "content_block_stop", "index": 0},
+                        {
+                            "type": "content_block_start",
+                            "index": 1,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": "tc-len",
+                                "name": "ping_once",
+                                "input": {},
+                            },
+                        },
+                        {
+                            "type": "content_block_delta",
+                            "index": 1,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": '{"tag": "len"}',
+                            },
+                        },
+                        {"type": "content_block_stop", "index": 1},
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "max_tokens"},
+                            "usage": {"output_tokens": 8},
+                        },
+                        {"type": "message_stop"},
+                    ]
+                ),
+            )
+        if scenario == "missing_usage_truncated_then_recover":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_r21_sse(
+                    [
+                        {"type": "message_start", "message": {}},
+                        {
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": "tc-nu",
+                                "name": "ping_once",
+                                "input": {},
+                            },
+                        },
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": '{"tag": "nu"}',
+                            },
+                        },
+                        {"type": "content_block_stop", "index": 0},
+                    ]
+                ),
+            )
+        # missing_usage_finite_budget_blocks_tool
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_r21_sse(
+                [
+                    {"type": "message_start", "message": {}},
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tc-nu-ok",
+                            "name": "ping_once",
+                            "input": {},
+                        },
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"tag": "nu"}',
+                        },
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "tool_use"},
+                    },
+                    {"type": "message_stop"},
+                ]
+            ),
+        )
+
+    calls = {"n": 0}
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        idx = calls["n"]
+        if scenario == "disconnect_exhausted_no_false_summary":
+            return _bad_response(request)
+        if scenario in (
+            "token_truncation_no_tool_and_no_success",
+            "missing_usage_finite_budget_blocks_tool",
+        ):
+            return _bad_response(request)
+        if idx == 1:
+            return _bad_response(request)
+        if idx == 2:
+            return _ok_tool_response()
+        return _final_text_response()
+
+    backend = (
+        openai_backend.OpenAICompatBackend(
+            base_url="http://fake.test/v1",
+            model="fake-oai",
+            transport=httpx.MockTransport(transport_handler),
+        )
+        if kind == "openai"
+        else claude_backend.ClaudeBackend(
+            model="fake-claude",
+            base_url="http://fake.test",
+            transport=httpx.MockTransport(transport_handler),
+        )
+    )
+    audit_path = tmp_path / f"{kind}-{scenario}-audit.jsonl"
+    audit = AuditLog(audit_path)
+    bash = BashTool(tmp_path / f"{kind}-{scenario}-outputs")
+    registry = ToolRegistry()
+
+    async def _ping_once(args: dict) -> dict:
+        tool_invocations.append(str(args.get("tag")))
+        return {"ok": True, "tag": args.get("tag")}
+
+    registry.register(
+        {
+            "name": "ping_once",
+            "description": "记录单次调用用于防重验证",
+            "parameters": {
+                "type": "object",
+                "properties": {"tag": {"type": "string"}},
+                "required": ["tag"],
+            },
+        },
+        _ping_once,
+    )
+    loop_kw: dict = {"max_retries": 1}
+    if scenario == "missing_usage_finite_budget_blocks_tool":
+        loop_kw["max_total_tokens"] = 100
+    try:
+        loop = AgentLoop(
+            backend=backend,
+            bash=bash,
+            scope=parse_scope(SCOPE_TEXT),
+            audit=audit,
+            workdir=tmp_path,
+            system_prompt=build_system_prompt(workdir=tmp_path),
+            registry=registry,
+            **loop_kw,
+        )
+        result = await loop.run("部分流契约回归")
+    finally:
+        await backend.aclose()
+        audit.close()
+
+    records = [
+        json.loads(line)
+        for line in audit_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    exchanges = [r["payload"] for r in records if r["kind"] == "llm_exchange_meta"]
+    assert verify(audit_path)
+
+    if scenario in (
+        "partial_args_then_recover",
+        "disconnect_then_recover",
+        "duplicate_chunk_then_recover",
+        "missing_usage_truncated_then_recover",
+    ):
+        assert result.status == "finished"
+        assert tool_invocations == ["ok"]  # 失败尝试零执行，恢复后仅执行一次
+        assert exchanges[0]["outcome"] == "error"
+        assert exchanges[0]["error_type"] in ("StreamError", "NetworkError")
+        if scenario == "missing_usage_truncated_then_recover":
+            assert exchanges[0]["measurement_status"] == "unknown"
+            assert result.budget["unknown_usage_requests"] == 1
+    elif scenario == "partial_args_complete_with_prefix_tool":
+        assert result.status == "finished"
+        assert tool_invocations == ["ok"]  # 前缀合法工具 tc-prefix 绝不因同轮坏参被执行
+        assert exchanges[0]["outcome"] == "malformed"
+    elif scenario == "disconnect_exhausted_no_false_summary":
+        assert result.status == "error"
+        assert result.summary == ""  # 中断前文本不得当作成功最终结果
+        assert tool_invocations == []
+        assert calls["n"] == 2  # 初始 + 1 次重试
+        assert all(p["outcome"] == "error" for p in exchanges)
+    elif scenario == "token_truncation_no_tool_and_no_success":
+        assert result.status == "error"
+        assert result.summary == ""  # 截断前文本不得当作成功最终结果
+        assert tool_invocations == []
+        assert calls["n"] == 1  # token 截断不可重试
+        assert exchanges[0]["outcome"] == "error"
+        assert exchanges[0]["error_type"] == "IncompleteResponseError"
+        assert result.budget["measured_total_tokens"] == 20
+    else:  # missing_usage_finite_budget_blocks_tool
+        assert result.status == "stopped"
+        assert result.stop_reason == "token_usage_unknown"
+        assert tool_invocations == []
+        assert exchanges[0]["measurement_status"] == "unknown"

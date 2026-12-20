@@ -27,8 +27,10 @@ from foam.agent.backends.base import (
     ConnectionProbeResult,
     IncompleteResponseError,
     LLMBackend,
+    MalformedToolCallError,
     Message,
     ModerationError,
+    ReasoningDelta,
     ServerError,
     StreamError,
     TextDelta,
@@ -232,6 +234,10 @@ class ClaudeBackend(LLMBackend):
         self, response: httpx.Response
     ) -> AsyncIterator[BackendEvent]:
         builders: dict[int, _ToolUseBuilder] = {}
+        order: list[int] = []
+        started_blocks: set[int] = set()
+        closed_blocks: set[int] = set()
+        seen_tool_ids: set[str] = set()
         input_tokens: int | None = None
         output_tokens: int | None = None
         saw_terminal_marker = False
@@ -254,28 +260,63 @@ class ClaudeBackend(LLMBackend):
                 if "output_tokens" in start_usage:
                     output_tokens = int(start_usage["output_tokens"])
             elif event_type == "content_block_start":
+                index = self._block_index(event)
+                if index in started_blocks:
+                    raise StreamError(
+                        f"[{self.provider}] 重复的 content_block_start index={index}",
+                        provider=self.provider,
+                    )
+                started_blocks.add(index)
                 block = event.get("content_block") or {}
-                if block.get("type") == "tool_use":
-                    builders[self._block_index(event)] = _ToolUseBuilder(
-                        call_id=str(block.get("id") or ""),
+                block_type = block.get("type")
+                if block_type == "tool_use":
+                    call_id = str(block.get("id") or "")
+                    if call_id and call_id in seen_tool_ids:
+                        raise StreamError(
+                            f"[{self.provider}] 重复的工具调用 id={call_id!r}",
+                            provider=self.provider,
+                        )
+                    if call_id:
+                        seen_tool_ids.add(call_id)
+                    builders[index] = _ToolUseBuilder(
+                        call_id=call_id,
                         name=str(block.get("name") or ""),
                     )
+                    order.append(index)
+                elif block_type == "thinking":
+                    initial_thinking = block.get("thinking")
+                    if initial_thinking:
+                        yield ReasoningDelta(text=str(initial_thinking))
             elif event_type == "content_block_delta":
+                index = self._block_index(event)
+                if index in closed_blocks:
+                    raise StreamError(
+                        f"[{self.provider}] 已关闭内容块 index={index} 收到重复增量",
+                        provider=self.provider,
+                    )
                 delta = event.get("delta") or {}
                 delta_type = delta.get("type")
                 if delta_type == "text_delta":
                     text = delta.get("text")
                     if text:
                         yield TextDelta(text=str(text))
+                elif delta_type == "thinking_delta":
+                    thinking = delta.get("thinking")
+                    if thinking:
+                        yield ReasoningDelta(text=str(thinking))
                 elif delta_type == "input_json_delta":
-                    builder = builders.get(self._block_index(event))
+                    builder = builders.get(index)
                     if builder is not None:
                         builder.feed(str(delta.get("partial_json") or ""))
-                # 其它 delta 类型(如 thinking)本版本不消费,忽略
+                # signature_delta 等元数据增量不透传给正文或思考流
             elif event_type == "content_block_stop":
-                builder = builders.pop(self._block_index(event), None)
-                if builder is not None:
-                    yield builder.build(provider=self.provider)
+                index = self._block_index(event)
+                if index in closed_blocks:
+                    raise StreamError(
+                        f"[{self.provider}] 重复的 content_block_stop index={index}",
+                        provider=self.provider,
+                    )
+                closed_blocks.add(index)
             elif event_type == "message_delta":
                 delta = event.get("delta") or {}
                 stop_reason = delta.get("stop_reason") or stop_reason
@@ -289,20 +330,41 @@ class ClaudeBackend(LLMBackend):
                     output_tokens = int(delta_usage["output_tokens"])
             elif event_type == "message_stop":
                 saw_terminal_marker = True
+                break
             elif event_type == "error":
                 self._raise_stream_error(event.get("error") or {})
 
-        yield Usage(input_tokens=input_tokens, output_tokens=output_tokens)
+        usage = Usage(input_tokens=input_tokens, output_tokens=output_tokens)
         if stop_reason == "max_tokens":
+            yield usage
             raise IncompleteResponseError(
                 f"[{self.provider}] 响应因 stop_reason=max_tokens 而不完整",
                 provider=self.provider,
             )
         if not saw_terminal_marker:
+            yield usage
             raise StreamError(
                 f"[{self.provider}] 流在 message_stop 前结束，响应截断",
                 provider=self.provider,
             )
+        for index in order:
+            if index not in closed_blocks:
+                yield usage
+                raise StreamError(
+                    f"[{self.provider}] 工具调用块 index={index} 缺少"
+                    " content_block_stop，响应不完整",
+                    provider=self.provider,
+                )
+        try:
+            built_calls = [
+                builders[index].build(provider=self.provider) for index in order
+            ]
+        except MalformedToolCallError:
+            yield usage
+            raise
+        for call in built_calls:
+            yield call
+        yield usage
 
     def _block_index(self, event: Any) -> int:
         """content_block_* 事件的 index;缺失/非法属 provider 数据坏。"""

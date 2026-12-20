@@ -27,6 +27,7 @@ from foam.agent.backends.base import (
     ConnectionProbeResult,
     IncompleteResponseError,
     LLMBackend,
+    MalformedToolCallError,
     Message,
     ModerationError,
     RateLimitError,
@@ -55,21 +56,31 @@ class _ToolCallBuilder:
     """把 OpenAI 流式 tool_calls 片段(index 定位)拼成完整帧。"""
 
     def __init__(self) -> None:
-        self._id_parts: list[str] = []
+        self._id: str = ""
         self._name_parts: list[str] = []
         self._arg_parts: list[str] = []
 
-    def feed(self, fragment: Mapping[str, Any]) -> None:
-        if fragment.get("id"):
-            self._id_parts.append(str(fragment["id"]))
+    def feed(self, fragment: Mapping[str, Any], *, provider: str) -> str | None:
+        new_id: str | None = None
+        frag_id = fragment.get("id")
+        if frag_id:
+            frag_id_str = str(frag_id)
+            if self._id:
+                raise StreamError(
+                    f"[{provider}] 工具调用流出现重复 id={frag_id_str!r}",
+                    provider=provider,
+                )
+            self._id = frag_id_str
+            new_id = frag_id_str
         function = fragment.get("function") or {}
         if function.get("name"):
             self._name_parts.append(str(function["name"]))
         if function.get("arguments"):
             self._arg_parts.append(str(function["arguments"]))
+        return new_id
 
     def build(self, *, provider: str) -> ToolCall:
-        call_id = "".join(self._id_parts)
+        call_id = self._id
         name = "".join(self._name_parts)
         raw = "".join(self._arg_parts)
         return ToolCall(
@@ -224,8 +235,10 @@ class OpenAICompatBackend(LLMBackend):
     ) -> AsyncIterator[BackendEvent]:
         builders: dict[int, _ToolCallBuilder] = {}
         order: list[int] = []
+        seen_tool_ids: set[str] = set()
         usage = Usage()
         saw_terminal_marker = False
+        saw_finish_reason = False
         token_limit_stop = False
         async for data in iter_sse_data(response):
             if data == "[DONE]":
@@ -254,14 +267,29 @@ class OpenAICompatBackend(LLMBackend):
                 content = delta.get("content")
                 if content:
                     yield TextDelta(text=str(content))
-                for fragment in delta.get("tool_calls") or []:
+                tool_fragments = delta.get("tool_calls") or []
+                if tool_fragments and saw_finish_reason:
+                    raise StreamError(
+                        f"[{self.provider}] finish_reason 之后收到重复 tool_calls 块",
+                        provider=self.provider,
+                    )
+                for fragment in tool_fragments:
                     index = int(fragment.get("index", 0))
                     builder = builders.get(index)
                     if builder is None:
                         builder = builders[index] = _ToolCallBuilder()
                         order.append(index)
-                    builder.feed(fragment)
+                    new_id = builder.feed(fragment, provider=self.provider)
+                    if new_id is not None:
+                        if new_id in seen_tool_ids:
+                            raise StreamError(
+                                f"[{self.provider}] 工具调用流出现重复 id={new_id!r}",
+                                provider=self.provider,
+                            )
+                        seen_tool_ids.add(new_id)
                 finish_reason = choice.get("finish_reason")
+                if finish_reason:
+                    saw_finish_reason = True
                 if finish_reason == "length":
                     token_limit_stop = True
                 elif finish_reason == "content_filter":
@@ -286,19 +314,28 @@ class OpenAICompatBackend(LLMBackend):
                     ),
                 )
 
-        for index in order:
-            yield builders[index].build(provider=self.provider)
-        yield usage
         if token_limit_stop:
+            yield usage
             raise IncompleteResponseError(
                 f"[{self.provider}] 响应因 finish_reason=length 而不完整",
                 provider=self.provider,
             )
         if not saw_terminal_marker:
+            yield usage
             raise StreamError(
                 f"[{self.provider}] 流在 [DONE] 前结束，响应截断",
                 provider=self.provider,
             )
+        try:
+            built_calls = [
+                builders[index].build(provider=self.provider) for index in order
+            ]
+        except MalformedToolCallError:
+            yield usage
+            raise
+        for call in built_calls:
+            yield call
+        yield usage
 
     def _raise_stream_error(self, error: Any) -> None:
         text = (
