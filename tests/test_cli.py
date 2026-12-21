@@ -649,7 +649,7 @@ def test_protected_run_nl_unsupported_shows_supported_remediation(
             ExecutionUnsupportedError("helper 启动路径不可信: /tmp/TESTONLY")
         ),
     )
-    backend = FakeBackend([COMPILE_OK])
+    backend = FakeBackend([[TextDelta('{"rules": ["127.0.0.0/8"]}'), Usage(5, 3)]])
     rc = cli_main(
         [
             "run",
@@ -2935,3 +2935,422 @@ def test_r30a_cli_nl_and_root_launch_protected_callback_ports(
     assert rc_root == 0
     assert seen[-1] == (8000, 8001, 8002)
     assert verify(root_dir / "audit.jsonl")
+
+
+# ---------------------------------------------------------------------------
+# R30-B: protected 冻结期精确主机名/URL host → 固定 IP 绑定与确认流
+# ---------------------------------------------------------------------------
+
+
+def test_r30b_cli_pin_host_rejected_in_legacy_and_invalid_or_out_of_scope(
+    tmp_path, capsys
+):
+    scope_file = write_scope(tmp_path, "app.example.com\n")
+    backend = FakeBackend([FINISH])
+    # 1) legacy rejects --pin-host with EXIT_USAGE=2
+    for argv in (
+        ["run", "--pin-host", "app.example.com=198.51.100.10", "-t", "app.example.com"],
+        [
+            "run",
+            "--execution-mode",
+            "legacy",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "legacy pin",
+            "--pin-host",
+            "app.example.com=198.51.100.10",
+        ],
+        ["tui", "--pin-host", "app.example.com=198.51.100.10"],
+        ["-n", "--pin-host", "app.example.com=198.51.100.10", "-t", "app.example.com"],
+    ):
+        capsys.readouterr()
+        rc = cli_main(argv, backend_factory=lambda _a: backend)
+        err = capsys.readouterr().err
+        assert rc == 2, (argv, err)
+        assert "protected" in err
+        assert backend.calls == []
+
+    # 2) protected rejects wildcard, forbidden IP, and out-of-scope --pin-host
+    for argv in (
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "bad pin",
+            "--pin-host",
+            "*.example.com=198.51.100.10",
+        ],
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "bad pin",
+            "--pin-host",
+            "app.example.com=127.0.0.1",
+        ],
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "extra pin",
+            "--pin-host",
+            "app.example.com=198.51.100.10",
+            "--pin-host",
+            "other.example.com=198.51.100.99",
+        ],
+    ):
+        capsys.readouterr()
+        rc = cli_main(argv, backend_factory=lambda _a: backend)
+        assert rc == 2, argv
+        assert backend.calls == []
+
+
+def test_r30b_cli_non_tty_rejects_unpinned_hostname_and_scope_text_without_blind_sign(
+    tmp_path, monkeypatch, capsys
+):
+    import socket
+
+    dns_called = []
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *a, **kw: dns_called.append(a) or []
+    )
+    scope_file = tmp_path / "host.scope"
+    scope_file.write_text("app.example.com\n", encoding="utf-8")
+    wild_file = tmp_path / "wild.scope"
+    wild_file.write_text("*.example.com\n", encoding="utf-8")
+    backend = FakeBackend(
+        [
+            [TextDelta('{"rules": ["app.example.com"]}'), Usage(1, 1)],
+            FINISH,
+        ]
+    )
+
+    # 1) Non-TTY --scope with hostname and no --pin-host -> exit 2, zero DNS leak
+    rc1 = cli_main(
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "non-tty host",
+            "--workdir",
+            str(tmp_path / "eng1"),
+        ],
+        backend_factory=lambda _a: backend,
+    )
+    err1 = capsys.readouterr().err
+    assert rc1 == 2
+    assert "--pin-host" in err1
+    assert "app.example.com" in err1
+    assert dns_called == []
+    assert backend.calls == []
+
+    # 2) Wildcard scope rejected even in protected
+    rc2 = cli_main(
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(wild_file),
+            "--objective",
+            "wildcard",
+            "--workdir",
+            str(tmp_path / "eng2"),
+        ],
+        backend_factory=lambda _a: backend,
+    )
+    err2 = capsys.readouterr().err
+    assert rc2 == 2
+    assert "通配" in err2
+
+    # 3) Non-TTY --scope-text compiling to hostname MUST NOT blind-sign or freeze
+    nl_dir = tmp_path / "eng-nl"
+    rc3 = cli_main(
+        [
+            "run",
+            "--protected",
+            "--scope-text",
+            "仅测试 app.example.com",
+            "--objective",
+            "nl non-tty",
+            "--workdir",
+            str(nl_dir),
+        ],
+        backend_factory=lambda _a: backend,
+    )
+    err3 = capsys.readouterr().err
+    assert rc3 == 2
+    assert "--pin-host" in err3
+    assert not (nl_dir / "scope.confirmed").exists()
+    assert dns_called == []
+
+
+def test_r30b_cli_protected_run_pin_host_and_url_host_audits_and_binds_callbacks(
+    tmp_path, monkeypatch, capsys
+):
+    from foam.guard.audit import (
+        KIND_CALLBACK_PORTS_AUTHORIZED,
+        KIND_HOST_BINDINGS_CONFIRMED,
+    )
+    from foam.guard.network import NetworkBoundary, NetworkPolicy
+
+    captured = []
+
+    class Boundary:
+        boundary_id = "fb0123456789ab"
+        epoch = 1
+
+        def __init__(self, policy):
+            self._policy = policy
+            self.callback_ports = policy.callback_ports
+            self.host_bindings = policy.host_bindings
+            self.effective_cidrs = policy.cidrs
+
+        def capabilities(self):
+            return {
+                "boundary_id": self.boundary_id,
+                "epoch": self.epoch,
+                "callback_ports": list(self.callback_ports),
+                "callback_protocol": "tcp",
+                "bound_hosts": [b.as_helper_dict() for b in self.host_bindings],
+            }
+
+        def aclose(self):
+            return {"cleanup_status": "clean", "remaining_resources": [], "errors": []}
+
+    def fake_create(scope, **kwargs):
+        policy = NetworkPolicy.from_scope(scope, **kwargs)
+        captured.append(policy)
+        return Boundary(policy)
+
+    monkeypatch.setattr(NetworkBoundary, "create", fake_create)
+    scope_file = write_scope(tmp_path, "http://app.example.com:8080/api/\n")
+    workdir = tmp_path / "eng-pin"
+    backend = FakeBackend([FINISH])
+    rc = cli_main(
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "TESTONLY R30-B pin",
+            "--pin-host",
+            "app.example.com=198.51.100.10,2001:db8::10",
+            "--allow-callback-port",
+            "4444",
+            "--workdir",
+            str(workdir),
+        ],
+        backend_factory=lambda _a: backend,
+    )
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert len(captured) == 1
+    assert [str(c) for c in captured[0].cidrs] == [
+        "198.51.100.10/32",
+        "2001:db8::10/128",
+    ]
+    assert "共享主机" in out
+    assert "URL" in out
+    assert "app.example.com" in backend.calls[0][0].content
+    recs = [
+        json.loads(line)
+        for line in (workdir / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    hb = [r["payload"] for r in recs if r["kind"] == KIND_HOST_BINDINGS_CONFIRMED]
+    assert len(hb) == 1
+    assert hb[0]["action"] == "confirmed"
+    assert hb[0]["source"] == "cli_pin"
+    assert hb[0]["shared_host_risk_acknowledged"] is True
+    assert hb[0]["bindings"][0]["hostname"] == "app.example.com"
+    assert hb[0]["bindings"][0]["cidrs"] == ["198.51.100.10/32", "2001:db8::10/128"]
+    cb = [r["payload"] for r in recs if r["kind"] == KIND_CALLBACK_PORTS_AUTHORIZED]
+    assert len(cb) == 1
+    assert cb[0]["bound_cidrs"] == ["198.51.100.10/32", "2001:db8::10/128"]
+    assert verify(workdir / "audit.jsonl")
+
+
+def test_r30b_cli_protected_interactive_tty_confirms_and_declines(
+    tmp_path, monkeypatch, capsys
+):
+    import ipaddress
+
+    from foam.guard import host_binding
+    from foam.guard.audit import KIND_HOST_BINDINGS_CONFIRMED
+    from foam.guard.network import NetworkBoundary, NetworkPolicy
+
+    class Boundary:
+        boundary_id = "fb112233445566"
+        epoch = 1
+
+        def __init__(self, policy):
+            self.callback_ports = policy.callback_ports
+            self.host_bindings = policy.host_bindings
+            self.effective_cidrs = policy.cidrs
+
+        def capabilities(self):
+            return {"boundary_id": self.boundary_id, "epoch": self.epoch}
+
+        def aclose(self):
+            return {"cleanup_status": "clean", "remaining_resources": [], "errors": []}
+
+    monkeypatch.setattr(
+        NetworkBoundary,
+        "create",
+        lambda scope, **kw: Boundary(NetworkPolicy.from_scope(scope, **kw)),
+    )
+    monkeypatch.setattr(
+        host_binding,
+        "resolve_hostname_bounded",
+        lambda host, **_kw: (ipaddress.IPv4Address("198.51.100.12"),),
+    )
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+
+    scope_file = write_scope(tmp_path, "app.example.com\n")
+    # 1) Decline ('n') -> exit 2, backend never invoked
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    backend_no = FakeBackend([FINISH])
+    rc_no = cli_main(
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "decline",
+            "--workdir",
+            str(tmp_path / "eng-no"),
+        ],
+        backend_factory=lambda _a: backend_no,
+    )
+    assert rc_no == 2
+    assert backend_no.calls == []
+    assert "共享主机" in capsys.readouterr().out
+
+    # 2) Confirm ('y') -> exit 0, audits cli_interactive
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+    workdir_yes = tmp_path / "eng-yes"
+    backend_yes = FakeBackend([FINISH])
+    rc_yes = cli_main(
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "confirm",
+            "--workdir",
+            str(workdir_yes),
+        ],
+        backend_factory=lambda _a: backend_yes,
+    )
+    out_yes = capsys.readouterr().out
+    assert rc_yes == 0, out_yes
+    assert "198.51.100.12/32" in out_yes
+    assert "共享主机" in out_yes
+    recs = [
+        json.loads(line)
+        for line in (workdir_yes / "audit.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    hb = [r["payload"] for r in recs if r["kind"] == KIND_HOST_BINDINGS_CONFIRMED]
+    assert len(hb) == 1 and hb[0]["source"] == "cli_interactive"
+    assert verify(workdir_yes / "audit.jsonl")
+
+
+def test_r30b_cli_resume_protected_requires_reconfirm_and_shows_ip_drift(
+    tmp_path, monkeypatch, capsys
+):
+    from foam.guard.audit import KIND_HOST_BINDINGS_CONFIRMED
+    from foam.guard.network import NetworkBoundary, NetworkPolicy
+
+    seen_cidrs: list[list[str]] = []
+
+    class Boundary:
+        boundary_id = "fb998877665544"
+        epoch = 1
+
+        def __init__(self, policy):
+            self.callback_ports = policy.callback_ports
+            self.host_bindings = policy.host_bindings
+            self.effective_cidrs = policy.cidrs
+
+        def capabilities(self):
+            return {"boundary_id": self.boundary_id, "epoch": self.epoch}
+
+        def aclose(self):
+            return {"cleanup_status": "clean", "remaining_resources": [], "errors": []}
+
+    def fake_create(scope, **kw):
+        pol = NetworkPolicy.from_scope(scope, **kw)
+        seen_cidrs.append([str(c) for c in pol.cidrs])
+        return Boundary(pol)
+
+    monkeypatch.setattr(NetworkBoundary, "create", fake_create)
+    scope_file = write_scope(tmp_path, "app.example.com\n")
+    workdir = tmp_path / "eng-res"
+
+    # Run 1: pinned to 198.51.100.10
+    assert (
+        cli_main(
+            [
+                "run",
+                "--protected",
+                "--scope",
+                str(scope_file),
+                "--objective",
+                "TESTONLY resume drift",
+                "--pin-host",
+                "app.example.com=198.51.100.10",
+                "--workdir",
+                str(workdir),
+            ],
+            backend_factory=lambda _a: FakeBackend([FINISH]),
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Plain non-TTY resume WITHOUT --pin-host MUST NOT silently reuse old IP
+    rc_plain = cli_main(
+        ["resume", "--protected", str(workdir)],
+        backend_factory=lambda _a: FakeBackend([FINISH]),
+    )
+    err_plain = capsys.readouterr().err
+    assert rc_plain == 2
+    assert "--pin-host" in err_plain
+    assert len(seen_cidrs) == 1
+
+    # Resume WITH new --pin-host shows drift from old IP -> new IP and logs new event
+    rc_drift = cli_main(
+        [
+            "resume",
+            "--protected",
+            "--pin-host",
+            "app.example.com=198.51.100.20",
+            str(workdir),
+        ],
+        backend_factory=lambda _a: FakeBackend([FINISH]),
+    )
+    out_drift = capsys.readouterr().out
+    assert rc_drift == 0, out_drift
+    assert "漂移" in out_drift
+    assert "198.51.100.10" in out_drift and "198.51.100.20" in out_drift
+    assert seen_cidrs[-1] == ["198.51.100.20/32"]
+    recs = [
+        json.loads(line)
+        for line in (workdir / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    hb = [r["payload"] for r in recs if r["kind"] == KIND_HOST_BINDINGS_CONFIRMED]
+    assert len(hb) == 2
+    assert verify(workdir / "audit.jsonl")

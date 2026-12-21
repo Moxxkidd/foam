@@ -4691,3 +4691,94 @@ async def test_r30a_authorized_callback_port_not_misclassified_and_replace_audit
     bad_payload = json.loads(tool_messages(env, "tc-bad-port")[0].content)
     assert bad_payload["capability_error"]["category"] == "inbound_listen"
     assert verify(env.audit_path)
+
+
+async def test_r30b_loop_replace_scope_passes_host_bindings_and_audits_changes(
+    tmp_path,
+):
+    import ipaddress
+
+    from foam.guard.audit import KIND_HOST_BINDINGS_CONFIRMED
+    from foam.guard.host_binding import HostBinding
+    from foam.tools.execution import ToolExecutor
+
+    class _HostBoundary(_CapabilityBoundary):
+        def __init__(self, bindings=()):
+            self.callback_ports = ()
+            self.host_bindings = tuple(bindings)
+            self.apply_calls = []
+
+        @property
+        def effective_cidrs(self):
+            out = []
+            for b in self.host_bindings:
+                out.extend(b.cidrs)
+            return tuple(out)
+
+        def capabilities(self):
+            return {
+                "boundary_id": self.boundary_id,
+                "epoch": self.epoch,
+                "bound_hosts": [b.as_helper_dict() for b in self.host_bindings],
+            }
+
+        def apply_scope(
+            self,
+            scope,
+            *,
+            dns=None,
+            digest="",
+            callback_ports=None,
+            host_bindings=(),
+            allow_url_ip_hosts=False,
+        ):
+            self.epoch += 1
+            self.host_bindings = tuple(host_bindings)
+            self.apply_calls.append(
+                {
+                    "hosts": [b.hostname for b in self.host_bindings],
+                    "digest": digest,
+                    "allow_url_ip_hosts": allow_url_ip_hosts,
+                }
+            )
+
+    b1 = HostBinding(
+        hostname="app.example.com",
+        ips=(ipaddress.IPv4Address("198.51.100.10"),),
+        source="dns_confirmed",
+        resolved_at="2026-12-21T02:00:00+00:00",
+    )
+    b2 = HostBinding(
+        hostname="api.example.com",
+        ips=(ipaddress.IPv4Address("198.51.100.20"),),
+        source="dns_confirmed",
+        resolved_at="2026-12-21T02:01:00+00:00",
+    )
+    boundary = _HostBoundary(bindings=(b1,))
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    bash = BashTool(tmp_path / "outputs", executor=ToolExecutor(boundary=boundary))
+    loop = AgentLoop(
+        backend=FakeBackend([[TextDelta("ok"), Usage(1, 1)]]),
+        bash=bash,
+        scope=parse_scope("app.example.com\n"),
+        audit=audit,
+        workdir=tmp_path,
+        system_prompt="TESTONLY",
+        operator="alice",
+    )
+    await loop.replace_scope(
+        parse_scope("api.example.com\n"), digest="d2", host_bindings=(b2,)
+    )
+    assert boundary.apply_calls[-1]["hosts"] == ["api.example.com"]
+    await loop.replace_scope(parse_scope("192.0.2.0/24\n"), digest="d3")
+    assert boundary.apply_calls[-1]["hosts"] == []
+
+    recs = [
+        json.loads(line)
+        for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    hb = [r["payload"] for r in recs if r["kind"] == KIND_HOST_BINDINGS_CONFIRMED]
+    assert [e["action"] for e in hb] == ["updated", "cleared"]
+    assert hb[0]["bindings"][0]["hostname"] == "api.example.com"
+    assert hb[1]["bindings"] == []
+    assert verify(tmp_path / "audit.jsonl")

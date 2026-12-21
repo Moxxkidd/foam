@@ -80,6 +80,7 @@ from foam.guard.audit import (
     KIND_CALLBACK_PORTS_AUTHORIZED,
     KIND_EXEC_REQUEST,
     KIND_EXEC_RESULT_META,
+    KIND_HOST_BINDINGS_CONFIRMED,
     KIND_JOB_EXIT,
     KIND_KILL_SWITCH,
     KIND_LLM_EXCHANGE_META,
@@ -1072,6 +1073,8 @@ class AgentLoop:
         digest: str = "",
         dns: str | None = None,
         callback_ports: Sequence[int] | None = None,
+        host_bindings: Sequence[Any] = (),
+        allow_url_ip_hosts: bool = False,
     ) -> None:
         """legacy 原子换引用；protected 停派发、杀旧代际并换新边界。"""
         if self._status in ("finished", "stopped", "killed", "error", "cancelled"):
@@ -1084,6 +1087,7 @@ class AgentLoop:
                 self._scope = scope
                 return
             old_ports = tuple(getattr(boundary, "callback_ports", ()) or ())
+            old_bindings = tuple(getattr(boundary, "host_bindings", ()) or ())
             self._dispatch_gate.clear()
             try:
                 async with self._executor.generation_transition():
@@ -1105,12 +1109,23 @@ class AgentLoop:
                     apply_kwargs: dict[str, Any] = {"dns": dns, "digest": digest}
                     if callback_ports is not None:
                         apply_kwargs["callback_ports"] = callback_ports
+                    if host_bindings or old_bindings:
+                        apply_kwargs["host_bindings"] = tuple(host_bindings)
+                    if allow_url_ip_hosts:
+                        apply_kwargs["allow_url_ip_hosts"] = True
                     await asyncio.to_thread(
                         boundary.apply_scope, scope, **apply_kwargs
                     )
                     if self._dispatch_stopped:
                         raise RuntimeError("run 正在收尾,拒绝恢复新代际")
                     self._scope = scope
+                    effective = getattr(boundary, "effective_cidrs", None)
+                    bound_cidrs = [
+                        str(net)
+                        for net in (
+                            effective if effective is not None else scope.cidrs
+                        )
+                    ]
                     new_ports = tuple(getattr(boundary, "callback_ports", ()) or ())
                     if old_ports or new_ports:
                         action = (
@@ -1127,10 +1142,52 @@ class AgentLoop:
                                 "epoch": getattr(boundary, "epoch", None),
                                 "protocol": "tcp",
                                 "ports": list(new_ports),
-                                "bound_cidrs": [str(net) for net in scope.cidrs],
+                                "bound_cidrs": bound_cidrs,
                                 "scope_digest": digest,
                                 "source": "scope_update",
                                 "operator": self._operator or "operator",
+                            },
+                        )
+                    new_bindings = tuple(
+                        getattr(boundary, "host_bindings", ()) or ()
+                    )
+                    if old_bindings or new_bindings or allow_url_ip_hosts:
+                        url_ip_hosts: list[str] = []
+                        if allow_url_ip_hosts:
+                            from foam.guard.host_binding import extract_scope_hosts
+
+                            url_ip_hosts = [
+                                str(ip)
+                                for ip in extract_scope_hosts(scope).url_ip_hosts
+                            ]
+                        hb_action = (
+                            "cleared"
+                            if (
+                                old_bindings
+                                and not new_bindings
+                                and not allow_url_ip_hosts
+                            )
+                            else "updated"
+                        )
+                        serialized_bindings = [
+                            b.as_audit_dict()
+                            if hasattr(b, "as_audit_dict")
+                            else dict(b)
+                            for b in new_bindings
+                        ]
+                        self._audit.append(
+                            KIND_HOST_BINDINGS_CONFIRMED,
+                            {
+                                "action": hb_action,
+                                "execution_mode": "protected",
+                                "boundary_id": getattr(boundary, "boundary_id", ""),
+                                "epoch": getattr(boundary, "epoch", None),
+                                "scope_digest": digest,
+                                "source": "scope_update",
+                                "operator": self._operator or "operator",
+                                "shared_host_risk_acknowledged": True,
+                                "bindings": serialized_bindings,
+                                "url_ip_hosts": url_ip_hosts,
                             },
                         )
                     if self._index is not None:

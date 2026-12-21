@@ -22,11 +22,20 @@ from pathlib import Path
 from typing import Any
 
 from foam.guard import network_helper
+from foam.guard.host_binding import (
+    HostBinding,
+    extract_scope_hosts,
+    parse_pin_hosts,
+    resolve_scope_host_bindings,
+)
 from foam.guard.network_helper import (
     CALLBACK_PROTOCOL,
+    MAX_BOUND_HOSTS,
     MAX_CALLBACK_PORT,
     MAX_CALLBACK_PORTS,
+    MAX_IPS_PER_HOST,
     MAX_MESSAGE_SIZE,
+    MAX_TOTAL_BOUND_IPS,
     MIN_CALLBACK_PORT,
     BoundaryError,
     ExecutionUnsupportedError,
@@ -39,18 +48,25 @@ __all__ = [
     "BoundaryError",
     "CALLBACK_PROTOCOL",
     "ExecutionUnsupportedError",
+    "HostBinding",
+    "MAX_BOUND_HOSTS",
     "MAX_CALLBACK_PORT",
     "MAX_CALLBACK_PORTS",
+    "MAX_IPS_PER_HOST",
+    "MAX_TOTAL_BOUND_IPS",
     "MIN_CALLBACK_PORT",
     "NetworkBoundary",
     "NetworkPolicy",
     "PROTECTED_REMEDIATION",
+    "extract_scope_hosts",
     "list_stale_boundaries",
     "normalize_callback_ports",
     "parse_callback_ports",
+    "parse_pin_hosts",
     "probe_protected",
     "protected_remediation",
     "recover_stale",
+    "resolve_scope_host_bindings",
 ]
 
 PROTECTED_REMEDIATION = (
@@ -112,6 +128,7 @@ class NetworkPolicy:
     dns: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     digest: str = ""
     callback_ports: tuple[int, ...] = ()
+    host_bindings: tuple[HostBinding, ...] = ()
 
     @classmethod
     def from_scope(
@@ -121,9 +138,73 @@ class NetworkPolicy:
         dns: str | None = None,
         digest: str = "",
         callback_ports: Any = (),
+        host_bindings: Any = (),
+        allow_url_ip_hosts: bool = False,
     ) -> NetworkPolicy:
-        if scope.hosts or scope.wildcards or scope.url_prefixes:
-            raise BoundaryError("protected 网络边界仅支持 CIDR；混合 scope 整体拒绝")
+        if scope.wildcards:
+            raise BoundaryError(
+                "protected 网络边界仅支持 CIDR 与已确认精确主机名；"
+                "通配域与混合 scope 整体拒绝"
+            )
+        raw_bindings = tuple(host_bindings or ())
+        validated_bindings: list[HostBinding] = []
+        seen_hosts: set[str] = set()
+        for item in raw_bindings:
+            if not isinstance(item, HostBinding):
+                raise BoundaryError("host_bindings 元素必须是 HostBinding")
+            if item.hostname in seen_hosts:
+                raise BoundaryError(f"重复的主机绑定 {item.hostname!r}")
+            seen_hosts.add(item.hostname)
+            validated_bindings.append(item)
+        validated_bindings.sort(key=lambda b: b.hostname)
+        if len(validated_bindings) > MAX_BOUND_HOSTS:
+            raise BoundaryError(f"主机绑定数量超过上限 {MAX_BOUND_HOSTS}")
+        if sum(len(b.ips) for b in validated_bindings) > MAX_TOTAL_BOUND_IPS:
+            raise BoundaryError(f"主机绑定固定 IP 总数超过上限 {MAX_TOTAL_BOUND_IPS}")
+
+        extra_cidrs: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        if scope.hosts or scope.url_prefixes:
+            req = extract_scope_hosts(scope)
+            required_hosts = set(req.exact_hosts)
+            bound_hosts = {b.hostname for b in validated_bindings}
+            missing_hosts = sorted(required_hosts - bound_hosts)
+            if missing_hosts:
+                raise BoundaryError(
+                    "protected 网络边界仅支持 CIDR 或经操作员确认的精确主机名绑定；"
+                    f"未确认主机名 {', '.join(missing_hosts)}，混合 scope 整体拒绝"
+                )
+            extra_hosts = sorted(bound_hosts - required_hosts)
+            if extra_hosts:
+                raise BoundaryError(
+                    "host_bindings 含不在当前 scope 内的主机名: "
+                    f"{', '.join(extra_hosts)}"
+                )
+            if req.url_ip_hosts and not allow_url_ip_hosts:
+                raise BoundaryError(
+                    "protected 网络边界仅支持 CIDR；"
+                    "URL 字面量 IP 规则须经操作员显式确认 L3/L4 边界后方可启用"
+                )
+            for b in validated_bindings:
+                extra_cidrs.extend(b.cidrs)
+            if allow_url_ip_hosts:
+                for addr in req.url_ip_hosts:
+                    extra_cidrs.append(
+                        ipaddress.ip_network(
+                            f"{addr}/{32 if addr.version == 4 else 128}",
+                            strict=True,
+                        )
+                    )
+        elif validated_bindings:
+            raise BoundaryError("当前 scope 不含主机名，拒绝传入多余的 host_bindings")
+
+        effective_cidrs: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        seen_cidrs: set[str] = set()
+        for net in (*scope.cidrs, *extra_cidrs):
+            key = str(net)
+            if key not in seen_cidrs:
+                seen_cidrs.add(key)
+                effective_cidrs.append(net)
+
         if not isinstance(digest, str):
             raise BoundaryError("scope digest 必须是字符串")
         address = None
@@ -132,10 +213,16 @@ class NetworkPolicy:
                 address = ipaddress.ip_address(dns)
             except ValueError as exc:
                 raise BoundaryError("DNS 必须是显式 IP 地址") from exc
-            if not any(address in network for network in scope.cidrs):
+            if not any(address in network for network in effective_cidrs):
                 raise BoundaryError("DNS 必须落在某个授权 CIDR 内")
         normalized_ports = normalize_callback_ports(callback_ports)
-        return cls(tuple(scope.cidrs), address, digest, normalized_ports)
+        return cls(
+            tuple(effective_cidrs),
+            address,
+            digest,
+            normalized_ports,
+            tuple(validated_bindings),
+        )
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -143,6 +230,7 @@ class NetworkPolicy:
             "dns": str(self.dns) if self.dns is not None else None,
             "digest": self.digest,
             "callback_ports": list(self.callback_ports),
+            "hosts": [b.as_helper_dict() for b in self.host_bindings],
         }
 
 
@@ -457,11 +545,18 @@ class NetworkBoundary:
         dns: str | None = None,
         digest: str = "",
         callback_ports: Any = (),
+        host_bindings: Any = (),
+        allow_url_ip_hosts: bool = False,
         state_root: str | Path | None = None,
         work_root: str | Path | None = None,
     ) -> NetworkBoundary:
         policy = NetworkPolicy.from_scope(
-            scope, dns=dns, digest=digest, callback_ports=callback_ports
+            scope,
+            dns=dns,
+            digest=digest,
+            callback_ports=callback_ports,
+            host_bindings=host_bindings,
+            allow_url_ip_hosts=allow_url_ip_hosts,
         )
         _require_supported()
         preflight = getattr(_HelperTransport, "preflight", None)
@@ -570,6 +665,16 @@ class NetworkBoundary:
     def callback_ports(self) -> tuple[int, ...]:
         return self._policy.callback_ports
 
+    @property
+    def host_bindings(self) -> tuple[HostBinding, ...]:
+        return self._policy.host_bindings
+
+    @property
+    def effective_cidrs(
+        self,
+    ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        return self._policy.cidrs
+
     def capabilities(self) -> dict[str, Any]:
         return dict(self._capabilities)
 
@@ -639,6 +744,8 @@ class NetworkBoundary:
         dns: str | None = None,
         digest: str = "",
         callback_ports: Any = None,
+        host_bindings: Any = (),
+        allow_url_ip_hosts: bool = False,
     ) -> None:
         if self._failed or self._closed_result is not None:
             raise BoundaryError("边界已失败或关闭，拒绝恢复旧执行")
@@ -651,7 +758,12 @@ class NetworkBoundary:
                 else callback_ports
             )
             policy = NetworkPolicy.from_scope(
-                scope, dns=dns, digest=digest, callback_ports=effective_ports
+                scope,
+                dns=dns,
+                digest=digest,
+                callback_ports=effective_ports,
+                host_bindings=host_bindings,
+                allow_url_ip_hosts=allow_url_ip_hosts,
             )
             added_ports = tuple(
                 p for p in policy.callback_ports if p not in self._policy.callback_ports

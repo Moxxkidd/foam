@@ -58,7 +58,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -102,12 +102,20 @@ from foam.evidence import write_manifest
 from foam.guard.audit import (
     KIND_CALLBACK_PORTS_AUTHORIZED,
     KIND_FINDING_VERIFIED,
+    KIND_HOST_BINDINGS_CONFIRMED,
     KIND_MODEL_CHANGED,
     KIND_SCOPE_CONFIRMED,
     KIND_SCOPE_LOADED,
     KIND_SCOPE_UPDATED,
     KIND_TARGET_DECLARED,
     AuditLog,
+)
+from foam.guard.host_binding import (
+    HostBinding,
+    extract_scope_hosts,
+    format_host_bindings_inline,
+    format_host_confirmation_block,
+    resolve_scope_host_bindings,
 )
 from foam.guard.network import (
     CALLBACK_PROTOCOL,
@@ -311,6 +319,11 @@ class TUIConfig:
     require_scope_ceremony: bool = False
     scope_text: str | None = None
     callback_ports: tuple[int, ...] = ()
+    host_bindings: tuple[HostBinding, ...] = ()
+    allow_url_ip_hosts: bool = False
+    host_bindings_source: str = ""
+    pinned_hosts: dict[str, tuple[Any, ...]] = field(default_factory=dict)
+    pending_host_confirm: bool = False
 
     @property
     def home_path(self) -> Path:
@@ -367,6 +380,10 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
         }
         if config.callback_ports:
             create_kwargs["callback_ports"] = config.callback_ports
+        if config.host_bindings:
+            create_kwargs["host_bindings"] = config.host_bindings
+        if config.allow_url_ip_hosts:
+            create_kwargs["allow_url_ip_hosts"] = True
         boundary = NetworkBoundary.create(config.scope, **create_kwargs)
         executor = ToolExecutor(boundary=boundary)
     try:
@@ -385,6 +402,7 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             targets=config.targets,
             instruction=config.instruction,
             callback_ports=config.callback_ports,
+            host_bindings=config.host_bindings,
         )
         heartbeat = HeartbeatWriter(
             engagement.paths.root, run_id="", entry="tui"
@@ -1651,6 +1669,12 @@ class MainScreen(Screen):
             lines.append(
                 f"受控回连端口:TCP {ports_csv}(仅允许当前 scope CIDR 源地址入站)"
             )
+        if app.config.execution_mode == "protected" and app.config.host_bindings:
+            lines.append(
+                "主机绑定:"
+                f"{format_host_bindings_inline(app.config.host_bindings, max_items=8)}"
+                "(已固化至 netns /etc/hosts,DNS 漂移不自动扩权)"
+            )
         lines.append(f"共 {len(scope.rules)} 条;修改经 /scope <描述> 确认仪式")
         self.narrative.add_notice("info", "\n".join(lines))
 
@@ -1764,6 +1788,7 @@ class MainScreen(Screen):
             verification_summary=verification,
             has_run=handle is not None,
             callback_ports=app.config.callback_ports,
+            host_bindings=app.config.host_bindings,
         )
         self.narrative.add_notice("info", report)
 
@@ -1987,6 +2012,11 @@ class TuiApp(App[None]):
             if config.callback_ports:
                 ports_csv = ",".join(str(p) for p in config.callback_ports)
                 meta_items.append(f"回连:TCP {ports_csv}")
+            if config.host_bindings:
+                inline = format_host_bindings_inline(
+                    config.host_bindings, max_items=2
+                )
+                meta_items.append(f"主机:{inline}")
         if str(config.instruction or "").strip():
             meta_items.append("已附加指令")
         return " · ".join(meta_items)
@@ -2293,10 +2323,48 @@ class TuiApp(App[None]):
             self.config.instruction = plan.instruction
             self.config.workdir = plan.engagement.paths.root
             self._scope_frozen_via_nl = plan.scope_frozen_via_nl
+            self.config.host_bindings = ()
+            self.config.allow_url_ip_hosts = False
+            self.config.host_bindings_source = ""
+            self.config.pending_host_confirm = False
+
+            need_host_card = False
+            if self.config.execution_mode == "protected" and plan.scope is not None:
+                try:
+                    req = extract_scope_hosts(plan.scope)
+                except BoundaryError as exc:
+                    plan.lock.release()
+                    plan.engagement.close()
+                    return f"{exc};不回退 legacy"
+                extra = sorted(set(self.config.pinned_hosts) - set(req.exact_hosts))
+                if extra:
+                    plan.lock.release()
+                    plan.engagement.close()
+                    return (
+                        f"--pin-host 包含不在当前 scope 内的主机名: {', '.join(extra)};"
+                        "拒绝扩权且不回退 legacy"
+                    )
+                if req.needs_confirmation:
+                    unpinned = [
+                        h
+                        for h in req.exact_hosts
+                        if h not in self.config.pinned_hosts
+                    ]
+                    if not unpinned and not req.url_ip_hosts:
+                        _, bindings = resolve_scope_host_bindings(
+                            plan.scope, pinned_hosts=self.config.pinned_hosts
+                        )
+                        self.config.host_bindings = bindings
+                        self.config.host_bindings_source = "cli_pin"
+                    else:
+                        need_host_card = True
 
             main = await self._enter_main_screen()
             main.refresh_header()
             handed_off = True
+            if need_host_card:
+                self.start_host_confirm_ceremony(plan.objective, resumed_plan=plan)
+                return None
             if not self._start_resumed_run(plan):
                 return None
             return None
@@ -2406,6 +2474,12 @@ class TuiApp(App[None]):
                     return
                 # 默认 Target+Instruction 模式直接开跑,不强弹 scope 仪式。
                 self.start_run(text)
+                return
+            if (
+                self.config.execution_mode == "protected"
+                and self.config.pending_host_confirm
+            ):
+                self.start_host_confirm_ceremony(text)
                 return
             if self._scope_frozen_via_nl:
                 # NL 冻结后首条消息:先把 run engagement 预备齐(meta 对账+
@@ -2652,6 +2726,192 @@ class TuiApp(App[None]):
         else:
             self._ceremony = worker
 
+    def start_host_confirm_ceremony(
+        self, text: str, *, resumed_plan: ResumePlan | None = None
+    ) -> None:
+        """R30-B: protected 文件/目标/-t/恢复流的主机名固定 IP 确认卡 worker。"""
+        if self._ceremony is not None or self._main is None:
+            if resumed_plan is not None:
+                resumed_plan.lock.release()
+                resumed_plan.engagement.close()
+            return
+        worker = self.run_worker(
+            self._host_confirm_ceremony(text, resumed_plan=resumed_plan)
+        )
+        if worker.is_finished:
+            self._ceremony = None
+        else:
+            self._ceremony = worker
+
+    async def _host_confirm_ceremony(
+        self, text: str, *, resumed_plan: ResumePlan | None = None
+    ) -> None:
+        """protected 静态 scope（文件/-t/resume）的主机名有界解析与确认仪式。"""
+        main = self._main
+        if main is None:
+            if resumed_plan is not None:
+                resumed_plan.lock.release()
+                resumed_plan.engagement.close()
+            self._ceremony = None
+            return
+        scope = (
+            resumed_plan.scope if resumed_plan is not None else self.config.scope
+        )
+        if scope is None:
+            if resumed_plan is not None:
+                resumed_plan.lock.release()
+                resumed_plan.engagement.close()
+            self._ceremony = None
+            return
+        scope_source = (
+            (resumed_plan.scope_source or "")
+            if resumed_plan is not None
+            else self.config.scope_source
+        )
+        scope_bytes = (
+            resumed_plan.scope_bytes
+            if resumed_plan is not None
+            else self.config.scope_bytes
+        )
+        data = (
+            scope_bytes
+            if scope_bytes is not None
+            else render_canonical_rules(scope.rules).encode("utf-8")
+        )
+        sha12 = hashlib.sha256(data).hexdigest()[:12]
+        card: ScopeConfirmCard | None = None
+        card_mounted = False
+        overlay_active = False
+        guard_released = False
+        plan_handed_off = False
+        try:
+            guard_banner, guard_posture = build_scope_guard_context(
+                mode="startup",
+                scope=None,
+                execution_mode="protected",
+                callback_ports=self.config.callback_ports,
+            )
+            card = ScopeConfirmCard(
+                guard_context=guard_banner, confirm_only=True
+            )
+            main.narrative.mount_scope_card(card)
+            card_mounted = True
+            card.set_static_scope(
+                scope.rules, source=scope_source or "<scope>", sha12=sha12
+            )
+            card.set_resolving_hosts()
+            overlay_active = True
+            main.status_projection.apply_confirmation(
+                ConfirmationOverlay(
+                    active=True,
+                    kind="host_binding",
+                    stage="resolving",
+                    guard_posture=guard_posture,
+                )
+            )
+            main._sync_status_views()
+
+            bindings: tuple[HostBinding, ...] = ()
+            allow_url_ip_hosts = False
+            try:
+                req, bindings = await asyncio.to_thread(
+                    resolve_scope_host_bindings,
+                    scope,
+                    pinned_hosts=self.config.pinned_hosts,
+                )
+                allow_url_ip_hosts = bool(req.url_ip_hosts)
+                block = format_host_confirmation_block(
+                    req,
+                    bindings,
+                    scope_cidrs=scope.cidrs,
+                    callback_ports=self.config.callback_ports,
+                    prior_record=(
+                        resumed_plan.prior_host_bindings
+                        if resumed_plan is not None
+                        else None
+                    ),
+                )
+                card.update_host_bindings(block)
+                main.status_projection.apply_confirmation(
+                    ConfirmationOverlay(
+                        active=True,
+                        kind="host_binding",
+                        stage="ready",
+                        guard_posture=guard_posture,
+                    )
+                )
+                main._sync_status_views()
+            except BoundaryError as exc:
+                card.update_host_error(f"{exc};未回退 legacy")
+                main.status_projection.apply_confirmation(
+                    ConfirmationOverlay(
+                        active=True,
+                        kind="host_binding",
+                        stage="error",
+                        guard_posture=guard_posture,
+                    )
+                )
+                main._sync_status_views()
+
+            action = await self._await_card_action()
+            if action.action != "confirm":
+                main.narrative.add_notice(
+                    "info", "已取消 protected 固定 IP 确认;未启动运行"
+                )
+                return
+
+            self.config.host_bindings = bindings
+            self.config.allow_url_ip_hosts = allow_url_ip_hosts
+            self.config.host_bindings_source = "tui_confirm"
+            self.config.pending_host_confirm = False
+            if card_mounted and card is not None:
+                await card.remove()
+                card_mounted = False
+                try:
+                    main.input_dock.input_box.focus()
+                except NoMatches:
+                    pass
+            self._ceremony = None
+            self._ceremony_action = None
+            guard_released = True
+            if overlay_active:
+                overlay_active = False
+                main.status_projection.apply_confirmation(None)
+                main._sync_status_views()
+            main.refresh_header()
+            if resumed_plan is not None:
+                plan_handed_off = True
+                self._start_resumed_run(resumed_plan)
+            else:
+                if self._scope_frozen_via_nl:
+                    prepared = self._prepare_nl_run_engagement(text)
+                else:
+                    prepared = self._prepare_file_run_engagement(text)
+                if prepared is False:
+                    return
+                self.start_run(text)
+        except Exception as exc:
+            main.narrative.add_notice(
+                "error", f"protected 固定 IP 确认仪式异常:{exc!r}"
+            )
+        finally:
+            if resumed_plan is not None and not plan_handed_off:
+                resumed_plan.lock.release()
+                resumed_plan.engagement.close()
+            if overlay_active:
+                overlay_active = False
+                main.status_projection.apply_confirmation(None)
+                main._sync_status_views()
+            if card_mounted and card is not None:
+                await card.remove()
+                try:
+                    main.input_dock.input_box.focus()
+                except NoMatches:
+                    pass
+            if not guard_released:
+                self._ceremony_action = None
+                self._ceremony = None
+
     def _ceremony_engagement(
         self, text: str, *, predeclare: bool = False
     ) -> Engagement | None:
@@ -2750,8 +3010,12 @@ class TuiApp(App[None]):
             corrections: list[str] = []
             attempts = 0
             compilation: ScopeCompilation | None = None
+            resolved_bindings: tuple[HostBinding, ...] = ()
+            allow_url_ip_hosts = False
             while True:
                 card.set_compiling()
+                resolved_bindings = ()
+                allow_url_ip_hosts = False
                 overlay_active = True
                 main.status_projection.apply_confirmation(
                     ConfirmationOverlay(
@@ -2777,16 +3041,116 @@ class TuiApp(App[None]):
                         attempt=attempts,
                     )
                     attempts += 1
-                    card.update_compilation(compilation, attempts)
-                    main.status_projection.apply_confirmation(
-                        ConfirmationOverlay(
-                            active=True,
-                            kind="scope",
-                            stage="ready",
-                            guard_posture=guard_posture,
+                    if self.config.execution_mode == "protected":
+                        try:
+                            req = extract_scope_hosts(compilation.scope)
+                        except BoundaryError as exc:
+                            card.update_error(str(exc), attempts)
+                            main.status_projection.apply_confirmation(
+                                ConfirmationOverlay(
+                                    active=True,
+                                    kind="scope",
+                                    stage="error",
+                                    guard_posture=guard_posture,
+                                )
+                            )
+                            main._sync_status_views()
+                        else:
+                            card.update_compilation(
+                                compilation,
+                                attempts,
+                                resolving_hosts=req.needs_confirmation,
+                            )
+                            if req.needs_confirmation:
+                                main.status_projection.apply_confirmation(
+                                    ConfirmationOverlay(
+                                        active=True,
+                                        kind="scope",
+                                        stage="resolving",
+                                        guard_posture=guard_posture,
+                                    )
+                                )
+                                main._sync_status_views()
+                                ceremony_pins = (
+                                    {}
+                                    if mode == "update"
+                                    else {
+                                        k: v
+                                        for k, v in self.config.pinned_hosts.items()
+                                        if k in req.exact_hosts
+                                    }
+                                )
+                                try:
+                                    req, resolved_bindings = await asyncio.to_thread(
+                                        resolve_scope_host_bindings,
+                                        compilation.scope,
+                                        pinned_hosts=ceremony_pins,
+                                    )
+                                except BoundaryError as exc:
+                                    card.update_error(str(exc), attempts)
+                                    main.status_projection.apply_confirmation(
+                                        ConfirmationOverlay(
+                                            active=True,
+                                            kind="scope",
+                                            stage="error",
+                                            guard_posture=guard_posture,
+                                        )
+                                    )
+                                    main._sync_status_views()
+                                else:
+                                    allow_url_ip_hosts = bool(req.url_ip_hosts)
+                                    prior_rec = (
+                                        {
+                                            "bindings": [
+                                                b.as_audit_dict()
+                                                for b in self.config.host_bindings
+                                            ]
+                                        }
+                                        if (
+                                            mode == "update"
+                                            and self.config.host_bindings
+                                        )
+                                        else None
+                                    )
+                                    block = format_host_confirmation_block(
+                                        req,
+                                        resolved_bindings,
+                                        scope_cidrs=compilation.scope.cidrs,
+                                        callback_ports=self.config.callback_ports,
+                                        prior_record=prior_rec,
+                                    )
+                                    card.update_host_bindings(block)
+                                    main.status_projection.apply_confirmation(
+                                        ConfirmationOverlay(
+                                            active=True,
+                                            kind="scope",
+                                            stage="ready",
+                                            guard_posture=guard_posture,
+                                        )
+                                    )
+                                    main._sync_status_views()
+                            else:
+                                card.update_host_bindings("")
+                                main.status_projection.apply_confirmation(
+                                    ConfirmationOverlay(
+                                        active=True,
+                                        kind="scope",
+                                        stage="ready",
+                                        guard_posture=guard_posture,
+                                    )
+                                )
+                                main._sync_status_views()
+                    else:
+                        card.update_compilation(compilation, attempts)
+                        main.status_projection.apply_confirmation(
+                            ConfirmationOverlay(
+                                active=True,
+                                kind="scope",
+                                stage="ready",
+                                guard_posture=guard_posture,
+                            )
                         )
-                    )
-                    main._sync_status_views()
+                        main._sync_status_views()
                 except ScopeCompileError as exc:
                     attempts += 1
                     card.update_error(str(exc), attempts)
@@ -2882,6 +3246,15 @@ class TuiApp(App[None]):
                 self.config.scope_source = meta_scope["path"]
                 self.config.scope_bytes = compilation.canonical_text.encode("utf-8")
                 self._scope_frozen_via_nl = True
+                if self.config.execution_mode == "protected":
+                    self.config.host_bindings = resolved_bindings
+                    self.config.allow_url_ip_hosts = allow_url_ip_hosts
+                    self.config.host_bindings_source = (
+                        "tui_confirm"
+                        if (resolved_bindings or allow_url_ip_hosts)
+                        else ""
+                    )
+                    self.config.pending_host_confirm = False
             # 仪式在冻结落账时即逻辑完成:先释放单例守卫,再发完成通知。
             # 否则通知可见到 finally 卡移除 await 完成的窗口内,紧随的
             # 提交会被 ceremony_running 守卫(D9)误吞——「发送首条消息启动
@@ -2907,11 +3280,26 @@ class TuiApp(App[None]):
                 loop = self.active_loop
                 if loop is None:
                     raise RuntimeError("run 已结束,scope 不可更改(D2)")
-                await loop.replace_scope(compilation.scope, digest=frozen_sha)
+                replace_kwargs: dict[str, Any] = {"digest": frozen_sha}
+                if self.config.execution_mode == "protected":
+                    if resolved_bindings or self.config.host_bindings:
+                        replace_kwargs["host_bindings"] = resolved_bindings
+                    if allow_url_ip_hosts:
+                        replace_kwargs["allow_url_ip_hosts"] = True
+                await loop.replace_scope(compilation.scope, **replace_kwargs)
                 self.config.scope = compilation.scope
                 self.config.scope_source = meta_scope["path"]
                 self.config.scope_bytes = compilation.canonical_text.encode("utf-8")
                 self._scope_frozen_via_nl = True
+                if self.config.execution_mode == "protected":
+                    self.config.host_bindings = resolved_bindings
+                    self.config.allow_url_ip_hosts = allow_url_ip_hosts
+                    self.config.host_bindings_source = (
+                        "scope_update"
+                        if (resolved_bindings or allow_url_ip_hosts)
+                        else ""
+                    )
+                    self.config.pending_host_confirm = False
                 main.refresh_header()
                 main.narrative.add_notice(
                     "success", summary + "(下一条命令即生效)"
@@ -3100,16 +3488,29 @@ class TuiApp(App[None]):
             if handle.boundary is not None:
                 cb_ports = tuple(self.config.callback_ports)
                 cb_suffix = ""
+                scope_digest = (engagement.metadata().get("scope") or {}).get(
+                    "sha256", ""
+                )
+                if not scope_digest and self.config.scope_bytes is not None:
+                    scope_digest = hashlib.sha256(
+                        self.config.scope_bytes
+                    ).hexdigest()
+                effective = getattr(handle.boundary, "effective_cidrs", None)
+                bound_cidrs = [
+                    str(net)
+                    for net in (
+                        effective
+                        if effective is not None
+                        else (
+                            self.config.scope.cidrs
+                            if self.config.scope is not None
+                            else ()
+                        )
+                    )
+                ]
                 if cb_ports:
                     ports_csv = ",".join(str(p) for p in cb_ports)
                     cb_suffix = f" callback_ports={CALLBACK_PROTOCOL}:{ports_csv}"
-                    scope_digest = (engagement.metadata().get("scope") or {}).get(
-                        "sha256", ""
-                    )
-                    if not scope_digest and self.config.scope_bytes is not None:
-                        scope_digest = hashlib.sha256(
-                            self.config.scope_bytes
-                        ).hexdigest()
                     audit.append(
                         KIND_CALLBACK_PORTS_AUTHORIZED,
                         {
@@ -3119,11 +3520,7 @@ class TuiApp(App[None]):
                             "epoch": handle.boundary.epoch,
                             "protocol": CALLBACK_PROTOCOL,
                             "ports": list(cb_ports),
-                            "bound_cidrs": (
-                                [str(net) for net in self.config.scope.cidrs]
-                                if self.config.scope is not None
-                                else []
-                            ),
+                            "bound_cidrs": bound_cidrs,
                             "scope_digest": scope_digest,
                             "source": (
                                 "tui_confirm"
@@ -3133,10 +3530,49 @@ class TuiApp(App[None]):
                             "operator": self.operator or "operator",
                         },
                     )
+                if self.config.host_bindings or self.config.allow_url_ip_hosts:
+                    url_ip_hosts = (
+                        [
+                            str(ip)
+                            for ip in extract_scope_hosts(
+                                self.config.scope
+                            ).url_ip_hosts
+                        ]
+                        if (
+                            self.config.allow_url_ip_hosts
+                            and self.config.scope is not None
+                        )
+                        else []
+                    )
+                    audit.append(
+                        KIND_HOST_BINDINGS_CONFIRMED,
+                        {
+                            "action": "confirmed",
+                            "execution_mode": "protected",
+                            "boundary_id": handle.boundary.boundary_id,
+                            "epoch": handle.boundary.epoch,
+                            "scope_digest": scope_digest,
+                            "source": (
+                                self.config.host_bindings_source or "tui_confirm"
+                            ),
+                            "operator": self.operator or "operator",
+                            "shared_host_risk_acknowledged": True,
+                            "bindings": [
+                                b.as_audit_dict()
+                                for b in self.config.host_bindings
+                            ],
+                            "url_ip_hosts": url_ip_hosts,
+                        },
+                    )
+                hosts_suffix = (
+                    f" hosts={format_host_bindings_inline(self.config.host_bindings)}"
+                    if self.config.host_bindings
+                    else ""
+                )
                 main.narrative.add_notice(
                     "info",
                     f"执行模式:protected boundary={handle.boundary.boundary_id} "
-                    f"epoch={handle.boundary.epoch}{cb_suffix}",
+                    f"epoch={handle.boundary.epoch}{cb_suffix}{hosts_suffix}",
                 )
             if resumed_plan is not None:
                 if resumed_plan.scope is not None:
@@ -3774,13 +4210,15 @@ def main(args) -> int:
         _build_backend,
         _resolve_callback_ports,
         _resolve_execution_mode,
-        _scope_from_cidr_targets,
+        _resolve_pinned_hosts,
+        _scope_from_protected_targets,
     )
     from foam.guard.scope import parse_scope
 
     try:
         _resolve_execution_mode(args)
         callback_ports = _resolve_callback_ports(args)
+        pinned_hosts = _resolve_pinned_hosts(args)
         exact_workdir, engagements_dir = validate_tui_workdir_args(
             getattr(args, "workdir", None),
             getattr(args, "workdir_parent", None),
@@ -3800,6 +4238,9 @@ def main(args) -> int:
     scope: Scope | None = None
     scope_source = ""
     scope_bytes: bytes | None = None
+    host_bindings: tuple[HostBinding, ...] = ()
+    host_bindings_source = ""
+    pending_host_confirm = False
     if getattr(args, "scope", None) is not None:
         try:
             scope_bytes = Path(args.scope).read_bytes()
@@ -3811,12 +4252,35 @@ def main(args) -> int:
     elif args.execution_mode == "protected" and scope_text is None:
         if targets:
             try:
-                scope, scope_source, scope_bytes, _ = _scope_from_cidr_targets(targets)
+                scope, scope_source, scope_bytes, _ = _scope_from_protected_targets(
+                    targets
+                )
             except ConfigError as exc:
                 print(f"[错误] {exc}", file=sys.stderr)
                 return EXIT_USAGE
         # protected 无 --scope 且无 -t 时仍允许进主屏走 startup scope 确认仪式
         # (如果启动时边界创建失败,start_run 仍 fail-closed 且不回退 legacy)
+    if args.execution_mode == "protected" and scope is not None:
+        try:
+            req = extract_scope_hosts(scope)
+            extra = sorted(set(pinned_hosts) - set(req.exact_hosts))
+            if extra:
+                raise BoundaryError(
+                    "--pin-host 包含不在当前 scope 内的主机名: "
+                    f"{', '.join(extra)}; 拒绝扩权"
+                )
+            if req.needs_confirmation:
+                unpinned = [h for h in req.exact_hosts if h not in pinned_hosts]
+                if not unpinned and not req.url_ip_hosts:
+                    _, host_bindings = resolve_scope_host_bindings(
+                        scope, pinned_hosts=pinned_hosts
+                    )
+                    host_bindings_source = "cli_pin"
+                else:
+                    pending_host_confirm = True
+        except BoundaryError as exc:
+            print(f"[错误] {exc};不回退 legacy", file=sys.stderr)
+            return EXIT_USAGE
     try:
         backend = _build_backend(args)
     except ConfigError as exc:
@@ -3848,6 +4312,10 @@ def main(args) -> int:
         instruction=instruction,
         scope_text=scope_text,
         callback_ports=callback_ports,
+        host_bindings=host_bindings,
+        host_bindings_source=host_bindings_source,
+        pinned_hosts=pinned_hosts,
+        pending_host_confirm=pending_host_confirm,
         **kwargs,
     )
     return run_tui(config)

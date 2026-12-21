@@ -34,6 +34,7 @@ from foam.guard.audit import (
     KIND_EXEC_REQUEST,
     KIND_EXEC_RESULT_META,
     KIND_FINDING_VERIFIED,
+    KIND_HOST_BINDINGS_CONFIRMED,
     KIND_KILL_SWITCH,
     KIND_LLM_EXCHANGE_META,
     KIND_MODEL_CHANGED,
@@ -340,6 +341,29 @@ def format_record(record: dict[str, Any]) -> str:
             + f"epoch={payload.get('epoch') or '?'} "
             + f"source={payload.get('source') or '?'})"
         )
+    if kind == KIND_HOST_BINDINGS_CONFIRMED:
+        action = str(payload.get("action") or "confirmed")
+        action_label = {
+            "confirmed": "已确认",
+            "updated": "已更新",
+            "cleared": "已清空",
+        }.get(action, action)
+        items: list[str] = []
+        for item in payload.get("bindings") or ():
+            host = str(item.get("hostname") or "?")
+            ips = ",".join(str(ip) for ip in (item.get("ips") or ()))
+            items.append(f"{host}→{ips}")
+        url_ips = [str(ip) for ip in (payload.get("url_ip_hosts") or ())]
+        if url_ips:
+            items.append(f"url_ip:{','.join(url_ips)}")
+        summary = "; ".join(items) if items else "(无)"
+        return (
+            head
+            + f"主机名固定 IP 绑定({action_label}):{summary} "
+            + f"(boundary={payload.get('boundary_id') or '?'} "
+            + f"epoch={payload.get('epoch') or '?'} "
+            + f"source={payload.get('source') or '?'})"
+        )
     # 未知 kind(KNOWN_KINDS 允许后续 WP 扩展):通用摘要,不炸。
     summary = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return head + f"{kind}:{_clip(summary)}"
@@ -400,6 +424,16 @@ def recover_target_record(records: list[dict[str, Any]]) -> dict[str, Any] | Non
     """取审计链上最后一条 target_declared 载荷(若有),供报告与 resume 展示。"""
     for record in reversed(records):
         if record.get("kind") == KIND_TARGET_DECLARED:
+            return dict(record.get("payload") or {})
+    return None
+
+
+def recover_host_bindings_record(
+    records: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """取链上最后一条 host_bindings_confirmed 载荷(若有),供 resume/报告用。"""
+    for record in reversed(records):
+        if record.get("kind") == KIND_HOST_BINDINGS_CONFIRMED:
             return dict(record.get("payload") or {})
     return None
 
@@ -655,6 +689,18 @@ def build_report(
                 lines.append(f"- 附加指示(instruction):{instruction}")
         else:
             lines.append("(无 scope 记录)")
+    hb_rec = recover_host_bindings_record(records)
+    if hb_rec and (hb_rec.get("bindings") or hb_rec.get("url_ip_hosts")):
+        lines.append("- 冻结主机名固定 IP 绑定(protected):")
+        for item in hb_rec.get("bindings") or ():
+            host = str(item.get("hostname") or "?")
+            cidrs_list = item.get("cidrs") or item.get("ips") or ()
+            cidrs_str = ", ".join(str(c) for c in cidrs_list)
+            src = str(item.get("binding_source") or hb_rec.get("source") or "?")
+            lines.append(f"  - {host} → {cidrs_str} (来源:{src})")
+        url_ips = [str(ip) for ip in (hb_rec.get("url_ip_hosts") or ())]
+        if url_ips:
+            lines.append(f"  - URL 字面量 IP: {', '.join(url_ips)}")
     lines.append("")
 
     # ---- 过程时间线 ----

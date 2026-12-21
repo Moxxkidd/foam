@@ -445,6 +445,20 @@ LandingScreen {
     color: #f85149;
 }
 
+#scope-card-hosts {
+    color: #d29922;
+    background: #161b22;
+    border-left: solid #d29922;
+    padding: 0 1;
+    margin: 0 0 1 0;
+    height: auto;
+}
+
+#scope-card-hosts.hosts-error {
+    color: #f85149;
+    border-left: solid #f85149;
+}
+
 #scope-card-status {
     color: #8b949e;
     height: auto;

@@ -369,3 +369,36 @@ def test_r30a_protected_prompt_reflects_authorized_callback_ports():
         **FIXED,
     )
     assert "不支持入站监听(反弹 shell、handler 等)" in without_cb
+
+
+def test_r30b_protected_prompt_reflects_bound_hosts_and_preserves_default():
+    import ipaddress
+
+    from foam.guard.host_binding import HostBinding
+
+    bindings = (
+        HostBinding(
+            hostname="app.example.com",
+            ips=(ipaddress.IPv4Address("198.51.100.10"),),
+            source="dns_confirmed",
+            resolved_at="2026-12-21T02:00:00+00:00",
+        ),
+    )
+    with_hosts = build_system_prompt(
+        execution_mode="protected",
+        host_bindings=bindings,
+        **FIXED,
+    )
+    assert "execution_mode=protected" in with_hosts
+    assert "app.example.com" in with_hosts
+    assert "198.51.100.10/32" in with_hosts
+    assert "Host" in with_hosts
+    assert "通配域" in with_hosts
+    assert "不是 playbook" in with_hosts
+
+    without_hosts = build_system_prompt(
+        execution_mode="protected",
+        host_bindings=(),
+        **FIXED,
+    )
+    assert "scope 仅支持 CIDR" in without_hosts

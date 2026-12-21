@@ -4888,3 +4888,401 @@ def test_r30a_tui_main_rejects_legacy_callback_port_and_passes_protected(
     assert rc_prot == 0
     assert len(captured) == 1
     assert captured[0].callback_ports == (4444, 8000)
+
+
+# ---------------------------------------------------------------------------
+# R30-B: protected 冻结期精确主机名/URL host → 固定 IP 绑定与 TUI 确认流
+# ---------------------------------------------------------------------------
+
+
+async def test_r30b_tui_protected_nl_ceremony_resolves_warns_and_blocks_wildcard(
+    tmp_path, monkeypatch
+):
+    import ipaddress
+
+    from foam.guard import host_binding
+    from foam.guard.audit import KIND_HOST_BINDINGS_CONFIRMED
+    from foam.guard.network import NetworkBoundary, NetworkPolicy
+
+    created_policies: list[NetworkPolicy] = []
+
+    class Boundary:
+        boundary_id = "fb0123456789ab"
+        epoch = 1
+
+        def __init__(self, policy: NetworkPolicy):
+            self.callback_ports = policy.callback_ports
+            self.host_bindings = policy.host_bindings
+            self.effective_cidrs = policy.cidrs
+
+        def capabilities(self):
+            return {
+                "boundary_id": self.boundary_id,
+                "epoch": self.epoch,
+                "bound_hosts": [b.as_helper_dict() for b in self.host_bindings],
+            }
+
+        def aclose(self):
+            return {"cleanup_status": "clean", "remaining_resources": [], "errors": []}
+
+    def fake_create(scope, **kw):
+        pol = NetworkPolicy.from_scope(scope, **kw)
+        created_policies.append(pol)
+        return Boundary(pol)
+
+    monkeypatch.setattr(NetworkBoundary, "create", fake_create)
+    monkeypatch.setattr(
+        host_binding,
+        "resolve_hostname_bounded",
+        lambda host, **_kw: (ipaddress.IPv4Address("198.51.100.15"),),
+    )
+
+    # First NL compile returns wildcard -> confirm disabled; then exact host
+    script = [
+        [TextDelta('{"rules": ["*.example.com"]}'), Usage(1, 1)],
+        [TextDelta('{"rules": ["app.example.com"]}'), Usage(1, 1)],
+        [TextDelta("ready"), Usage(1, 1)],
+    ]
+    config = make_config(
+        tmp_path,
+        script,
+        scope=None,
+        scope_source="",
+        execution_mode="protected",
+        wait_on_finish=True,
+    )
+    app = TuiApp(config)
+    async with app.run_test(headless=True, size=(140, 40)) as pilot:
+        main = await enter_main(app, pilot)
+        app.submit_text("测试 *.example.com")
+        card = await wait_scope_card(main)
+        await wait_for(
+            lambda: "通配" in str(card.query_one("#scope-card-body").render())
+        )
+        assert card.query_one("#scope-confirm").disabled
+
+        # Correct to exact hostname
+        card.query_one("#scope-correction").value = "仅测试 app.example.com"
+        press_card(card, "scope-correct")
+        await wait_for(lambda: not card.query_one("#scope-confirm").disabled)
+        hosts_text = str(card.query_one("#scope-card-hosts").render())
+        assert "app.example.com" in hosts_text
+        assert "198.51.100.15/32" in hosts_text
+        assert "共享主机" in hosts_text
+
+        press_card(card, "scope-confirm")
+        await wait_for(
+            lambda: app.run_handle is not None
+            and app.run_handle.loop.status == "idle"
+        )
+        assert len(created_policies) == 1
+        assert [str(c) for c in created_policies[0].cidrs] == ["198.51.100.15/32"]
+        assert "app.example.com" in config.backend.calls[2][0].content
+
+        app.submit_text("/scope")
+        await pilot.pause(0.1)
+        assert any(
+            "198.51.100.15" in n.content for n in notices_containing(main, "主机绑定")
+        )
+        app.submit_text("/status")
+        await pilot.pause(0.1)
+        assert any(
+            "198.51.100.15" in n.content for n in notices_containing(main, "主机绑定")
+        )
+        recs = audit_records(app)
+        hb = [r["payload"] for r in recs if r["kind"] == KIND_HOST_BINDINGS_CONFIRMED]
+        assert len(hb) == 1
+        assert hb[0]["source"] == "tui_confirm"
+        assert hb[0]["shared_host_risk_acknowledged"] is True
+
+
+async def test_r30b_tui_protected_file_requires_host_confirm_and_hot_swap_updates(
+    tmp_path, monkeypatch
+):
+    import ipaddress
+
+    from foam.guard import host_binding
+    from foam.guard.audit import KIND_HOST_BINDINGS_CONFIRMED
+    from foam.guard.network import NetworkBoundary, NetworkPolicy
+    from foam.guard.scope import parse_scope
+
+    applied: list[list[str]] = []
+
+    class Boundary:
+        boundary_id = "fb223344556677"
+        epoch = 1
+
+        def __init__(self, policy: NetworkPolicy):
+            self._policy = policy
+            self.callback_ports = policy.callback_ports
+            self.host_bindings = policy.host_bindings
+            self.effective_cidrs = policy.cidrs
+
+        def capabilities(self):
+            return {
+                "boundary_id": self.boundary_id,
+                "epoch": self.epoch,
+                "bound_hosts": [b.as_helper_dict() for b in self.host_bindings],
+            }
+
+        def retire_generation(self):
+            return None
+
+        def apply_scope(self, scope, **kw):
+            pol = NetworkPolicy.from_scope(scope, **kw)
+            self.epoch += 1
+            self._policy = pol
+            self.host_bindings = pol.host_bindings
+            self.effective_cidrs = pol.cidrs
+            applied.append([str(c) for c in pol.cidrs])
+
+        def aclose(self):
+            return {"cleanup_status": "clean", "remaining_resources": [], "errors": []}
+
+    monkeypatch.setattr(
+        NetworkBoundary,
+        "create",
+        lambda scope, **kw: Boundary(NetworkPolicy.from_scope(scope, **kw)),
+    )
+    ip_map = {
+        "app.example.com": (ipaddress.IPv4Address("198.51.100.10"),),
+        "api.example.com": (ipaddress.IPv4Address("198.51.100.20"),),
+    }
+    monkeypatch.setattr(
+        host_binding,
+        "resolve_hostname_bounded",
+        lambda host, **_kw: ip_map[host],
+    )
+
+    scope_file = tmp_path / "host.scope"
+    scope_file.write_text("app.example.com\n", encoding="utf-8")
+    script = [
+        [TextDelta("initial ok"), Usage(1, 1)],
+        [TextDelta('{"rules": ["api.example.com"]}'), Usage(1, 1)],
+    ]
+    config = make_config(
+        tmp_path,
+        script,
+        scope=parse_scope("app.example.com\n"),
+        scope_source=str(scope_file),
+        scope_bytes=scope_file.read_bytes(),
+        execution_mode="protected",
+        pending_host_confirm=True,
+        wait_on_finish=True,
+    )
+    app = TuiApp(config)
+    async with app.run_test(headless=True, size=(140, 40)) as pilot:
+        main = await enter_main(app, pilot)
+        # File flow with unconfirmed hostname MUST open confirm card, NOT auto-start
+        app.submit_text("recon app.example.com")
+        card = await wait_scope_card(main)
+        await wait_for(lambda: not card.query_one("#scope-confirm").disabled)
+        assert app.run_handle is None
+        hosts_text = str(card.query_one("#scope-card-hosts").render())
+        assert "198.51.100.10/32" in hosts_text
+        assert "共享主机" in hosts_text
+        press_card(card, "scope-confirm")
+        await wait_for(
+            lambda: app.run_handle is not None
+            and app.run_handle.loop.status == "idle"
+        )
+
+        # Hot-swap via /scope resolves new host & updates boundary
+        app.submit_text("/scope 改为仅限 api.example.com")
+        card2 = await wait_scope_card(main)
+        await wait_for(lambda: not card2.query_one("#scope-confirm").disabled)
+        hosts_text2 = str(card2.query_one("#scope-card-hosts").render())
+        assert "api.example.com" in hosts_text2 and "198.51.100.20/32" in hosts_text2
+        press_card(card2, "scope-confirm")
+        await wait_for(lambda: len(applied) == 1)
+        assert applied == [["198.51.100.20/32"]]
+        recs = audit_records(app)
+        hb = [r["payload"] for r in recs if r["kind"] == KIND_HOST_BINDINGS_CONFIRMED]
+        assert [e["action"] for e in hb] == ["confirmed", "updated"]
+
+
+def test_r30b_tui_main_rejects_legacy_pin_host_and_wildcard_in_protected(
+    tmp_path, monkeypatch, capsys
+):
+    from foam.cli import build_parser
+    from foam.tui import app as tui_app
+
+    captured = []
+    monkeypatch.setattr(tui_app, "run_tui", lambda cfg: captured.append(cfg) or 0)
+    monkeypatch.setenv("FOAM_LLM_API_KEY", "sk-TESTONLY")
+    monkeypatch.setenv("FOAM_LLM_BASE_URL", "https://api.example.com/v1")
+
+    parser = build_parser()
+    # 1) legacy rejects --pin-host
+    rc_leg = tui_app.main(
+        parser.parse_args(["tui", "--pin-host", "app.example.com=198.51.100.10"])
+    )
+    assert rc_leg == 2
+    assert "protected" in capsys.readouterr().err
+
+    # 2) protected rejects wildcard scope file before launching TUI
+    wild = tmp_path / "wild.scope"
+    wild.write_text("*.example.com\n", encoding="utf-8")
+    rc_wild = tui_app.main(
+        parser.parse_args(["tui", "--protected", "--scope", str(wild)])
+    )
+    assert rc_wild == 2
+    assert "通配" in capsys.readouterr().err
+
+    # 3) protected -t exact hostname without --pin-host sets pending_host_confirm=True
+    rc_host = tui_app.main(
+        parser.parse_args(["tui", "--protected", "-t", "app.example.com"])
+    )
+    assert rc_host == 0
+    assert captured[-1].pending_host_confirm is True
+    assert captured[-1].host_bindings == ()
+
+    # 4) protected -t exact hostname WITH --pin-host pre-confirms bindings
+    rc_pin = tui_app.main(
+        parser.parse_args(
+            [
+                "tui",
+                "--protected",
+                "-t",
+                "app.example.com",
+                "--pin-host",
+                "app.example.com=198.51.100.10",
+            ]
+        )
+    )
+    assert rc_pin == 0
+    assert captured[-1].pending_host_confirm is False
+    assert captured[-1].host_bindings[0].hostname == "app.example.com"
+
+
+async def test_r30b_tui_tasks_protected_resume_reconfirms_drift_and_cancel_unlocks(
+    tmp_path, monkeypatch
+):
+    import ipaddress
+
+    from foam.guard import host_binding
+    from foam.guard.audit import KIND_HOST_BINDINGS_CONFIRMED, AuditLog
+    from foam.guard.network import NetworkBoundary, NetworkPolicy
+    from foam.state.files import Engagement, acquire_engagement_lock
+
+    created_cidrs: list[list[str]] = []
+
+    class Boundary:
+        boundary_id = "fb334455667788"
+        epoch = 1
+
+        def __init__(self, policy: NetworkPolicy):
+            self.callback_ports = policy.callback_ports
+            self.host_bindings = policy.host_bindings
+            self.effective_cidrs = policy.cidrs
+
+        def capabilities(self):
+            return {"boundary_id": self.boundary_id, "epoch": self.epoch}
+
+        def aclose(self):
+            return {"cleanup_status": "clean", "remaining_resources": [], "errors": []}
+
+    def fake_create(scope, **kw):
+        pol = NetworkPolicy.from_scope(scope, **kw)
+        created_cidrs.append([str(c) for c in pol.cidrs])
+        return Boundary(pol)
+
+    monkeypatch.setattr(NetworkBoundary, "create", fake_create)
+    monkeypatch.setattr(
+        host_binding,
+        "resolve_hostname_bounded",
+        lambda host, **_kw: (ipaddress.IPv4Address("198.51.100.20"),),
+    )
+
+    eng_parent = tmp_path / "engs"
+    scope_file = tmp_path / "resume.scope"
+    scope_file.write_text("app.example.com\n", encoding="utf-8")
+    eng = Engagement.create(
+        base_dir=eng_parent,
+        objective="TESTONLY TUI protected resume drift",
+        scope_path=str(scope_file),
+        engagement_id="eng-r30b-resume",
+    )
+    with AuditLog(eng.paths.audit_jsonl) as log:
+        log.append(
+            KIND_HOST_BINDINGS_CONFIRMED,
+            {
+                "action": "confirmed",
+                "execution_mode": "protected",
+                "boundary_id": "fb000011112222",
+                "epoch": 1,
+                "scope_digest": "00" * 32,
+                "source": "tui_confirm",
+                "operator": "nightowl",
+                "shared_host_risk_acknowledged": True,
+                "bindings": [
+                    {
+                        "hostname": "app.example.com",
+                        "ips": ["198.51.100.10"],
+                        "cidrs": ["198.51.100.10/32"],
+                        "binding_source": "dns_confirmed",
+                        "resolved_at": "2026-12-21T01:00:00+00:00",
+                    }
+                ],
+                "url_ip_hosts": [],
+            },
+        )
+    eng.close()
+
+    # 1) Cancel on drift confirm card -> does NOT launch run and releases lock
+    app_cancel = TuiApp(
+        make_config(
+            tmp_path,
+            [[TextDelta("should not run"), Usage(1, 1)]],
+            scope=None,
+            scope_source="",
+            execution_mode="protected",
+            engagements_dir=eng_parent,
+            wait_on_finish=True,
+        )
+    )
+    async with app_cancel.run_test(headless=True, size=(140, 40)):
+        err = await app_cancel.resume_task_from_tasks(eng.paths.root)
+        assert err is None
+        main = app_cancel._main
+        card = await wait_scope_card(main)
+        await wait_for(lambda: not card.query_one("#scope-confirm").disabled)
+        hosts_text = str(card.query_one("#scope-card-hosts").render())
+        assert "漂移" in hosts_text
+        assert "198.51.100.10" in hosts_text and "198.51.100.20" in hosts_text
+        assert "共享主机" in hosts_text
+        press_card(card, "scope-cancel")
+        await wait_for(lambda: notices_containing(main, "已取消") != [])
+        assert app_cancel.run_handle is None
+        assert created_cidrs == []
+        lock_probe = acquire_engagement_lock(eng.paths.root)
+        lock_probe.release()
+
+    # 2) Confirm on drift confirm card -> launches run with new IP 198.51.100.20/32
+    app_ok = TuiApp(
+        make_config(
+            tmp_path,
+            [[TextDelta("resumed ok"), Usage(1, 1)]],
+            scope=None,
+            scope_source="",
+            execution_mode="protected",
+            engagements_dir=eng_parent,
+            wait_on_finish=True,
+        )
+    )
+    async with app_ok.run_test(headless=True, size=(140, 40)):
+        err = await app_ok.resume_task_from_tasks(eng.paths.root)
+        assert err is None
+        main = app_ok._main
+        card = await wait_scope_card(main)
+        await wait_for(lambda: not card.query_one("#scope-confirm").disabled)
+        press_card(card, "scope-confirm")
+        await wait_for(
+            lambda: app_ok.run_handle is not None
+            and app_ok.run_handle.loop.status == "idle"
+        )
+        assert created_cidrs == [["198.51.100.20/32"]]
+        recs = audit_records(app_ok)
+        hb = [r["payload"] for r in recs if r["kind"] == KIND_HOST_BINDINGS_CONFIRMED]
+        assert len(hb) == 2
+        assert hb[-1]["bindings"][0]["ips"] == ["198.51.100.20"]

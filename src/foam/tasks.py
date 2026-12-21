@@ -23,6 +23,8 @@ from foam.agent.prompts import render_scope_section
 from foam.diagnostics import StatusResult, collect_status
 from foam.evidence import EXTERNAL_ANCHOR_NOTE
 from foam.findings import query_findings_ro
+from foam.guard.host_binding import extract_scope_hosts
+from foam.guard.network_helper import BoundaryError
 from foam.guard.scope import Scope, parse_scope
 from foam.replay import (
     build_resume_briefing,
@@ -30,6 +32,7 @@ from foam.replay import (
     find_chain_break,
     format_timeline,
     read_records,
+    recover_host_bindings_record,
     recover_objective,
     recover_scope_record,
     recover_target_record,
@@ -329,6 +332,56 @@ def scope_from_cidr_targets(
     return parse_scope(canonical_text), "<targets>", data, digest
 
 
+def scope_from_protected_targets(
+    targets: Sequence[str],
+) -> tuple[Scope, str, bytes, str]:
+    """protected 无 --scope 时,从 -t/--target 编译 IP/CIDR、精确主机名或精确 URL 边界。
+
+    严禁通配域、localhost、非法主机名或禁止 IP；非法输入 fail-closed 且不回退 legacy。
+    """
+    cleaned = [t.strip() for t in targets if t and t.strip()]
+    if not cleaned:
+        raise ValueError(
+            "protected 模式必须通过 --scope/--scope-text 或 -t/--target "
+            "指定授权目标(IP/CIDR、精确主机名或精确 URL);拒绝启动且不回退 legacy"
+        )
+    rule_lines: list[str] = []
+    for item in cleaned:
+        if "\n" in item or "\r" in item or item.startswith("#"):
+            raise ValueError(
+                f"protected 模式拒绝非法目标声明 {item!r};拒绝启动且不回退 legacy"
+            )
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            try:
+                single = parse_scope(item)
+            except ValueError as exc:
+                raise ValueError(
+                    f"protected 模式无法解析目标 {item!r}: {exc};不回退 legacy"
+                ) from None
+            if len(single.rules) != 1:
+                raise ValueError(
+                    f"protected 模式无法识别目标 {item!r};拒绝启动且不回退 legacy"
+                ) from None
+            try:
+                extract_scope_hosts(single)
+            except BoundaryError as exc:
+                raise ValueError(f"{exc};不回退 legacy") from None
+            rule_lines.append(single.rules[0])
+        else:
+            rule_lines.append(str(net))
+    canonical_text = "\n".join(rule_lines) + "\n"
+    full_scope = parse_scope(canonical_text)
+    try:
+        extract_scope_hosts(full_scope)
+    except BoundaryError as exc:
+        raise ValueError(f"{exc};不回退 legacy") from None
+    data = canonical_text.encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    return full_scope, "<targets>", data, digest
+
+
 def resolve_resume_objective(
     objective_override: str | None,
     meta: dict[str, Any],
@@ -385,7 +438,7 @@ def resolve_resume_scope(
                 meta.get("targets") or (target_rec or {}).get("targets") or []
             )
             if execution_mode == "protected":
-                return scope_from_cidr_targets(targets)
+                return scope_from_protected_targets(targets)
             return None, None, None, None
         raise ValueError(
             "无法确定 scope:无 engagement.json 记录且审计链无 scope 记录"
@@ -460,6 +513,7 @@ class ResumePlan:
     instruction: str
     recent_rounds: int
     prior_sessions_note: str = PRIOR_SESSIONS_GONE_NOTE
+    prior_host_bindings: dict[str, Any] | None = None
 
 
 def prepare_resume(request: ResumeRequest) -> ResumePlan:
@@ -638,6 +692,7 @@ def prepare_resume(request: ResumeRequest) -> ResumePlan:
             and (scope_rec or {}).get("source") == "nl"
         )
         briefing = build_resume_briefing(records, recent_rounds=request.recent_rounds)
+        prior_host_bindings = recover_host_bindings_record(records)
         return ResumePlan(
             engagement=engagement,
             lock=lock,
@@ -654,6 +709,7 @@ def prepare_resume(request: ResumeRequest) -> ResumePlan:
             targets=targets,
             instruction=instruction,
             recent_rounds=request.recent_rounds,
+            prior_host_bindings=prior_host_bindings,
         )
     except Exception as exc:
         raise _abort(

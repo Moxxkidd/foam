@@ -1157,3 +1157,76 @@ def test_r30a_format_record_renders_callback_ports_authorized(tmp_path):
     line2 = format_record(rec2)
     assert "受控回连端口" in line2
     assert "revoked" in line2 or "已撤销" in line2
+
+
+def test_r30b_replay_and_report_render_host_bindings_confirmed(tmp_path):
+    from foam.guard.audit import KIND_HOST_BINDINGS_CONFIRMED, KNOWN_KINDS
+    from foam.replay import (
+        build_report,
+        format_record,
+        recover_host_bindings_record,
+    )
+
+    assert KIND_HOST_BINDINGS_CONFIRMED in KNOWN_KINDS
+    eng = Engagement.create(
+        base_dir=tmp_path, objective="R30-B 审计回放", engagement_id="eng-r30b"
+    )
+    with AuditLog(eng.paths.audit_jsonl) as log:
+        rec1 = log.append(
+            KIND_HOST_BINDINGS_CONFIRMED,
+            {
+                "action": "confirmed",
+                "execution_mode": "protected",
+                "boundary_id": "fb0123456789ab",
+                "epoch": 1,
+                "scope_digest": "ab" * 32,
+                "source": "cli_pin",
+                "operator": "cli",
+                "shared_host_risk_acknowledged": True,
+                "bindings": [
+                    {
+                        "hostname": "app.example.com",
+                        "ips": ["198.51.100.10"],
+                        "cidrs": ["198.51.100.10/32"],
+                        "binding_source": "cli_pin",
+                        "resolved_at": "2026-12-21T02:00:00+00:00",
+                    }
+                ],
+                "url_ip_hosts": [],
+            },
+        )
+        rec2 = log.append(
+            KIND_HOST_BINDINGS_CONFIRMED,
+            {
+                "action": "cleared",
+                "execution_mode": "protected",
+                "boundary_id": "fb0123456789ab",
+                "epoch": 2,
+                "scope_digest": "cd" * 32,
+                "source": "scope_update",
+                "operator": "alice",
+                "shared_host_risk_acknowledged": True,
+                "bindings": [],
+                "url_ip_hosts": [],
+            },
+        )
+    assert verify(eng.paths.audit_jsonl)
+    line1 = format_record(rec1)
+    assert "主机名固定 IP 绑定" in line1
+    assert "app.example.com→198.51.100.10" in line1
+    line2 = format_record(rec2)
+    assert "主机名固定 IP 绑定" in line2
+    assert "已清空" in line2 or "cleared" in line2
+
+    recovered = recover_host_bindings_record([rec1])
+    assert recovered is not None
+    assert recovered["bindings"][0]["hostname"] == "app.example.com"
+
+    eng2 = Engagement.create(
+        base_dir=tmp_path, objective="R30-B 报告", engagement_id="eng-r30b-rep"
+    )
+    with AuditLog(eng2.paths.audit_jsonl) as log:
+        log.append(KIND_HOST_BINDINGS_CONFIRMED, rec1["payload"])
+    report = build_report(eng2.paths.root)
+    assert "app.example.com" in report
+    assert "198.51.100.10" in report

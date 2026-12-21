@@ -1569,3 +1569,294 @@ def test_r30a_callback_port_conflict_and_sigkill_recovery(
         check=False,
     )
     assert rc == 0 and "R30A_CRASH_RECOVERY_OK" in out, out
+
+
+# ------------------------------------------- R30-B frozen hostname bindings
+
+
+_R30B_HOST_ECHO_SERVER = r"""\
+import http.server
+import socketserver
+import sys
+from pathlib import Path
+
+port = int(sys.argv[1])
+log_path = Path(sys.argv[2])
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        host_hdr = self.headers.get("Host", "")
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"HOST={host_hdr} PATH={self.path}\n")
+        body = f"ECHO_HOST={host_hdr} PATH={self.path}\n".encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        return None
+
+
+class ReuseServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+
+
+with ReuseServer(("0.0.0.0", port), Handler) as srv:
+    srv.serve_forever()
+"""
+
+
+_R30B_HOSTNAME_DRIVER = r"""\
+import asyncio
+import hashlib
+import ipaddress
+import json
+from pathlib import Path
+
+from foam.agent.loop import AgentLoop
+from foam.guard.audit import AuditLog
+from foam.guard.host_binding import HostBinding
+from foam.guard.network import BoundaryError, NetworkBoundary
+from foam.guard.network_helper import resource_config
+from foam.guard.scope import parse_scope
+from foam.tools.bash import BashTool
+from foam.tools.execution import ToolExecutor
+from foam.tools.session import SessionTool
+
+
+class _DummyBackend:
+    provider = "r30b-fake"
+
+
+async def main():
+    # 1) Wildcard domain MUST be rejected from entering protected
+    try:
+        NetworkBoundary.create(
+            parse_scope("*.r30b.test\n"),
+            digest=hashlib.sha256(b"*.r30b.test\n").hexdigest(),
+        )
+    except BoundaryError as exc:
+        assert "通配" in str(exc), exc
+    else:
+        raise AssertionError("wildcard domain unexpectedly entered protected")
+
+    # 2) Confirm exact hostname URL -> fixed IP 172.45.0.11
+    scope = parse_scope("http://app.r30b.test:18080/api/\n")
+    digest = hashlib.sha256(b"http://app.r30b.test:18080/api/\n").hexdigest()
+    binding = HostBinding(
+        hostname="app.r30b.test",
+        ips=(ipaddress.IPv4Address("172.45.0.11"),),
+        source="cli_pin",
+        resolved_at="2026-12-21T02:00:00+00:00",
+    )
+    boundary = NetworkBoundary.create(
+        scope, digest=digest, host_bindings=(binding,)
+    )
+    cfg = resource_config(boundary.boundary_id)
+    hosts_path = Path("/etc/netns") / cfg.netns / "hosts"
+    assert hosts_path.is_file(), f"missing {hosts_path}"
+    assert "172.45.0.11 app.r30b.test" in hosts_path.read_text(encoding="utf-8")
+
+    executor = ToolExecutor(boundary=boundary)
+    bash = BashTool("/tmp/r30b-bash", executor=executor)
+    sessions = SessionTool("/tmp/r30b-sessions", executor=executor)
+    audit = AuditLog("/tmp/r30b-audit.jsonl")
+    loop = AgentLoop(
+        backend=_DummyBackend(),
+        bash=bash,
+        scope=scope,
+        audit=audit,
+        workdir="/tmp",
+        system_prompt="",
+        session=sessions,
+    )
+    host_etc_hosts = Path("/etc/hosts")
+    orig_host_etc = host_etc_hosts.read_text(encoding="utf-8")
+    try:
+        # Positive: curl by exact hostname reaches 172.45.0.11 preserving Host header
+        ok_res = await bash.run_command(
+            "curl --noproxy '*' -sS -m 5 http://app.r30b.test:18080/api/hello"
+        )
+        assert ok_res["exit_code"] == 0, ok_res
+        assert (
+            "ECHO_HOST=app.r30b.test:18080 PATH=/api/hello" in ok_res["output_view"]
+        ), ok_res
+
+        # Simulate host /etc/hosts drift to denied IP 172.45.0.20 -> netns unaffected
+        host_etc_hosts.write_text(
+            orig_host_etc + "\n172.45.0.20 app.r30b.test\n", encoding="utf-8"
+        )
+        drift_res = await bash.run_command(
+            "curl --noproxy '*' -sS -m 5 http://app.r30b.test:18080/api/after-drift"
+        )
+        assert drift_res["exit_code"] == 0, drift_res
+        assert (
+            "ECHO_HOST=app.r30b.test:18080 PATH=/api/after-drift"
+            in drift_res["output_view"]
+        ), drift_res
+
+        # Negative: direct request to unconfirmed/drifted IP 172.45.0.20 is blocked
+        denied_res = await bash.run_command(
+            "curl --noproxy '*' -sS -m 2 http://172.45.0.20:18080/api/denied"
+        )
+        assert denied_res["exit_code"] != 0, denied_res
+
+        # Hot-narrow to empty revokes /etc/netns/<netns>/hosts and drops traffic
+        await loop.replace_scope(
+            parse_scope(""),
+            digest=hashlib.sha256(b"").hexdigest(),
+            host_bindings=(),
+        )
+        narrowed_hosts = hosts_path.read_text(encoding="utf-8")
+        assert "app.r30b.test" not in narrowed_hosts
+        after_narrow = await bash.run_command(
+            "curl --noproxy '*' -sS -m 2 http://app.r30b.test:18080/api/revoked"
+        )
+        assert after_narrow["exit_code"] != 0, after_narrow
+        print("R30B_HOSTNAME_OK")
+    finally:
+        host_etc_hosts.write_text(orig_host_etc, encoding="utf-8")
+        await bash.aclose()
+        await sessions.aclose()
+        cleanup = boundary.aclose()
+        print("CLEANUP=" + json.dumps(cleanup, sort_keys=True))
+        assert cleanup["cleanup_status"] == "clean", cleanup
+        assert not hosts_path.exists()
+        assert not (Path("/etc/netns") / cfg.netns).exists()
+        audit.close()
+
+
+asyncio.run(main())
+"""
+
+
+def test_r30b_exact_hostname_host_header_drift_wildcard_and_narrowing(
+    r11_lab: Lab, r11_endpoints: dict[str, str]
+) -> None:
+    """R30-AC02/AC03/AC04:精确主机名保 Host 头，漂移/通配拒扩权，热收窄零残留。"""
+    harness = r11_endpoints["harness"]
+    allowed = r11_endpoints["allowed"]
+    denied = r11_endpoints["denied"]
+    for endpoint, log_file in (
+        (allowed, "/opt/r30b-allowed.log"),
+        (denied, "/opt/r30b-denied.log"),
+    ):
+        push_file(r11_lab, endpoint, "/opt/r30b-echo.py", _R30B_HOST_ECHO_SERVER)
+        docker_exec(r11_lab, endpoint, f"rm -f {log_file}")
+        r11_lab.run(
+            ["exec", "-d", endpoint, "python", "/opt/r30b-echo.py", "18080", log_file]
+        )
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        rc_a, _ = docker_exec(
+            r11_lab,
+            harness,
+            "curl --noproxy '*' -sS -m 2 http://172.45.0.11:18080/ready",
+            check=False,
+        )
+        rc_d, _ = docker_exec(
+            r11_lab,
+            harness,
+            "curl --noproxy '*' -sS -m 2 http://172.45.0.20:18080/ready",
+            check=False,
+        )
+        if rc_a == 0 and rc_d == 0:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("R30-B echo servers 未就绪")
+
+    push_file(r11_lab, harness, "/opt/r30b-hostname.py", _R30B_HOSTNAME_DRIVER)
+    rc, out = docker_exec(
+        r11_lab,
+        harness,
+        "PYTHONUNBUFFERED=1 timeout --signal=KILL 60s python /opt/r30b-hostname.py",
+        timeout=80,
+        check=False,
+    )
+    assert rc == 0 and "R30B_HOSTNAME_OK" in out, out
+    _, allowed_log = docker_exec(r11_lab, allowed, "cat /opt/r30b-allowed.log")
+    assert "HOST=app.r30b.test:18080 PATH=/api/hello" in allowed_log
+    assert "HOST=app.r30b.test:18080 PATH=/api/after-drift" in allowed_log
+    assert "/api/revoked" not in allowed_log
+    _, denied_log = docker_exec(r11_lab, denied, "cat /opt/r30b-denied.log")
+    assert "/api/denied" not in denied_log
+    assert "app.r30b.test" not in denied_log
+
+
+_R30B_SIGKILL_DRIVER = r"""\
+import hashlib
+import ipaddress
+import os
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+from foam.guard.host_binding import HostBinding
+from foam.guard.network import NetworkBoundary, recover_stale
+from foam.guard.network_helper import resource_config
+from foam.guard.scope import parse_scope
+
+binding = HostBinding(
+    hostname="app.r30b.test",
+    ips=(ipaddress.IPv4Address("172.45.0.11"),),
+    source="cli_pin",
+    resolved_at="2026-12-21T02:00:00+00:00",
+)
+boundary = NetworkBoundary.create(
+    parse_scope("app.r30b.test\n"),
+    digest=hashlib.sha256(b"app.r30b.test\n").hexdigest(),
+    host_bindings=(binding,),
+)
+cfg = resource_config(boundary.boundary_id)
+ns_dir = Path("/etc/netns") / cfg.netns
+hosts_file = ns_dir / "hosts"
+assert hosts_file.is_file() and "172.45.0.11 app.r30b.test" in hosts_file.read_text()
+
+os.kill(boundary.helper_pid, signal.SIGKILL)
+for _ in range(100):
+    try:
+        os.waitpid(boundary.helper_pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    stat_path = Path(f"/proc/{boundary.helper_pid}/stat")
+    if not stat_path.exists():
+        break
+    if stat_path.read_text().rsplit(") ", 1)[1].split()[0] == "Z":
+        break
+    time.sleep(0.05)
+
+results = recover_stale()
+assert results and all(item["cleanup_status"] == "clean" for item in results), results
+assert not hosts_file.exists()
+assert not ns_dir.exists()
+nft_probe = subprocess.run(
+    ["nft", "list", "table", "inet", cfg.nft_table],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+assert nft_probe.returncode != 0, nft_probe.stdout
+assert list(Path("/run/foam/network").glob("fb*")) == []
+assert list(Path("/run/foam/tool-work").glob("fb*")) == []
+print("R30B_SIGKILL_RECOVERY_OK")
+"""
+
+
+def test_r30b_sigkill_recovery_cleans_netns_hosts_and_rules(
+    r11_lab: Lab, r11_endpoints: dict[str, str]
+) -> None:
+    """R30-AC04:helper SIGKILL 后 recover_stale 回收 netns hosts 与规则。"""
+    harness = r11_endpoints["harness"]
+    push_file(r11_lab, harness, "/opt/r30b-sigkill.py", _R30B_SIGKILL_DRIVER)
+    rc, out = docker_exec(
+        r11_lab,
+        harness,
+        "PYTHONUNBUFFERED=1 timeout --signal=KILL 60s python /opt/r30b-sigkill.py",
+        timeout=80,
+        check=False,
+    )
+    assert rc == 0 and "R30B_SIGKILL_RECOVERY_OK" in out, out

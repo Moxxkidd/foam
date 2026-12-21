@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 #: 工作笔记文件名(engagement 目录根下);WP-06 接管状态层后仍以此文件为入口。
 ENGAGEMENT_FILENAME = "ENGAGEMENT.md"
@@ -292,6 +293,7 @@ def build_system_prompt(
     targets: Sequence[str] = (),
     instruction: str = "",
     callback_ports: Sequence[int] = (),
+    host_bindings: Sequence[Any] = (),
 ) -> str:
     """构造 system prompt。
 
@@ -316,17 +318,40 @@ def build_system_prompt(
             ports_text = ", ".join(str(p) for p in normalized_ports)
             inbound_line = (
                 f"- 受控入站回连白名单: 仅授权 TCP {ports_text}"
-                "(仅允许来自当前已冻结 scope CIDR 的源地址入站,"
+                "(仅允许来自当前已冻结 scope CIDR"
+                + ("及已确认主机固定 IP " if host_bindings else " ")
+                + "的源地址入站,"
                 "非授权源 IP 与其余端口仍严格阻断;"
                 "工具在隔离 netns 内监听 0.0.0.0:<port> 或 [::]:<port>);\n"
             )
         else:
             inbound_line = "- 不支持入站监听(反弹 shell、handler 等);\n"
+        bound_parts: list[str] = []
+        for item in host_bindings:
+            if hasattr(item, "hostname") and hasattr(item, "cidrs"):
+                cidrs_text = ", ".join(str(c) for c in item.cidrs)
+                bound_parts.append(f"{item.hostname} → {cidrs_text}")
+            elif isinstance(item, dict) and item.get("hostname"):
+                ips_list = item.get("cidrs") or item.get("ips") or ()
+                bound_parts.append(
+                    f"{item['hostname']} → {', '.join(str(x) for x in ips_list)}"
+                )
+        if bound_parts:
+            scope_line = (
+                f"- 冻结主机名固定 IP 绑定: {'; '.join(bound_parts)}"
+                "(已注入隔离 netns /etc/hosts,直接访问域名可保留原 Host 头;"
+                "运行期外部 DNS 漂移不会自动扩权;通配域不支持进入 protected,"
+                "URL 路径与端口仅在参数级护栏生效)。"
+            )
+        else:
+            scope_line = (
+                "- scope 仅支持 CIDR,主机名/通配域/URL 不进入 protected 网络边界。"
+            )
         tool_map_section += (
             "\n\n当前执行模式:execution_mode=protected\n"
             "- 不支持 raw socket/AF_PACKET 类扫描;\n"
             f"{inbound_line}"
-            "- scope 仅支持 CIDR,主机名/通配域/URL 不进入 protected 网络边界。"
+            f"{scope_line}"
         )
     if not guard_enabled:
         return _TARGET_SYSTEM_TEMPLATE.format(

@@ -120,7 +120,7 @@ import os
 import signal
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -176,10 +176,19 @@ from foam.evidence import (
 )
 from foam.guard.audit import (
     KIND_CALLBACK_PORTS_AUTHORIZED,
+    KIND_HOST_BINDINGS_CONFIRMED,
     KIND_SCOPE_CONFIRMED,
     KIND_SCOPE_LOADED,
     KIND_TARGET_DECLARED,
     AuditLog,
+)
+from foam.guard.host_binding import (
+    HostBinding,
+    extract_scope_hosts,
+    format_host_bindings_inline,
+    format_host_confirmation_block,
+    parse_pin_hosts,
+    resolve_scope_host_bindings,
 )
 from foam.guard.network import (
     CALLBACK_PROTOCOL,
@@ -216,6 +225,7 @@ from foam.tasks import (
     ResumeRequest,
     prepare_resume,
     scope_from_cidr_targets,
+    scope_from_protected_targets,
     validate_tui_workdir_args,
     validate_workdir_pair,
 )
@@ -405,6 +415,15 @@ def _add_backend_args(parser: argparse.ArgumentParser) -> None:
         metavar="SPEC",
         help="仅 protected 可用(可重复):显式授权受控 TCP 回连端口/窄区间"
         "(1024-65535,上限 16 个,仅放行当前冻结 scope CIDR 源地址入站)",
+    )
+    parser.add_argument(
+        "--pin-host",
+        action="append",
+        dest="pinned_hosts",
+        default=[],
+        metavar="HOST=IP[,IP...]",
+        help="仅 protected 可用(可重复):显式固化精确主机名/URL host 对应的固定 IP"
+        "(严禁通配域;单主机上限 8 个 IP;用于 headless/resume 非交互确认或离线环境)",
     )
 
 
@@ -1052,6 +1071,25 @@ def _resolve_callback_ports(args: argparse.Namespace) -> tuple[int, ...]:
         raise ConfigError(f"--allow-callback-port 参数非法:{exc}") from None
 
 
+def _resolve_pinned_hosts(
+    args: argparse.Namespace,
+) -> dict[str, tuple[Any, ...]]:
+    """R30-B:校验 --pin-host(仅 protected 允许;非 protected/非法即拒)。"""
+    raw_specs = getattr(args, "pinned_hosts", None) or ()
+    if not raw_specs:
+        return {}
+    if getattr(args, "execution_mode", "legacy") != "protected":
+        raise ConfigError(
+            "--pin-host 仅适用于 protected 模式"
+            "(请显式指定 --protected 或 --execution-mode protected);"
+            "legacy 模式无网络隔离,已拒绝启动"
+        )
+    try:
+        return parse_pin_hosts(raw_specs)
+    except (ValueError, BoundaryError) as exc:
+        raise ConfigError(f"--pin-host 参数非法:{exc}") from None
+
+
 def _load_targets_and_instruction(
     args: argparse.Namespace,
 ) -> tuple[list[str], str]:
@@ -1114,6 +1152,104 @@ def _scope_from_cidr_targets(
         return scope_from_cidr_targets(targets)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
+
+
+def _scope_from_protected_targets(
+    targets: Sequence[str],
+) -> tuple[Scope, str, bytes, str]:
+    """protected 无 --scope 时,从 -t/--target 编译 CIDR/精确主机名/URL 边界。"""
+    try:
+        return scope_from_protected_targets(targets)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+
+
+def _confirm_protected_host_bindings(
+    scope: Scope,
+    *,
+    pinned_hosts: Mapping[str, tuple[Any, ...]],
+    callback_ports: Sequence[int] = (),
+    prior_record: Mapping[str, Any] | None = None,
+) -> tuple[tuple[HostBinding, ...], bool, str]:
+    """R30-B: protected 模式主机名/URL IP 固定绑定确认闸门（fail-closed，绝不盲签）。"""
+    try:
+        req = extract_scope_hosts(scope)
+    except BoundaryError as exc:
+        raise ConfigError(f"{exc};不回退 legacy") from None
+    extra = sorted(set(pinned_hosts) - set(req.exact_hosts))
+    if extra:
+        raise ConfigError(
+            f"--pin-host 包含不在当前 scope 内的主机名: {', '.join(extra)};"
+            "拒绝扩权且不回退 legacy"
+        )
+    if not req.needs_confirmation:
+        return (), False, ""
+
+    unpinned = [h for h in req.exact_hosts if h not in pinned_hosts]
+    needs_url_ip_confirm = bool(req.url_ip_hosts)
+    if not unpinned and not needs_url_ip_confirm:
+        _, bindings = resolve_scope_host_bindings(scope, pinned_hosts=pinned_hosts)
+        block = format_host_confirmation_block(
+            req,
+            bindings,
+            scope_cidrs=scope.cidrs,
+            callback_ports=callback_ports,
+            prior_record=prior_record,
+        )
+        print(f"[protected-hosts]\n{block}", flush=True)
+        return bindings, False, "cli_pin"
+
+    if not sys.stdin.isatty():
+        hints: list[str] = []
+        if unpinned:
+            examples = " ".join(f"--pin-host {h}=<IP>" for h in unpinned[:3])
+            hints.append(
+                f"未固化的精确主机名: {', '.join(unpinned)}（请显式传 {examples}）"
+            )
+        if needs_url_ip_confirm:
+            url_ips = ", ".join(str(ip) for ip in req.url_ip_hosts)
+            hints.append(
+                f"含字面量 IP 的 URL 规则 ({url_ips}) "
+                "需交互确认 L3/L4 边界或改用显式 CIDR"
+            )
+        if prior_record and prior_record.get("bindings"):
+            prior_summary = ", ".join(
+                f"{b.get('hostname')}={','.join(str(i) for i in (b.get('ips') or ()))}"
+                for b in prior_record.get("bindings") or ()
+                if b.get("hostname")
+            )
+            if prior_summary:
+                hints.append(
+                    f"上次审计记录(仅供参考,绝不自动继承): {prior_summary}"
+                )
+        raise ConfigError(
+            "protected 模式在非交互终端拒绝盲签或隐式解析主机名/URL 边界: "
+            + "；".join(hints)
+            + "；请改在交互 TTY 确认或使用 --pin-host，拒绝启动且不回退 legacy"
+        )
+
+    _, bindings = resolve_scope_host_bindings(scope, pinned_hosts=pinned_hosts)
+    block = format_host_confirmation_block(
+        req,
+        bindings,
+        scope_cidrs=scope.cidrs,
+        callback_ports=callback_ports,
+        prior_record=prior_record,
+    )
+    print(f"\n[protected-hosts]\n{block}\n", flush=True)
+    try:
+        answer = (
+            input("确认以上固定 IP 边界并承担共享主机风险？[y/N]: ")
+            .strip()
+            .lower()
+        )
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer not in ("y", "yes"):
+        raise ConfigError(
+            "操作员未确认 protected 主机名固定 IP 边界;已中止启动且不回退 legacy"
+        )
+    return bindings, needs_url_ip_confirm, "cli_interactive"
 
 
 def _report_cleanup_pending(report: dict[str, Any]) -> None:
@@ -1201,6 +1337,9 @@ def _assemble_runtime(
     instruction: str = "",
     fallback: FallbackTarget | None = None,
     callback_ports: tuple[int, ...] = (),
+    host_bindings: tuple[HostBinding, ...] = (),
+    allow_url_ip_hosts: bool = False,
+    host_bindings_source: str = "",
 ) -> _Runtime:
     """engagement 布局 + 三组工具 + 主环的一次性装配(WP-10 接线点①③)。
 
@@ -1236,9 +1375,18 @@ def _assemble_runtime(
         create_kwargs: dict[str, Any] = {"digest": scope_digest}
         if callback_ports:
             create_kwargs["callback_ports"] = callback_ports
+        if host_bindings:
+            create_kwargs["host_bindings"] = host_bindings
+        if allow_url_ip_hosts:
+            create_kwargs["allow_url_ip_hosts"] = True
         boundary = NetworkBoundary.create(scope, **create_kwargs)
         runtime.boundary = boundary
         executor = ToolExecutor(boundary=boundary)
+        effective = getattr(boundary, "effective_cidrs", None)
+        bound_cidrs = [
+            str(net)
+            for net in (effective if effective is not None else scope.cidrs)
+        ]
         if callback_ports:
             audit.append(
                 KIND_CALLBACK_PORTS_AUTHORIZED,
@@ -1249,10 +1397,31 @@ def _assemble_runtime(
                     "epoch": boundary.epoch,
                     "protocol": CALLBACK_PROTOCOL,
                     "ports": list(callback_ports),
-                    "bound_cidrs": [str(net) for net in scope.cidrs],
+                    "bound_cidrs": bound_cidrs,
                     "scope_digest": scope_digest,
                     "source": "cli_flag",
                     "operator": "cli",
+                },
+            )
+        if host_bindings or allow_url_ip_hosts:
+            url_ip_hosts = (
+                [str(ip) for ip in extract_scope_hosts(scope).url_ip_hosts]
+                if allow_url_ip_hosts
+                else []
+            )
+            audit.append(
+                KIND_HOST_BINDINGS_CONFIRMED,
+                {
+                    "action": "confirmed",
+                    "execution_mode": "protected",
+                    "boundary_id": boundary.boundary_id,
+                    "epoch": boundary.epoch,
+                    "scope_digest": scope_digest,
+                    "source": host_bindings_source or "cli_pin",
+                    "operator": "cli",
+                    "shared_host_risk_acknowledged": True,
+                    "bindings": [b.as_audit_dict() for b in host_bindings],
+                    "url_ip_hosts": url_ip_hosts,
                 },
             )
     bash = BashTool(engagement.paths.outputs, executor=executor)
@@ -1276,6 +1445,7 @@ def _assemble_runtime(
         targets=cleaned_targets,
         instruction=cleaned_inst,
         callback_ports=callback_ports,
+        host_bindings=host_bindings,
     )
     loop_kwargs: dict[str, Any] = {}
     if args.max_context_tokens is not None:
@@ -1317,9 +1487,14 @@ def _assemble_runtime(
             if callback_ports
             else ""
         )
+        hosts_suffix = (
+            f" hosts={format_host_bindings_inline(host_bindings)}"
+            if host_bindings
+            else ""
+        )
         print(
             f"[execution] mode=protected boundary={runtime.boundary.boundary_id} "
-            f"epoch={runtime.boundary.epoch}{cb_suffix}",
+            f"epoch={runtime.boundary.epoch}{cb_suffix}{hosts_suffix}",
             flush=True,
         )
     elif scope is not None:
@@ -1538,6 +1713,7 @@ async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) ->
         )
         _resolve_execution_mode(args)
         callback_ports = _resolve_callback_ports(args)
+        pinned_hosts = _resolve_pinned_hosts(args)
         targets, instruction = _load_targets_and_instruction(args)
     except (ConfigError, ValueError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)
@@ -1561,12 +1737,16 @@ async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) ->
             targets=targets,
             instruction=instruction,
             callback_ports=callback_ports,
+            pinned_hosts=pinned_hosts,
         )
 
     scope: Scope | None = None
     scope_bytes: bytes | None = None
     scope_digest: str | None = None
     scope_source: str | None = None
+    host_bindings: tuple[HostBinding, ...] = ()
+    allow_url_ip_hosts = False
+    host_bindings_source = ""
     if args.scope:
         try:
             # R02 单次读盘绑定:parse/meta/审计/动态段共用同一份字节与其 sha256
@@ -1577,12 +1757,28 @@ async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) ->
             return EXIT_USAGE
     elif args.execution_mode == "protected":
         try:
-            scope, scope_source, scope_bytes, scope_digest = _scope_from_cidr_targets(
-                targets
+            scope, scope_source, scope_bytes, scope_digest = (
+                _scope_from_protected_targets(targets)
             )
         except ConfigError as exc:
             print(f"[错误] {exc}", file=sys.stderr)
             return EXIT_USAGE
+
+    if args.execution_mode == "protected" and scope is not None:
+        try:
+            host_bindings, allow_url_ip_hosts, host_bindings_source = (
+                _confirm_protected_host_bindings(
+                    scope,
+                    pinned_hosts=pinned_hosts,
+                    callback_ports=callback_ports,
+                )
+            )
+        except ConfigError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        except BoundaryError as exc:
+            print(_format_protected_boundary_error(exc), file=sys.stderr)
+            return EXIT_ERROR
 
     try:
         fallback = _resolve_fallback_target(args, backend_factory)
@@ -1636,6 +1832,9 @@ async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) ->
                 instruction=instruction,
                 fallback=fallback,
                 callback_ports=callback_ports,
+                host_bindings=host_bindings,
+                allow_url_ip_hosts=allow_url_ip_hosts,
+                host_bindings_source=host_bindings_source,
             )
         except BoundaryError as exc:
             print(_format_protected_boundary_error(exc), file=sys.stderr)
@@ -1664,6 +1863,7 @@ async def _cmd_run_nl(
     targets: Sequence[str] = (),
     instruction: str = "",
     callback_ports: tuple[int, ...] = (),
+    pinned_hosts: Mapping[str, tuple[Any, ...]] | None = None,
 ) -> int:
     """run --scope-text:NL 一次性编译 → 自动冻结 → 装配(headless 非交互,Q6)。
 
@@ -1719,6 +1919,26 @@ async def _cmd_run_nl(
             print(f"[错误] scope 编译失败: {exc}", file=sys.stderr)
             audit.close()
             return EXIT_USAGE  # W14b-4:编译失败归 2,无进程内重试(Q6)
+        host_bindings: tuple[HostBinding, ...] = ()
+        allow_url_ip_hosts = False
+        host_bindings_source = ""
+        if args.execution_mode == "protected":
+            try:
+                host_bindings, allow_url_ip_hosts, host_bindings_source = (
+                    _confirm_protected_host_bindings(
+                        compilation.scope,
+                        pinned_hosts=pinned_hosts or {},
+                        callback_ports=callback_ports,
+                    )
+                )
+            except ConfigError as exc:
+                print(f"[错误] {exc}", file=sys.stderr)
+                audit.close()
+                return EXIT_USAGE
+            except BoundaryError as exc:
+                print(_format_protected_boundary_error(exc), file=sys.stderr)
+                audit.close()
+                return EXIT_ERROR
         try:
             scope_digest = freeze_scope(
                 engagement, audit, compilation, source="nl", nl_text=args.scope_text
@@ -1760,6 +1980,9 @@ async def _cmd_run_nl(
                 instruction=instruction,
                 fallback=fallback,
                 callback_ports=callback_ports,
+                host_bindings=host_bindings,
+                allow_url_ip_hosts=allow_url_ip_hosts,
+                host_bindings_source=host_bindings_source,
             )
         except BoundaryError as exc:
             print(_format_protected_boundary_error(exc), file=sys.stderr)
@@ -1801,6 +2024,7 @@ async def _cmd_resume(args: argparse.Namespace, backend_factory: BackendFactory)
     try:
         _resolve_execution_mode(args)
         callback_ports = _resolve_callback_ports(args)
+        pinned_hosts = _resolve_pinned_hosts(args)
     except ConfigError as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -1821,6 +2045,25 @@ async def _cmd_resume(args: argparse.Namespace, backend_factory: BackendFactory)
     runtime = _Runtime(engagement=engagement, lock=lock)
     driven = False
     try:
+        host_bindings: tuple[HostBinding, ...] = ()
+        allow_url_ip_hosts = False
+        host_bindings_source = ""
+        if args.execution_mode == "protected" and scope is not None:
+            try:
+                host_bindings, allow_url_ip_hosts, host_bindings_source = (
+                    _confirm_protected_host_bindings(
+                        scope,
+                        pinned_hosts=pinned_hosts,
+                        callback_ports=callback_ports,
+                        prior_record=plan.prior_host_bindings,
+                    )
+                )
+            except ConfigError as exc:
+                print(f"[错误] {exc}", file=sys.stderr)
+                return EXIT_USAGE
+            except BoundaryError as exc:
+                print(_format_protected_boundary_error(exc), file=sys.stderr)
+                return EXIT_ERROR
         try:
             fallback = _resolve_fallback_target(args, backend_factory)
             backend = backend_factory(args)
@@ -1852,6 +2095,9 @@ async def _cmd_resume(args: argparse.Namespace, backend_factory: BackendFactory)
                 instruction=instruction,
                 fallback=fallback,
                 callback_ports=callback_ports,
+                host_bindings=host_bindings,
+                allow_url_ip_hosts=allow_url_ip_hosts,
+                host_bindings_source=host_bindings_source,
             )
         except BoundaryError as exc:
             print(_format_protected_boundary_error(exc), file=sys.stderr)
@@ -2079,6 +2325,7 @@ def _cmd_tui(args: argparse.Namespace) -> int:
         )
         _resolve_execution_mode(args)
         _resolve_callback_ports(args)
+        _resolve_pinned_hosts(args)
         targets, instruction = _load_targets_and_instruction(args)
     except (ConfigError, ValueError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)

@@ -70,6 +70,8 @@ KIND_MODEL_CHANGED = "model_changed"
 KIND_FINDING_VERIFIED = "finding_verified"
 # R30-A: protected 模式操作员显式授权/重绑/撤销受控入站回连端口事件。
 KIND_CALLBACK_PORTS_AUTHORIZED = "callback_ports_authorized"
+# R30-B: protected 模式冻结期精确主机名/URL host → 固定 IP 确认/更新/清空事件。
+KIND_HOST_BINDINGS_CONFIRMED = "host_bindings_confirmed"
 
 KNOWN_KINDS = frozenset(
     {
@@ -90,6 +92,7 @@ KNOWN_KINDS = frozenset(
         KIND_MODEL_CHANGED,
         KIND_FINDING_VERIFIED,
         KIND_CALLBACK_PORTS_AUTHORIZED,
+        KIND_HOST_BINDINGS_CONFIRMED,
     }
 )
 

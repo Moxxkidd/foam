@@ -691,6 +691,7 @@ def format_sidebar_activity_lines(snap: RunViewSnapshot) -> list[tuple[str, str]
     if snap.confirmation is not None and snap.confirmation.active:
         stage_text = {
             "compiling": "编译中",
+            "resolving": "解析主机名中",
             "ready": "待确认",
             "error": "编译错误",
         }.get(snap.confirmation.stage, snap.confirmation.stage or "进行中")
@@ -869,6 +870,7 @@ def format_status_report(
     verification_summary: dict[str, dict[str, int]] | None = None,
     has_run: bool = True,
     callback_ports: Sequence[int] = (),
+    host_bindings: Sequence[Any] = (),
 ) -> str:
     """构造 /status 通知内容:清晰分离执行投影、阶段来源、索引事实与模型表述。"""
     badge, _ = status_bar_badge(snap)
@@ -901,6 +903,22 @@ def format_status_report(
         lines.append(
             f"受控回连端口 TCP {ports_csv}(仅允许当前已冻结 scope CIDR 源地址入站)"
         )
+    if execution_mode == "protected" and host_bindings:
+        parts: list[str] = []
+        for item in host_bindings:
+            if hasattr(item, "hostname") and hasattr(item, "ips"):
+                parts.append(
+                    f"{item.hostname}→{','.join(str(ip) for ip in item.ips)}"
+                )
+            elif isinstance(item, dict) and item.get("hostname"):
+                ips_list = item.get("ips") or ()
+                parts.append(
+                    f"{item['hostname']}→{','.join(str(ip) for ip in ips_list)}"
+                )
+        if parts:
+            lines.append(
+                f"主机绑定 {'; '.join(parts)} (netns /etc/hosts 固化,DNS 漂移不扩权)"
+            )
     if has_run:
         if context_used is not None:
             lines.append(f"context 估算 {context_used}/{context_limit} tokens")

@@ -45,12 +45,7 @@ Foam 之于授权安全测试。
 经过参数级 scope 检查,会话内后续 `session_send` 交互输入不作参数级校验(防含
 引号或数字串口令误杀并守住零明文审计红线),会话内出站仍需 `protected` 网络层
 强制;审计可见不等于授权隔离。默认 `target_only` 模式下命令行与 PTY 均不施加
-参数级越界拦截。`protected` 网络边界仅支持以 root 启动的 Linux 与 CIDR scope,
-不支持 raw socket/AF_PACKET 或入站监听;创建、恢复或换代失败会停止,不静默回退
-legacy。真实 Kali(Kali Rolling 2025.3 / `6.12.38+kali-arm64` / Python 3.13.7)
-受支持安装与前置诊断已在 `main` 完成 R29-B 验收并随 v0.3.0 交付(此前 `v0.2.0`
-tag 保持不动);`scope_guard` 下的 `session_open` 参数级护栏(R31)已在 `main`
-落地(归属 v0.4.0 计划)。本地哈希链也未外部锚定,不能证明未截尾或整体重写。
+参数级越界拦截。`protected` 网络边界仅支持以 root 启动的 Linux,支持 CIDR、经操作员显式确认的精确主机名/URL host 固定 IP 绑定(`--pin-host` 或交互确认,固化至 per-run netns `/etc/hosts` 保留原 `Host` 头,运行期 DNS 漂移不自动扩权;通配域 `*.example.com` 仍严格拒绝)与显式授权的受控源 IP 入站 TCP 回连端口(`--allow-callback-port`,仅 `1024–65535`,仅放行当前授权 CIDR/固定 IP 源地址),仍不支持 raw socket/AF_PACKET(`R30-C` 暂缓);创建、恢复或换代失败会停止,不静默回退 legacy。真实 Kali(Kali Rolling 2025.3 / `6.12.38+kali-arm64` / Python 3.13.7)受支持安装与前置诊断已在 `main` 完成 R29-B 验收并随 v0.3.0 交付(此前 `v0.2.0` tag 保持不动);`scope_guard` 下的 `session_open` 参数级护栏(R31)与 `R30-A/B` 离线代码均已落库 `main`(归属 v0.4.0 计划;其中 `R30-A/B` 真实 Linux/Kali 独立端点正负流量实证目前阻塞,公开标为未验证)。本地哈希链也未外部锚定,不能证明未截尾或整体重写。
 
 ## 法律与边界
 
@@ -92,14 +87,18 @@ foam report engagements/<id> --redact --out report-share.md
 `scope` 硬拦截);显式传入 `--scope`/`--scope-text` 或在 TUI 执行 `/scope <描述>`
 可按需启用参数级护栏(覆盖 `run_command` 与 `session_open` 启动命令,无网络强制,工具继承完整环境)。显式传入
 `--protected` 或 `--execution-mode protected` 启用 Linux 网络隔离边界——当前仅支持
-已以 root 启动 Foam 的 Linux,且 scope/CIDR 目标只能含 CIDR;创建或换代失败会
+已以 root 启动 Foam 的 Linux,接受 CIDR 以及经操作员显式确认固定 IP 的精确主机名/URL host
+(`--pin-host HOST=IP[,IP...]` 或交互 TTY/TUI 确认,非交互终端无 `--pin-host` 时
+fail-closed 拒绝且绝不盲签实时 DNS;通配域 `*.example.com` 严格拒绝;URL 路径/端口仅在
+参数级护栏生效,网络层按 `/32`/`/128` 放行;受控回连端口须显式传 `--allow-callback-port`;
+以上 `R30-A/B` 扩展真 Linux/Kali 独立端点流量实证当前阻塞未验证);创建或换代失败会
 停止执行,绝不自动回退 legacy。protected 的 `/scope` 换代会作废旧 job/PTY 并
-终止其已有连接,成功后才恢复新派发。
+终止其已有连接,同步覆写 netns `/etc/hosts` 并清除双向 conntrack,成功后才恢复新派发。
 
 headless/CI 如需启用代码级 scope 护栏,仍可使用 `--scope` / `--scope-text`
 (每行一条:CIDR / 主机名 / 通配域 / URL——URL 规则按规范化 origin(scheme/host/
 有效端口)匹配,再按路径前缀收窄;畸形 URL 目标与畸形 URL 规则一律拒绝;
-protected 不支持其中的主机名、通配域或 URL):
+protected 拒绝其中的通配域与通配 URL,精确主机名/URL host 须经显式固定 IP 确认):
 
 ```bash
 printf '192.168.56.0/24\n' > my.scope

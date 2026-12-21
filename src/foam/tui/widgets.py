@@ -23,6 +23,7 @@ import json
 import logging
 import time
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -1617,13 +1618,22 @@ class ScopeConfirmCard(Vertical):
 
     BINDINGS = [Binding("escape", "cancel", "取消", show=False)]
 
-    def __init__(self, *, guard_context: str = "") -> None:
+    def __init__(
+        self, *, guard_context: str = "", confirm_only: bool = False
+    ) -> None:
         super().__init__(id="scopecard")
         self._guard_context = guard_context
+        self._confirm_only = confirm_only
         self._ready = False
-        self._compiling = True
+        self._compiling = not confirm_only
+        self._resolving_hosts = False
         self._attempts = 0
         self._compilation: ScopeCompilation | None = None
+        self._static_rules: tuple[str, ...] = ()
+        self._static_source = ""
+        self._static_sha12 = ""
+        self._host_block = ""
+        self._host_error = ""
         self._error = ""
         self._hint = ""
 
@@ -1633,46 +1643,108 @@ class ScopeConfirmCard(Vertical):
         ctx.display = bool(self._guard_context)
         yield ctx
         yield Static("", id="scope-card-body", markup=False)
+        hosts = Static("", id="scope-card-hosts", markup=False)
+        hosts.display = False
+        yield hosts
         yield Static("", id="scope-card-status", markup=False)
         with Horizontal(id="scope-card-buttons"):
-            yield Button("确认冻结", id="scope-confirm", variant="success")
-            yield Button("按修正重编译", id="scope-correct", variant="primary")
+            yield Button(
+                "确认固定 IP 并启动" if self._confirm_only else "确认冻结",
+                id="scope-confirm",
+                variant="success",
+            )
+            correct_btn = Button("按修正重编译", id="scope-correct", variant="primary")
+            correct_btn.display = not self._confirm_only
+            yield correct_btn
             yield Button("取消", id="scope-cancel")
-        yield Input(
+        corr_input = Input(
             placeholder="修正意见(自然语言;只进编译上下文,不进主对话)",
             id="scope-correction",
         )
+        corr_input.display = not self._confirm_only
+        yield corr_input
 
     def on_mount(self) -> None:
         self._ready = True
         self._redraw()
 
-    # ---------- 仪式 worker 驱动的三态 ----------
+    # ---------- 仪式 worker 驱动的状态 ----------
 
     def set_compiling(self) -> None:
         """进入编译中状态(初次与每次重编译前):按钮/修正框禁用。"""
         self._compiling = True
+        self._resolving_hosts = False
+        self._host_block = ""
+        self._host_error = ""
         self._hint = ""
         self._redraw()
 
+    def set_static_scope(
+        self, rules: Sequence[str], *, source: str, sha12: str
+    ) -> None:
+        """confirm_only 模式下设置已冻结/待确认的静态 scope 规则。"""
+        self._static_rules = tuple(rules)
+        self._static_source = source
+        self._static_sha12 = sha12
+        self._compiling = False
+        self._error = ""
+        self._redraw()
+
+    def set_resolving_hosts(
+        self, message: str = "正在宿主机控制面有界解析精确主机名/URL host…"
+    ) -> None:
+        """进入主机名有界解析态:禁用确认按钮直至解析结果回填。"""
+        self._resolving_hosts = True
+        self._host_error = ""
+        self._host_block = message
+        self._redraw()
+
+    def update_host_bindings(self, block: str) -> None:
+        """回填固定 IP 清单与共享主机风险说明(空串则隐藏该区)。"""
+        self._resolving_hosts = False
+        self._host_error = ""
+        self._host_block = block
+        self._redraw()
+
+    def update_host_error(self, message: str) -> None:
+        """主机名解析/校验失败:明确报错并禁用确认按钮。"""
+        self._resolving_hosts = False
+        self._host_error = message
+        self._host_block = ""
+        self._redraw()
+
     def update_compilation(
-        self, compilation: ScopeCompilation, attempts: int
+        self,
+        compilation: ScopeCompilation,
+        attempts: int,
+        *,
+        resolving_hosts: bool = False,
     ) -> None:
         """编译成功:重渲染规则/计数/短哈希并清空修正框。"""
         self._compilation = compilation
         self._attempts = attempts
         self._error = ""
         self._compiling = False
+        self._resolving_hosts = resolving_hosts
+        self._host_error = ""
+        self._host_block = (
+            "正在宿主机控制面有界解析精确主机名/URL host…"
+            if resolving_hosts
+            else ""
+        )
         self._hint = ""
         if self._ready:
             self.query_one("#scope-correction", Input).value = ""
         self._redraw()
 
     def update_error(self, message: str, attempts: int) -> None:
-        """编译失败:错误态上卡(确认禁用),引导修正或取消。"""
+        """编译/规则校验失败:错误态上卡(确认禁用),引导修正或取消。"""
         self._error = message
         self._attempts = attempts
         self._compiling = False
+        self._resolving_hosts = False
+        self._host_block = ""
+        self._host_error = ""
         self._hint = ""
         self._redraw()
 
@@ -1691,6 +1763,7 @@ class ScopeConfirmCard(Vertical):
         ctx_widget.update(self._guard_context)
         ctx_widget.display = bool(self._guard_context)
         body = self.query_one("#scope-card-body", Static)
+        hosts_widget = self.query_one("#scope-card-hosts", Static)
         status = self.query_one("#scope-card-status", Static)
         body.set_class(False, "scope-empty", "scope-error")
         if self._compiling:
@@ -1699,15 +1772,35 @@ class ScopeConfirmCard(Vertical):
                 body.update("(等待编译结果…)")
             status.update(f"编译中…(第 {self._attempts + 1} 次编译)")
         elif self._error:
-            title.update("scope 编译失败——请填修正意见重编译,或取消")
+            title.update("scope 编译/校验失败——请填修正意见重编译,或取消")
             body.set_class(True, "scope-error")
             body.update(self._error)
             status.update(f"第 {self._attempts} 次编译失败;修正意见只进编译上下文")
+        elif self._confirm_only and self._compilation is None:
+            title.update(
+                "protected 固定 IP 边界确认——解析主机名中…"
+                if self._resolving_hosts
+                else "确认 protected 固定 IP 边界"
+            )
+            if self._static_rules:
+                body.update("\n".join(self._static_rules))
+            else:
+                body.set_class(True, "scope-empty")
+                body.update("(空——任何网络目标都会被拒)")
+            status.update(
+                f"来源:{self._static_source} · 共 {len(self._static_rules)} 条"
+                f" · sha256:{self._static_sha12}"
+                + (f"\n⚠ {self._hint}" if self._hint else "")
+            )
         else:
             compilation = self._compilation
             if compilation is None:
                 return  # 三态之一必有产物;防御兜底(初始必为编译中态)
-            title.update(f"确认授权 scope(第 {self._attempts} 次编译结果)")
+            title.update(
+                f"确认授权 scope(第 {self._attempts} 次编译结果——解析主机名中…)"
+                if self._resolving_hosts
+                else f"确认授权 scope(第 {self._attempts} 次编译结果)"
+            )
             if compilation.rules:
                 body.update("\n".join(compilation.rules))
             else:
@@ -1719,23 +1812,44 @@ class ScopeConfirmCard(Vertical):
                 f" · canonical sha256:{self._sha12(compilation)}"
                 + (f"\n⚠ {self._hint}" if self._hint else "")
             )
+        if self._host_error:
+            hosts_widget.set_class(True, "hosts-error")
+            hosts_widget.update(f"✗ {self._host_error}")
+            hosts_widget.display = True
+        elif self._host_block:
+            hosts_widget.set_class(False, "hosts-error")
+            hosts_widget.update(self._host_block)
+            hosts_widget.display = True
+        else:
+            hosts_widget.set_class(False, "hosts-error")
+            hosts_widget.update("")
+            hosts_widget.display = False
+
+        has_target = (self._compilation is not None) or self._confirm_only
+        busy = self._compiling or self._resolving_hosts
         confirm = self.query_one("#scope-confirm", Button)
         confirm.disabled = (
-            self._compiling or self._compilation is None or bool(self._error)
+            busy or (not has_target) or bool(self._error) or bool(self._host_error)
         )
-        self.query_one("#scope-correct", Button).disabled = self._compiling
-        self.query_one("#scope-cancel", Button).disabled = self._compiling
-        self.query_one("#scope-correction", Input).disabled = self._compiling
+        self.query_one("#scope-correct", Button).disabled = busy or self._confirm_only
+        self.query_one("#scope-cancel", Button).disabled = busy
+        self.query_one("#scope-correction", Input).disabled = busy or self._confirm_only
 
     def _post_action(self, action: str, correction: str = "") -> None:
-        if self._compiling:
-            return  # 编译中按钮虽禁用,快捷键/消息路径同样拦一道
-        if action == "confirm" and (self._compilation is None or self._error):
+        if self._compiling or self._resolving_hosts:
+            return  # 编译/解析中按钮虽禁用,快捷键/消息路径同样拦一道
+        has_target = (self._compilation is not None) or self._confirm_only
+        if action == "confirm" and (
+            (not has_target) or self._error or self._host_error
+        ):
             return  # 无合法产物可确认
-        if action == "correct" and not correction.strip():
-            self._hint = "先填修正意见再点「按修正重编译」"
-            self._redraw()
-            return
+        if action == "correct":
+            if self._confirm_only:
+                return
+            if not correction.strip():
+                self._hint = "先填修正意见再点「按修正重编译」"
+                self._redraw()
+                return
         self.post_message(ScopeCardAction(action, correction.strip()))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

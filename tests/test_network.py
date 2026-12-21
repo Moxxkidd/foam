@@ -1246,3 +1246,342 @@ def test_r30a_helper_create_port_conflict_fails_closed_with_clean_cleanup(
     assert not any(argv[:2] == ["ip", "netns"] for argv in runner.calls)
     assert not any(argv[:1] == ["nft"] for argv in runner.calls)
     assert (helper.state_dir / network_helper._CLEANED_MANIFEST).exists()
+
+
+# ------------------------------------------- R30-B frozen hostname bindings
+
+
+def test_r30b_bounded_dns_resolution_dedup_timeout_and_limits():
+    import socket
+    import threading
+    import time
+
+    from foam.guard.host_binding import (
+        parse_pin_hosts,
+        resolve_hostname_bounded,
+        resolve_scope_host_bindings,
+    )
+
+    # 1) Deterministic dedup & v4-before-v6 sorting
+    def fake_lookup(host: str):
+        assert host == "app.example.com"
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::20", 0, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.2", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::2", 0, 0, 0)),
+        ]
+
+    ips = resolve_hostname_bounded("app.example.com", lookup_fn=fake_lookup)
+    assert [str(ip) for ip in ips] == [
+        "192.0.2.2",
+        "192.0.2.10",
+        "2001:db8::2",
+        "2001:db8::20",
+    ]
+
+    # 2) Hung DNS lookup times out quickly without blocking caller
+    blocker = threading.Event()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(BoundaryError, match="超时"):
+            resolve_hostname_bounded(
+                "slow.example.com",
+                timeout=0.1,
+                lookup_fn=lambda _h: (blocker.wait(5.0), [])[1],
+            )
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        blocker.set()
+
+    # 3) >8 unique IPs fails closed (never silently truncates CDN pool)
+    too_many = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"192.0.2.{i}", 0))
+        for i in range(1, 10)
+    ]
+    with pytest.raises(BoundaryError, match="上限"):
+        resolve_hostname_bounded("cdn.example.com", lookup_fn=lambda _h: too_many)
+
+    # 4) Empty / NXDOMAIN fails closed
+    with pytest.raises(BoundaryError):
+        resolve_hostname_bounded("nx.example.com", lookup_fn=lambda _h: [])
+
+    # 5) Forbidden IPs rejected (loopback, link-local, unspecified, multicast, mapped)
+    import ipaddress
+
+    for bad_ip in (
+        "127.0.0.1",
+        "::1",
+        str(ipaddress.IPv4Address(0)),
+        "::",
+        "169.254.169.254",
+        "fe80::1",
+        "224.0.0.1",
+        "ff02::1",
+        "::ffff:192.0.2.1",
+    ):
+        with pytest.raises(BoundaryError):
+            resolve_hostname_bounded(
+                "bad.example.com",
+                lookup_fn=lambda _h, _ip=bad_ip: [
+                    (
+                        socket.AF_INET6 if ":" in _ip else socket.AF_INET,
+                        socket.SOCK_STREAM,
+                        6,
+                        "",
+                        (_ip, 0, 0, 0) if ":" in _ip else (_ip, 0),
+                    )
+                ],
+            )
+        with pytest.raises((ValueError, BoundaryError)):
+            parse_pin_hosts([f"bad.example.com={bad_ip}"])
+
+    # 6) localhost rejected even as a pinned host
+    with pytest.raises((ValueError, BoundaryError)):
+        parse_pin_hosts(["localhost=192.0.2.1"])
+
+    # 7) Extra out-of-scope --pin-host rejected
+    with pytest.raises(BoundaryError, match="不在当前 scope"):
+        resolve_scope_host_bindings(
+            parse_scope("app.example.com\n"),
+            pinned_hosts=parse_pin_hosts(["other.example.com=192.0.2.9"]),
+            lookup_fn=fake_lookup,
+        )
+
+
+def test_r30b_wildcard_and_wildcard_url_strictly_rejected():
+    from foam.guard.host_binding import extract_scope_hosts, parse_pin_hosts
+
+    for scope_text in (
+        "*.example.com\n",
+        "192.0.2.0/24\n*.example.com\n",
+        "http://*.example.com:8080/api\n",
+        "app.example.com\n*.sub.example.com\n",
+    ):
+        with pytest.raises(BoundaryError, match="通配"):
+            extract_scope_hosts(parse_scope(scope_text))
+        with pytest.raises(BoundaryError):
+            NetworkPolicy.from_scope(parse_scope(scope_text))
+
+    for bad_pin in (
+        "*.example.com=192.0.2.1",
+        "app.example.com=",
+        "=192.0.2.1",
+        "app.example.com=not-an-ip",
+        "app.example.com=192.0.2.1/24",
+        "app.example.com=fe80::1%eth0",
+        "bad host=192.0.2.1",
+    ):
+        with pytest.raises((ValueError, BoundaryError)):
+            parse_pin_hosts([bad_pin])
+
+
+def test_r30b_policy_helper_protocol_and_netns_hosts_rendering():
+    import ipaddress
+
+    from foam.guard.host_binding import HostBinding
+
+    scope = parse_scope(
+        "192.0.2.0/24\napp.example.com\nhttp://api.example.com:8080/v1/\n"
+    )
+    # Parameter-level Scope.cidrs MUST NOT be mutated by R30-B
+    assert [str(c) for c in scope.cidrs] == ["192.0.2.0/24"]
+
+    # Without confirmed bindings -> still fail-closed
+    with pytest.raises(BoundaryError, match="仅支持 CIDR"):
+        NetworkPolicy.from_scope(scope)
+
+    bindings = (
+        HostBinding(
+            hostname="api.example.com",
+            ips=(ipaddress.IPv6Address("2001:db8::11"),),
+            source="dns_confirmed",
+            resolved_at="2026-12-21T02:00:00+00:00",
+        ),
+        HostBinding(
+            hostname="app.example.com",
+            ips=(ipaddress.IPv4Address("198.51.100.10"),),
+            source="cli_pin",
+            resolved_at="2026-12-21T02:00:00+00:00",
+        ),
+    )
+    policy = NetworkPolicy.from_scope(
+        scope,
+        digest="sha256:r30b",
+        callback_ports=(4444,),
+        host_bindings=bindings,
+    )
+    assert [str(c) for c in policy.cidrs] == [
+        "192.0.2.0/24",
+        "2001:db8::11/128",
+        "198.51.100.10/32",
+    ]
+    payload = policy.as_payload()
+    assert payload["hosts"] == [
+        {"hostname": "api.example.com", "ips": ["2001:db8::11"]},
+        {"hostname": "app.example.com", "ips": ["198.51.100.10"]},
+    ]
+    decoded = network_helper.decode_request(
+        json.dumps({"op": "create", "policy": payload}, separators=(",", ":")).encode()
+    )
+    assert decoded["policy"]["hosts"] == payload["hosts"]
+
+    # Helper protocol rejects malformed/uncovered/injection hosts
+    for bad_hosts in (
+        [{"hostname": "app.example.com", "ips": ["203.0.113.99"]}],  # not in cidrs
+        [{"hostname": "*.example.com", "ips": ["198.51.100.10"]}],
+        [{"hostname": "app.example.com\n127.0.0.1 evil", "ips": ["198.51.100.10"]}],
+        [{"hostname": "app.example.com", "ips": []}],
+        [{"hostname": "localhost", "ips": ["198.51.100.10"]}],
+        [
+            {"hostname": "z.example.com", "ips": ["198.51.100.10"]},
+            {"hostname": "a.example.com", "ips": ["198.51.100.10"]},
+        ],  # unsorted
+    ):
+        with pytest.raises(network_helper.ProtocolError):
+            network_helper.decode_request(
+                json.dumps(
+                    {
+                        "op": "create",
+                        "policy": {
+                            "cidrs": ["198.51.100.10/32"],
+                            "dns": None,
+                            "digest": "d",
+                            "hosts": bad_hosts,
+                        },
+                    }
+                ).encode()
+            )
+
+    # render_netns_hosts includes loopback + sorted bindings; empty = loopback only
+    hosts_text = network_helper.render_netns_hosts(
+        network_helper._Policy.from_payload(decoded["policy"])
+    )
+    assert "127.0.0.1 localhost" in hosts_text
+    assert "::1 localhost ip6-localhost ip6-loopback" in hosts_text
+    assert "2001:db8::11 api.example.com" in hosts_text
+    assert "198.51.100.10 app.example.com" in hosts_text
+
+    empty_hosts_text = network_helper.render_netns_hosts(
+        network_helper._Policy.from_payload(
+            {"cidrs": [], "dns": None, "digest": "", "callback_ports": [], "hosts": []}
+        )
+    )
+    assert "127.0.0.1 localhost" in empty_hosts_text
+    assert "app.example.com" not in empty_hosts_text
+
+    # nft rules bind both outbound and callback_ports to confirmed /32 and /128
+    rules = network_helper.render_nft_rules(
+        policy,
+        table="fnr30b",
+        interface="vr30b",
+        ipv4="10.255.0.2",
+        ipv6="fd11::2",
+    )
+    assert "ip daddr 198.51.100.10/32 meta l4proto { tcp, udp } accept" in rules
+    assert "ip6 daddr 2001:db8::11/128 meta l4proto { tcp, udp } accept" in rules
+    assert (
+        'iifname != "vr30b" iifname != "lo" fib daddr type local '
+        "ip saddr 198.51.100.10/32 tcp dport { 4444 } dnat ip to 10.255.0.2" in rules
+    )
+    assert (
+        'iifname != "vr30b" iifname != "lo" fib daddr type local '
+        "ip6 saddr 2001:db8::11/128 tcp dport { 4444 } dnat ip6 to fd11::2" in rules
+    )
+
+    # IP-literal URL requires explicit allow_url_ip_hosts=True confirmation
+    url_ip_scope = parse_scope("http://198.51.100.5:8080/api/\n")
+    with pytest.raises(BoundaryError, match="仅支持 CIDR"):
+        NetworkPolicy.from_scope(url_ip_scope)
+    url_ip_policy = NetworkPolicy.from_scope(url_ip_scope, allow_url_ip_hosts=True)
+    assert [str(c) for c in url_ip_policy.cidrs] == ["198.51.100.5/32"]
+
+
+def test_r30b_helper_veth_collision_and_hosts_write_cleanup_and_recover(
+    tmp_path, monkeypatch
+):
+    netns_root = tmp_path / "etc_netns"
+    monkeypatch.setattr(network_helper, "_NETNS_ETC_ROOT", netns_root)
+
+    helper = make_helper(tmp_path)
+    veth_ip = helper.config.host_ipv4
+    pol_collide = network_helper._Policy.from_payload(
+        {
+            "cidrs": [f"{veth_ip}/32"],
+            "dns": None,
+            "digest": "d",
+            "callback_ports": [],
+            "hosts": [{"hostname": "gw.example.com", "ips": [veth_ip]}],
+        }
+    )
+    with pytest.raises(BoundaryError, match="veth"):
+        helper._validate_policy_for_boundary(pol_collide)
+
+    # Write resolver + hosts -> 0644, no .tmp files inside /etc/netns/<netns>
+    pol_ok = network_helper._Policy.from_payload(
+        {
+            "cidrs": ["198.51.100.10/32"],
+            "dns": None,
+            "digest": "d1",
+            "callback_ports": [],
+            "hosts": [{"hostname": "app.example.com", "ips": ["198.51.100.10"]}],
+        }
+    )
+    helper._write_resolver(pol_ok)
+    ns_dir = netns_root / helper.config.netns
+    entries = sorted(p.name for p in ns_dir.iterdir())
+    assert entries == ["hosts", "resolv.conf"]
+    assert (ns_dir / "hosts").stat().st_mode & 0o777 == 0o644
+    assert "198.51.100.10 app.example.com" in (ns_dir / "hosts").read_text(
+        encoding="utf-8"
+    )
+
+    # Hot-narrow to empty rewrites hosts to loopback-only (never falls back to host)
+    pol_empty = network_helper._Policy.from_payload(
+        {"cidrs": [], "dns": None, "digest": "d2", "callback_ports": [], "hosts": []}
+    )
+    helper._write_resolver(pol_empty)
+    narrowed_hosts = (ns_dir / "hosts").read_text(encoding="utf-8")
+    assert "127.0.0.1 localhost" in narrowed_hosts
+    assert "app.example.com" not in narrowed_hosts
+
+    # Cleanup removes both resolv.conf, hosts, and directory cleanly
+    result = helper.cleanup()
+    assert result["cleanup_status"] == "clean", result
+    assert not ns_dir.exists()
+
+    # Recover mode also removes leftover hosts + resolv.conf + directory
+    ns_dir.mkdir(parents=True, mode=0o700)
+    (ns_dir / "resolv.conf").write_text("options ndots:0\n", encoding="utf-8")
+    (ns_dir / "hosts").write_text("198.51.100.10 app.example.com\n", encoding="utf-8")
+    rec_state = tmp_path / "rec_state" / "fb0123456789ab"
+    rec_work = tmp_path / "rec_work" / "fb0123456789ab"
+    rec_state.mkdir(parents=True)
+    rec_work.mkdir(parents=True)
+    network_helper.write_manifest(rec_state / "manifest.json", manifest_data())
+    orig_read = network_helper.read_manifest
+    monkeypatch.setattr(
+        network_helper,
+        "read_manifest",
+        lambda path, *, expected_boundary_id, owner_uid=0: orig_read(
+            path, expected_boundary_id=expected_boundary_id, owner_uid=os.getuid()
+        ),
+    )
+    class _RecoverAbsentRunner(AbsentRunner):
+        def run(self, argv, **kwargs):
+            if argv == ["ip", "netns", "list"]:
+                self.calls.append(argv)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return super().run(argv, **kwargs)
+
+    rec_helper = network_helper.BoundaryHelper(
+        "fb0123456789ab",
+        rec_state,
+        rec_work,
+        runner=_RecoverAbsentRunner(),
+        recover=True,
+    )
+    rec_res = rec_helper.cleanup()
+    assert rec_res["cleanup_status"] == "clean", rec_res
+    assert not ns_dir.exists()

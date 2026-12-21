@@ -35,6 +35,12 @@ MIN_CALLBACK_PORT = 1024
 MAX_CALLBACK_PORT = 65535
 MAX_CALLBACK_PORTS = 16
 CALLBACK_PROTOCOL = "tcp"
+# R30-B: 冻结期精确主机名→固定 IP 绑定硬边界（防 DNS 放大与注入）。
+MAX_BOUND_HOSTS = 32
+MAX_IPS_PER_HOST = 8
+MAX_TOTAL_BOUND_IPS = 64
+_NETNS_ETC_ROOT = Path("/etc/netns")
+_BOUND_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _PORT_TOKEN_RE = re.compile(r"^[1-9][0-9]{0,4}$")
 _PROC_TCP_PATHS = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
 # 锁定 root exec/UID 切换的兼容语义；root 子进程也只能获得最小 bounding set。
@@ -244,9 +250,148 @@ def find_listening_tcp_ports(
     return frozenset(listening)
 
 
+def is_valid_bound_hostname(host: Any) -> bool:
+    """校验可安全写入 /etc/hosts 的规范化 ASCII 精确主机名（严禁通配符/localhost）。"""
+    if not isinstance(host, str) or not host or len(host) > 253:
+        return False
+    if host != host.lower() or host.startswith(".") or host.endswith("."):
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    if all(ch.isdigit() or ch == "." for ch in host):
+        return False
+    return all(_BOUND_HOST_LABEL_RE.fullmatch(label) for label in host.split("."))
+
+
+def ip_sort_key(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> tuple[int, int]:
+    """确定性 IP 排序键：IPv4 升序在前，IPv6 升序在后。"""
+    return (addr.version, int(addr))
+
+
+def validate_bound_ip(
+    raw_ip: Any,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """校验并规范化绑定 IP；拒绝未指定、回环、组播、链路本地、带 zone 与 v4-mapped。"""
+    if isinstance(raw_ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        addr: ipaddress.IPv4Address | ipaddress.IPv6Address = raw_ip
+    elif isinstance(raw_ip, str):
+        if not raw_ip or raw_ip != raw_ip.strip() or "%" in raw_ip:
+            raise BoundaryError(f"非法绑定 IP {raw_ip!r}: 含空白或 zone 后缀")
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise BoundaryError(f"非法绑定 IP {raw_ip!r}: {exc}") from exc
+    else:
+        raise BoundaryError(f"非法绑定 IP {raw_ip!r}: 必须是 IP 地址")
+    if addr.is_unspecified:
+        raise BoundaryError(f"拒绝绑定未指定地址 {addr}")
+    if addr.is_loopback:
+        raise BoundaryError(
+            f"拒绝绑定回环地址 {addr}（protected 工具 netns 不可达宿主回环）"
+        )
+    if addr.is_multicast:
+        raise BoundaryError(f"拒绝绑定组播地址 {addr}")
+    if addr.is_link_local:
+        raise BoundaryError(f"拒绝绑定链路本地地址 {addr}（防元数据/不可跨网段地址）")
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        raise BoundaryError(f"拒绝绑定 IPv4-mapped IPv6 地址 {addr}")
+    return addr
+
+
+def normalize_host_entries(
+    entries: Any, *, require_canonical: bool = False
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """校验并规范化主机名→IP 列表；helper 协议要求已排序去重且字段严格。"""
+    if entries is None:
+        return ()
+    if not isinstance(entries, list) or len(entries) > MAX_BOUND_HOSTS:
+        err_cls = ProtocolError if require_canonical else BoundaryError
+        raise err_cls(f"hosts 必须是长度 <={MAX_BOUND_HOSTS} 的数组")
+    err_cls = ProtocolError if require_canonical else BoundaryError
+    result: list[tuple[str, tuple[str, ...]]] = []
+    seen_hosts: set[str] = set()
+    prev_host = ""
+    total_ips = 0
+    for item in entries:
+        if not isinstance(item, dict) or set(item) != {"hostname", "ips"}:
+            raise err_cls("hosts 条目必须仅包含 hostname 与 ips")
+        raw_host = item["hostname"]
+        if not isinstance(raw_host, str):
+            raise err_cls("hosts.hostname 必须是字符串")
+        host = raw_host if require_canonical else raw_host.strip().lower().rstrip(".")
+        if not is_valid_bound_hostname(host):
+            raise err_cls(f"非法绑定主机名 {raw_host!r}")
+        if require_canonical and host <= prev_host:
+            raise ProtocolError("hosts 必须按 hostname 严格升序且无重复")
+        if host in seen_hosts:
+            raise err_cls(f"重复的绑定主机名 {host!r}")
+        seen_hosts.add(host)
+        prev_host = host
+
+        raw_ips = item["ips"]
+        if (
+            not isinstance(raw_ips, list)
+            or not raw_ips
+            or len(raw_ips) > MAX_IPS_PER_HOST
+        ):
+            raise err_cls(
+                f"主机 {host!r} 的 ips 必须包含 1-{MAX_IPS_PER_HOST} 个 IP 地址"
+            )
+        parsed_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+        seen_ips: set[str] = set()
+        prev_key: tuple[int, int] | None = None
+        for raw_ip in raw_ips:
+            if not isinstance(raw_ip, str):
+                raise err_cls("hosts.ips 元素必须是字符串")
+            try:
+                addr = validate_bound_ip(raw_ip)
+            except BoundaryError as exc:
+                raise err_cls(str(exc)) from exc
+            ip_str = str(addr)
+            if require_canonical:
+                if ip_str != raw_ip:
+                    raise ProtocolError(f"hosts IP {raw_ip!r} 非规范形态")
+                key = ip_sort_key(addr)
+                if prev_key is not None and key <= prev_key:
+                    raise ProtocolError("hosts.ips 必须严格升序去重")
+                prev_key = key
+            if ip_str in seen_ips:
+                raise err_cls(f"主机 {host!r} 包含重复 IP {ip_str}")
+            seen_ips.add(ip_str)
+            parsed_ips.append(addr)
+        total_ips += len(parsed_ips)
+        if total_ips > MAX_TOTAL_BOUND_IPS:
+            raise err_cls(f"绑定固定 IP 总数超过单次 run 上限 {MAX_TOTAL_BOUND_IPS}")
+        if not require_canonical:
+            parsed_ips.sort(key=ip_sort_key)
+        result.append((host, tuple(str(addr) for addr in parsed_ips)))
+    if not require_canonical:
+        result.sort(key=lambda pair: pair[0])
+    return tuple(result)
+
+
+def render_netns_hosts(policy: Any) -> str:
+    """生成 per-run netns /etc/hosts 隔离文件内容（始终阻断宿主机 /etc/hosts）。"""
+    lines = [
+        "# Managed by Foam protected boundary (read-only for tools)",
+        "127.0.0.1 localhost",
+        "::1 localhost ip6-localhost ip6-loopback",
+    ]
+    raw_hosts = getattr(policy, "hosts", ()) or ()
+    for hostname, ips in raw_hosts:
+        if not is_valid_bound_hostname(hostname):
+            raise BoundaryError(f"非法 netns hosts 主机名 {hostname!r}")
+        for ip_str in ips:
+            addr = validate_bound_ip(ip_str)
+            lines.append(f"{addr} {hostname}")
+    return "\n".join(lines) + "\n"
+
+
 def _validate_policy(value: Any) -> dict[str, Any]:
     required = {"cidrs", "dns", "digest"}
-    allowed = required | {"callback_ports"}
+    allowed = required | {"callback_ports", "hosts"}
     if (
         not isinstance(value, dict)
         or not required.issubset(value)
@@ -257,11 +402,14 @@ def _validate_policy(value: Any) -> dict[str, Any]:
     if not isinstance(cidrs, list) or len(cidrs) > 4096:
         raise ProtocolError("policy.cidrs 必须是有界数组")
     normalized = []
+    parsed_cidrs = []
     for cidr in cidrs:
         if not isinstance(cidr, str):
             raise ProtocolError("CIDR 必须是字符串")
         try:
-            normalized.append(str(ipaddress.ip_network(cidr, strict=False)))
+            net = ipaddress.ip_network(cidr, strict=False)
+            normalized.append(str(net))
+            parsed_cidrs.append(net)
         except ValueError as exc:
             raise ProtocolError("非法 CIDR") from exc
     dns = value["dns"]
@@ -272,7 +420,7 @@ def _validate_policy(value: Any) -> dict[str, Any]:
             address = ipaddress.ip_address(dns)
         except ValueError as exc:
             raise ProtocolError("非法 DNS 地址") from exc
-        if not any(address in ipaddress.ip_network(cidr) for cidr in normalized):
+        if not any(address in net for net in parsed_cidrs):
             raise ProtocolError("DNS 不在授权 CIDR 内")
         dns = str(address)
     if not isinstance(value["digest"], str) or len(value["digest"]) > 1024:
@@ -282,11 +430,20 @@ def _validate_policy(value: Any) -> dict[str, Any]:
             value.get("callback_ports", []), require_canonical=True
         )
     )
+    hosts = normalize_host_entries(value.get("hosts", []), require_canonical=True)
+    for host, ips in hosts:
+        for ip_str in ips:
+            addr = ipaddress.ip_address(ip_str)
+            if not any(addr in net for net in parsed_cidrs):
+                raise ProtocolError(
+                    f"主机绑定 {host} -> {ip_str} 未被 policy.cidrs 授权覆盖"
+                )
     return {
         "cidrs": normalized,
         "dns": dns,
         "digest": value["digest"],
         "callback_ports": callback_ports,
+        "hosts": [{"hostname": host, "ips": list(ips)} for host, ips in hosts],
     }
 
 
@@ -680,6 +837,7 @@ class _Policy:
     dns: Any
     digest: str
     callback_ports: tuple[int, ...] = ()
+    hosts: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @classmethod
     def from_payload(cls, value: dict[str, Any]) -> _Policy:
@@ -689,6 +847,9 @@ class _Policy:
             digest=value["digest"],
             callback_ports=normalize_callback_ports(
                 value.get("callback_ports", []), require_canonical=True
+            ),
+            hosts=normalize_host_entries(
+                value.get("hosts", []), require_canonical=True
             ),
         )
 
@@ -792,6 +953,7 @@ class BoundaryHelper:
         self._veth_created = False
         self._nft_created = False
         self._resolver_created = False
+        self._hosts_created = False
         self._resolver_dir_created = False
         if not recover:
             self._write_manifest(None)
@@ -1033,13 +1195,46 @@ class BoundaryHelper:
                 "no_new_privs": True,
                 "callback_ports": list(self.policy.callback_ports),
                 "callback_protocol": CALLBACK_PROTOCOL,
+                "bound_hosts": [
+                    {"hostname": host, "ips": list(ips)}
+                    for host, ips in self.policy.hosts
+                ],
             },
         }, [self.generation.pid_namespace_fd, self.generation.mount_namespace_fd]
+
+    def _validate_policy_for_boundary(self, policy: _Policy) -> None:
+        """禁止主机绑定 IP 落入本边界内部 veth 网段，防打穿宿主 veth 网关。"""
+        v4_veth = ipaddress.IPv4Network(f"{self.config.host_ipv4}/30", strict=False)
+        v6_veth = ipaddress.IPv6Network(f"{self.config.host_ipv6}/64", strict=False)
+        for host, ips in policy.hosts:
+            for ip_str in ips:
+                addr = ipaddress.ip_address(ip_str)
+                if (addr.version == 4 and addr in v4_veth) or (
+                    addr.version == 6 and addr in v6_veth
+                ):
+                    raise BoundaryError(
+                        f"主机绑定 {host} -> {ip_str} 命中边界内部 veth 网段，拒绝安装"
+                    )
+
+    @staticmethod
+    def _write_netns_file(path: Path, text: str) -> None:
+        """无临时文件残留写入 /etc/netns/<netns>/ 下配置（防 bind_etc 误挂）。"""
+        encoded = text.encode("utf-8")
+        fd = os.open(
+            path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644
+        )
+        try:
+            os.fchmod(fd, 0o644)
+            os.write(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def create(self, policy_value: dict[str, Any]) -> tuple[dict[str, Any], list[int]]:
         if self.policy is not None:
             raise BoundaryError("boundary 已创建")
         policy = _Policy.from_payload(policy_value)
+        self._validate_policy_for_boundary(policy)
         config = self.config
         try:
             if (
@@ -1176,15 +1371,17 @@ class BoundaryHelper:
             raise
 
     def _write_resolver(self, policy: _Policy) -> None:
-        directory = Path("/etc/netns") / self.config.netns
+        directory = _NETNS_ETC_ROOT / self.config.netns
         resolver = directory / "resolv.conf"
-        if not self._resolver_created:
+        hosts_file = directory / "hosts"
+        if not self._resolver_dir_created:
             directory.mkdir(mode=0o700, parents=True, exist_ok=False)
             self._resolver_dir_created = True
         nameserver = f"nameserver {policy.dns}\n" if policy.dns is not None else ""
-        resolver.write_text(f"{nameserver}options ndots:0\n", encoding="utf-8")
-        resolver.chmod(0o644)
+        self._write_netns_file(resolver, f"{nameserver}options ndots:0\n")
         self._resolver_created = True
+        self._write_netns_file(hosts_file, render_netns_hosts(policy))
+        self._hosts_created = True
 
     def retire(self) -> dict[str, Any]:
         self._stop_generation()
@@ -1196,6 +1393,7 @@ class BoundaryHelper:
         if self.policy is None:
             raise BoundaryError("boundary 尚未创建")
         policy = _Policy.from_payload(policy_value)
+        self._validate_policy_for_boundary(policy)
         added_ports = tuple(
             p for p in policy.callback_ports if p not in self.policy.callback_ports
         )
@@ -1255,6 +1453,7 @@ class BoundaryHelper:
                 self._veth_created = True
                 self._nft_created = True
                 self._resolver_created = True
+                self._hosts_created = True
                 self._resolver_dir_created = True
                 self._recover_generation()
             else:
@@ -1319,21 +1518,32 @@ class BoundaryHelper:
                     remaining.append(f"netns:{self.config.netns}")
             except BoundaryError as exc:
                 errors.append(str(exc))
-        resolver = Path("/etc/netns") / self.config.netns / "resolv.conf"
+        netns_dir = _NETNS_ETC_ROOT / self.config.netns
+        resolver = netns_dir / "resolv.conf"
+        hosts_file = netns_dir / "hosts"
         resolver_removed = not self._resolver_created
+        hosts_removed = not self._hosts_created
         if self._resolver_created:
             try:
                 resolver.unlink(missing_ok=True)
                 resolver_removed = True
             except OSError as exc:
                 errors.append(f"resolver 清理失败: {exc}")
-        if resolver_removed and self._resolver_dir_created:
+        if self._hosts_created:
             try:
-                resolver.parent.rmdir()
+                hosts_file.unlink(missing_ok=True)
+                hosts_removed = True
+            except OSError as exc:
+                errors.append(f"netns hosts 清理失败: {exc}")
+        if resolver_removed and hosts_removed and self._resolver_dir_created:
+            try:
+                netns_dir.rmdir()
             except FileNotFoundError:
                 pass
             except OSError as exc:
                 errors.append(f"resolver 目录清理失败: {exc}")
+        if self._resolver_dir_created and netns_dir.exists():
+            remaining.append(f"netns_etc:{netns_dir}")
         result = {
             "cleanup_status": "clean" if not errors and not remaining else "failed",
             "remaining_resources": remaining,
