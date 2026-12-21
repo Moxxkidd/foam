@@ -1,4 +1,4 @@
-"""v0.1.2/v0.1.3/v0.3.0 发布门槛的跨条目 CLI/TUI 组合验收。
+"""v0.1.2/v0.1.3/v0.3.0/v0.4.0 发布门槛的跨条目 CLI/TUI 组合验收。
 
 只使用 tmp_path、脚本化后端、本机无害命令与 TESTONLY 数据；不访问外部
 模型或目标，也不要求 Docker/sshd/msfconsole。
@@ -857,3 +857,649 @@ async def test_v030_release_journey_scope_guard_confirm_drift_and_resume(
     assert sum(1 for r in records if r["kind"] == "run_started") == 2
     assert sum(1 for r in records if r["kind"] == "run_finished") == 2
     assert verify(root / "audit.jsonl")
+
+
+def _write_v040_fixture_shim(shim_dir: Path, name: str, fixture_name: str) -> Path:
+    """生成打印 tests/fixtures/<fixture_name> 内容的轻量只读可执行桩。"""
+    fixture = Path(__file__).parent / "fixtures" / fixture_name
+    shim = shim_dir / name
+    shim.write_text(f"#!/bin/sh\ncat '{fixture}'\n", encoding="utf-8")
+    shim.chmod(0o755)
+    return shim
+
+
+def _extract_session_id(messages) -> str:
+    """从消息序列末尾提取最近一条 session_open 工具结果中的 session_id。"""
+    for msg in reversed(messages):
+        if msg.role != "tool" or not msg.content:
+            continue
+        try:
+            payload = json.loads(msg.content)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and payload.get("session_id"):
+            return str(payload["session_id"])
+    raise AssertionError("工具结果消息中缺少 session_id")
+
+
+async def test_v040_release_journey_scope_guard_session_open_parse_anchor_workbench(
+    tmp_path, monkeypatch, capsys
+):
+    """v0.4.0 护栏+会话+现代解析+压缩事实锚点+只读工作台跨条目旅程。
+
+    串联覆盖：
+    - R31: scope_guard 下 session_open 越界拒绝（TUI 卡片自展开、单写
+      session_op(outcome="denied") 无 exec_denied 双写、零转录文件）、
+      界内会话放行与 session_send 含引号/越界 IP 口令零拦截零明文入链；
+    - R32-A: 同步 netexec + R06 后台 nuclei 解析入库（unverified、
+      evidence_refs 绑定、summary ≤ 500B、口令掩码）及未注册工具通用路径；
+    - R32-B: 两阶段上下文压缩后，≤ 1536 B 免压缩事实锚点保留同步+后台
+      关键事实且消息流零明文口令泄漏；
+    - R15/R17/R18/R09: 活动 /findings 工作台掩码、/finish 正常收口、重启后
+      TasksScreen -> TaskResultScreen 严格零写入只读查看，以及 status/verify/
+      replay/report --redact 全链闭环。
+    """
+    from foam.agent.loop import FACT_ANCHOR_HEADER, FACT_ANCHOR_MAX_BYTES
+    from foam.guard.audit import KIND_SESSION_OP
+    from foam.guard.scope import parse_scope
+    from foam.tui import default_loop_factory
+    from foam.tui.app import MainScreen
+    from foam.tui.screens.tasks import TaskResultScreen, TasksScreen
+    from foam.tui.widgets import ToolCard
+
+    shim_dir = tmp_path / "v040_shims"
+    shim_dir.mkdir()
+    _write_v040_fixture_shim(shim_dir, "netexec", "netexec.txt")
+    _write_v040_fixture_shim(shim_dir, "nuclei", "nuclei_jsonl.jsonl")
+    ferox = shim_dir / "feroxbuster"
+    ferox.write_text(
+        "#!/bin/sh\necho '200 GET 12l 34w http://192.0.2.10:8080/health'\n",
+        encoding="utf-8",
+    )
+    ferox.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    engagements_dir = tmp_path / "engagements"
+    home_dir = tmp_path / "home"
+    engagements_dir.mkdir()
+    home_dir.mkdir()
+    scope_file = tmp_path / "v040.scope"
+    scope_text = "192.0.2.0/24\n127.0.0.0/8\nlocalhost\nhttp://192.0.2.10:8080/\n"
+    scope_file.write_text(scope_text, encoding="utf-8")
+    scope = parse_scope(scope_text)
+
+    pty_secret = "P@ss'198.51.100.9"
+    pty_cmd = (
+        "python3 -u -c "
+        "\"import sys; line = sys.stdin.readline().strip(); "
+        "print('PTY_GOT_LEN=' + str(len(line)), flush=True)\""
+    )
+    big_pad_cmd = {
+        "command": "python3 -c \"print('Z' * 6000)\"",
+        "output_budget_bytes": 6500,
+    }
+    captured_loop = []
+
+    def _compact_loop_factory(ctx):
+        handle = default_loop_factory(ctx)
+        handle.loop._keep_recent = 2
+        captured_loop.append(handle.loop)
+        return handle
+
+    async def _round2_session_send_and_bg_nuclei(messages):
+        sid = _extract_session_id(messages)
+        return [
+            TextDelta("R2 " + "B" * 600),
+            ToolCall(
+                "tc-r31-send",
+                "session_send",
+                {"session_id": sid, "text": f"{pty_secret}\n", "wait_ms": 1500},
+            ),
+            ToolCall(
+                "tc-r32-bg-nuclei",
+                "run_command",
+                {
+                    "command": "nuclei -u http://192.0.2.10:8080 -jsonl",
+                    "background": True,
+                },
+            ),
+            ToolCall(
+                "tc-r32-ferox",
+                "run_command",
+                {"command": "feroxbuster -u http://192.0.2.10:8080/"},
+            ),
+            Usage(10, 8),
+        ]
+
+    async def _round3_wait_bg_and_pad(_messages):
+        assert captured_loop
+        loop = captured_loop[0]
+        await wait_for(
+            lambda: (
+                loop._index is not None
+                and any(
+                    "cve-2021-41773" in str(r.get("title", "")).lower()
+                    for r in loop._index.query("vulns")["rows"]
+                )
+            )
+        )
+        return [
+            TextDelta("R3 " + "C" * 900),
+            ToolCall("tc-pad-1", "run_command", big_pad_cmd),
+            Usage(10, 8),
+        ]
+
+    backend = ScriptedBackend(
+        [
+            [
+                TextDelta("R1 " + "A" * 600),
+                ToolCall(
+                    "tc-r31-denied",
+                    "session_open",
+                    {"command": "ssh root@198.51.100.9"},
+                ),
+                ToolCall(
+                    "tc-r31-ok",
+                    "session_open",
+                    {"command": pty_cmd},
+                ),
+                ToolCall(
+                    "tc-r32-nxc",
+                    "run_command",
+                    {"command": "netexec smb 192.0.2.20"},
+                ),
+                Usage(10, 8),
+            ],
+            _round2_session_send_and_bg_nuclei,
+            _round3_wait_bg_and_pad,
+            [
+                TextDelta("R4 " + "D" * 900),
+                ToolCall("tc-pad-2", "run_command", big_pad_cmd),
+                Usage(10, 8),
+            ],
+            [TextDelta("v0.4.0 护栏与现代解析锚点旅程完成。"), Usage(6, 4)],
+        ]
+    )
+
+    app = TuiApp(
+        TUIConfig(
+            scope=scope,
+            scope_source=str(scope_file),
+            scope_bytes=scope_text.encode("utf-8"),
+            backend=backend,
+            model_label="k3-v040",
+            engagements_dir=engagements_dir,
+            config_home=home_dir,
+            wait_on_finish=True,
+            show_landing=False,
+            max_context_tokens=4200,
+            loop_factory=_compact_loop_factory,
+        )
+    )
+    async with app.run_test(headless=True, size=(120, 40)) as pilot:
+        main = await enter_main(app, pilot)
+        app.submit_text("TESTONLY v0.4.0 护栏、会话、现代解析与压缩锚点验收")
+        await wait_for(
+            lambda: (
+                app.active_loop is not None
+                and app.active_loop._rounds >= 5
+                and app.active_loop.status == "idle"
+            )
+        )
+        assert app.engagement is not None
+        root = app.engagement.paths.root
+
+        # R31: TUI 拒绝卡片自动展开显示 ⊘ / 护栏拒绝
+        cards = list(main.narrative.query(ToolCard))
+        denied_cards = [
+            c
+            for c in cards
+            if "护栏拒绝" in str(c.query_one(".card-header", Static).render())
+        ]
+        assert len(denied_cards) == 1
+        assert denied_cards[0].expanded is True
+        assert "198.51.100.9" in str(
+            denied_cards[0].query_one(".card-header", Static).render()
+        )
+
+        # R32-B: 第 5 轮发给后端的消息流——旧 netexec 已压缩、免压缩锚点完整且零明文
+        final_sent = backend.calls[-1]
+        nxc_msg = next(
+            m for m in final_sent if m.role == "tool" and m.tool_call_id == "tc-r32-nxc"
+        )
+        assert "[已压缩]" in nxc_msg.content
+        anchor_msgs = [
+            m
+            for m in final_sent
+            if m.role == "system" and m.content.startswith(FACT_ANCHOR_HEADER)
+        ]
+        assert len(anchor_msgs) == 1
+        assert final_sent[2] is anchor_msgs[0]
+        anchor_text = anchor_msgs[0].content
+        assert len(anchor_text.encode("utf-8")) <= FACT_ANCHOR_MAX_BYTES
+        assert "192.0.2.20" in anchor_text
+        assert "445/smb" in anchor_text
+        assert "192.0.2.10" in anchor_text
+        assert "cve-2021-41773" in anchor_text
+        assert r"corp.example.com\admin" in anchor_text
+        full_wire = "\n".join(m.content for m in final_sent)
+        for secret in (
+            "TESTONLY-AdminPass!",
+            "TESTONLY-WebPass2",
+            "TESTONLY-SshPass",
+            pty_secret,
+        ):
+            assert secret not in anchor_text
+            assert secret not in full_wire
+
+        # R17: 活动工作台核对解析入库（均 unverified）与凭证掩码
+        app.submit_text("/findings")
+        await wait_for(
+            lambda: (
+                isinstance(app.screen, TaskResultScreen)
+                and app.screen.mounted_event.is_set()
+            )
+        )
+        await pilot.press("2")
+        await wait_for(
+            lambda: mask_secret("TESTONLY-AdminPass!")
+            in str(app.screen.query_one("#finding-detail", Static).render())
+        )
+        cred_detail = str(app.screen.query_one("#finding-detail", Static).render())
+        assert "TESTONLY-AdminPass!" not in cred_detail
+        await pilot.press("escape")
+        await wait_for(lambda: isinstance(app.screen, MainScreen))
+
+        # R18: /finish 优雅收尾
+        app.submit_text("/finish v0.4.0 护栏与解析锚点收口")
+        await wait_for(
+            lambda: (
+                app._final_result is not None
+                and app._runtime is not None
+                and app._runtime.close_result is not None
+            )
+        )
+        assert app._final_result.status == "finished"
+        assert app._exit_code() == 0
+        await app.action_quit()
+
+    # R15/R17: 重启进入严格只读 TasksScreen -> TaskResultScreen，零磁盘写入、零 LLM
+    before = _tree_snapshot(root)
+    ro_app = TuiApp(
+        TUIConfig(
+            scope=None,
+            scope_source="",
+            backend=_ForbidLLMBackend(forbid_chat=True, forbid_probe=True),
+            model_label="k3-v040",
+            engagements_dir=engagements_dir,
+            config_home=home_dir,
+            wait_on_finish=False,
+            initial_screen="tasks",
+        )
+    )
+    async with ro_app.run_test(headless=True, size=(120, 40)) as pilot:
+        await wait_for(
+            lambda: (
+                isinstance(ro_app.screen, TasksScreen)
+                and ro_app.screen.mounted_event.is_set()
+            )
+        )
+        lv = ro_app.screen.query_one("#tasks-list", ListView)
+        lv.index = next(
+            i for i, e in enumerate(ro_app.screen.entries) if e.root == root
+        )
+        await pilot.pause(0.05)
+        await pilot.click("#btn-task-readonly")
+        await wait_for(
+            lambda: (
+                isinstance(ro_app.screen, TaskResultScreen)
+                and ro_app.screen.mounted_event.is_set()
+            )
+        )
+        vulns_ro = query_findings_ro(root, category="vulns")
+        assert vulns_ro.total >= 2
+        assert all(item.verification_status == "unverified" for item in vulns_ro.items)
+        await pilot.press("2")
+        await wait_for(
+            lambda: mask_secret("TESTONLY-AdminPass!")
+            in str(ro_app.screen.query_one("#finding-detail", Static).render())
+        )
+        await pilot.press("escape")
+        await wait_for(lambda: isinstance(ro_app.screen, TasksScreen))
+        await ro_app.action_quit()
+    assert _tree_snapshot(root) == before
+
+    # 审计链、R31 单写、零明文、R32 parse_fallback/job_exit/compression 与 CLI 闭环
+    raw_audit = (root / "audit.jsonl").read_text(encoding="utf-8")
+    assert pty_secret not in raw_audit
+    assert verify(root / "audit.jsonl")
+    records = read_records(root / "audit.jsonl")
+    denied_sessions = [
+        r
+        for r in records
+        if r["kind"] == KIND_SESSION_OP
+        and r["payload"].get("op") == "session_open"
+        and r["payload"].get("outcome") == "denied"
+    ]
+    assert len(denied_sessions) == 1
+    assert "198.51.100.9" in denied_sessions[0]["payload"]["violations"]
+    assert not any(r["kind"] == KIND_EXEC_DENIED for r in records)
+    assert any(r["kind"] == "job_exit" for r in records)
+    assert any(
+        r["kind"] == "context_compressed"
+        and r["payload"].get("fact_anchor_bytes", 0) > 0
+        for r in records
+    )
+    assert not any(r["kind"] == "parse_fallback" for r in records)
+
+    status_data = _status_json(root, capsys)
+    assert status_data["guard_mode"] == "scope_guard"
+    assert status_data["run_state"] == "closed"
+    assert status_data["liveness"] == "gone"
+    _verify_pass(root, capsys)
+
+    capsys.readouterr()
+    rc_replay = cli_main(["replay", str(root)])
+    replay_out = capsys.readouterr().out
+    assert rc_replay == 0
+    assert "护栏拒绝:" in replay_out
+    assert "198.51.100.9" in replay_out
+
+    redacted = _export_report(root, tmp_path / "v040-sg-report.md", capsys, redact=True)
+    assert "session_open denied 1" in redacted
+    assert "TESTONLY-AdminPass!" not in redacted
+    assert mask_secret("TESTONLY-AdminPass!") in redacted
+
+
+def test_v040_release_journey_target_only_fallback_doctor_and_workbench(
+    tmp_path, monkeypatch, capsys
+):
+    """v0.4.0 CLI target_only + --fallback-profile + doctor 分层 + 只读工作台旅程。
+
+    串联覆盖：
+    - R23-A: foam doctor --json 在 fake PATH/dpkg 下准确输出 executable_present/
+      package_only/missing/unknown 与 cache="none"，且零缓存文件写入；
+    - R21-A/C: 顶层 `-n -t` target_only 模式主后端可重试错误耗尽后单次切至预授权
+      `--fallback-profile`（Claude 后端），明示目标端点与上下文外发，记录
+      KIND_MODEL_CHANGED 且 Claude ReasoningDelta 仅哈希入链、零明文泄漏；
+    - R31-AC03: target_only 下 session_open 零护栏介入；
+    - R32-A: ffuf JSON 产物经 parse 自动入库；
+    - R22-C / R17: extract_foam_run_record 提取成败同构脱敏记录，且 TUI
+      TasksScreen -> TaskResultScreen 严格零写入只读浏览落盘发现。
+    """
+    import asyncio
+    import sys
+
+    import foam.agent.toolmap as toolmap
+    from foam.agent.backends.base import (
+        NetworkError,
+        RateLimitError,
+        ReasoningDelta,
+        ServerError,
+    )
+    from foam.agent.loop import AgentLoop
+    from foam.config import put_profile
+    from foam.guard.audit import (
+        KIND_MODEL_CHANGED,
+        KIND_SESSION_OP,
+        KIND_TARGET_DECLARED,
+    )
+    from foam.tui.screens.tasks import TaskResultScreen, TasksScreen
+    from tests.e2e.lab import load_scenarios
+    from tests.e2e.records import extract_foam_run_record
+    from tests.test_cli import _TypedFakeBackend
+
+    # 1) R23-A: doctor --json 分层探测与零缓存文件写入
+    fake_bin = tmp_path / "r23_bin"
+    fake_opt = tmp_path / "r23_opt"
+    fake_bin.mkdir()
+    fake_opt.mkdir()
+    ffuf_bin = _write_v040_fixture_shim(fake_bin, "ffuf", "ffuf_json.json")
+    assert ffuf_bin.is_file()
+    fake_dpkg = fake_bin / "dpkg"
+    fake_dpkg.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stdout.write('ii  nuclei  3.3.0  arm64  nuclei package only\\n')\n",
+        encoding="utf-8",
+    )
+    fake_dpkg.chmod(0o755)
+    orig_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", f"{fake_bin}")
+    monkeypatch.setattr(toolmap, "EXTRA_PROBE_DIRS", (str(fake_opt),))
+    monkeypatch.setenv("FOAM_LLM_API_KEY", "sk-TESTONLY-v040-doctor")
+    monkeypatch.setenv("FOAM_LLM_BASE_URL", "http://127.0.0.1:18080/v1")
+
+    home_before_doctor = _tree_snapshot(tmp_path)
+    capsys.readouterr()
+    rc_doc = cli_main(["doctor", "--json"])
+    doc_out = capsys.readouterr().out
+    assert rc_doc == 0, doc_out
+    doc = json.loads(doc_out)
+    assert doc["schema"] == "foam.doctor/1"
+    inv = next(c for c in doc["checks"] if c["code"] == "tools.inventory")
+    assert inv["status"] == "pass"
+    assert inv["details"]["executable_present"] == 1
+    assert inv["details"]["package_only"] == 1
+    assert inv["details"]["unknown"] == 0
+    assert inv["details"]["cache"] == "none"
+    assert inv["details"]["version_probe"] == "not_probed"
+    assert _tree_snapshot(tmp_path) == home_before_doctor
+
+    # 恢复完整 PATH（保留 fake_bin 在前，使 ffuf 命中 fixture 且 python3/sh 可用）
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{orig_path}")
+
+    # 2) R21-C + target_only + R31 + R32-A CLI headless 旅程
+    monkeypatch.setattr(AgentLoop, "_retry_delay", staticmethod(lambda _a, _e: 0.0))
+    put_profile(
+        tmp_path,
+        "backup-claude",
+        {
+            "backend": "claude",
+            "model": "claude-sonnet-5",
+            "base_url": "https://backup.example.com",
+        },
+    )
+    engagements_dir = tmp_path / "engagements"
+    engagements_dir.mkdir()
+    workdir = engagements_dir / "v040-target-only-fallback"
+
+    primary = _TypedFakeBackend(
+        provider="openai_compat",
+        model="k3",
+        script=[
+            ([Usage(4, 2)], NetworkError("net-1", provider="openai_compat")),
+            (
+                [Usage(4, 2)],
+                RateLimitError("429-2", provider="openai_compat", retry_after=1.0),
+            ),
+            (
+                [Usage(4, 2)],
+                ServerError("503-3", provider="openai_compat", status_code=503),
+            ),
+            (
+                [Usage(4, 2)],
+                ServerError("503-4", provider="openai_compat", status_code=503),
+            ),
+        ],
+    )
+    private_thought = "TESTONLY-CLAUDE-PRIVATE-THOUGHT-NO-PLAINTEXT"
+
+    async def _close_session_and_finish(messages):
+        sid = _extract_session_id(messages)
+        return [
+            ToolCall("tc-to-close", "session_close", {"session_id": sid}),
+            Usage(3, 2),
+        ]
+
+    fallback = _TypedFakeBackend(
+        provider="claude",
+        model="claude-sonnet-5",
+        script=[
+            [
+                ReasoningDelta(private_thought),
+                ToolCall(
+                    "tc-to-ffuf",
+                    "run_command",
+                    {"command": "ffuf -u http://192.0.2.10:8080/FUZZ -of json"},
+                ),
+                ToolCall(
+                    "tc-to-sess",
+                    "session_open",
+                    {"command": "printf '198.51.100.9 target_only_ok\\n'"},
+                ),
+                Usage(6, 4),
+            ],
+            _close_session_and_finish,
+            [TextDelta("target_only 与预授权备用后端任务完成。"), Usage(4, 3)],
+        ],
+    )
+
+    def _factory(ns):
+        if getattr(ns, "is_fallback", False):
+            return fallback
+        return primary
+
+    capsys.readouterr()
+    rc_run = cli_main(
+        [
+            "-n",
+            "-t",
+            "192.0.2.10",
+            "--instruction",
+            "TESTONLY v0.4.0 target_only fallback 旅程",
+            "--fallback-profile",
+            "backup-claude",
+            "--workdir",
+            str(workdir),
+            *LEGACY,
+        ],
+        backend_factory=_factory,
+    )
+    run_out = capsys.readouterr().out
+    assert rc_run == 0
+    assert primary.aclose_calls == 1
+    assert fallback.aclose_calls == 1
+    assert "已预授权备用 profile '@backup-claude'" in run_out
+    assert "即将切换至已预授权 profile '@backup-claude'" in run_out
+    assert "发送当前会话上下文" in run_out
+
+    raw_audit = (workdir / "audit.jsonl").read_text(encoding="utf-8")
+    assert private_thought not in raw_audit
+    assert verify(workdir / "audit.jsonl")
+    records = read_records(workdir / "audit.jsonl")
+    assert any(r["kind"] == KIND_TARGET_DECLARED for r in records)
+    mc_idx = next(i for i, r in enumerate(records) if r["kind"] == KIND_MODEL_CHANGED)
+    assert records[mc_idx]["payload"]["reason"] == "fallback_retry_exhausted"
+    claude_idx = next(
+        i
+        for i, r in enumerate(records)
+        if r["kind"] == "llm_exchange_meta"
+        and r["payload"].get("provider") == "claude"
+    )
+    assert mc_idx < claude_idx
+    assert records[claude_idx]["payload"]["reasoning_sha256"] == (
+        hashlib.sha256(private_thought.encode("utf-8")).hexdigest()
+    )
+    # R31-AC03: target_only 下 session_open 零护栏拦截
+    session_opens = [
+        r["payload"]
+        for r in records
+        if r["kind"] == KIND_SESSION_OP and r["payload"].get("op") == "session_open"
+    ]
+    assert len(session_opens) == 1
+    assert session_opens[0]["outcome"] == "ok"
+    assert not any(
+        r["kind"] == KIND_SESSION_OP and r["payload"].get("outcome") == "denied"
+        for r in records
+    )
+    finished = [r["payload"] for r in records if r["kind"] == "run_finished"]
+    assert len(finished) == 1
+    assert finished[0]["budget"]["measured_total_tokens"] == 46  # 4*6 + 10 + 5 + 7
+
+    status_data = _status_json(workdir, capsys)
+    assert status_data["guard_mode"] == "target_only"
+    assert status_data["run_state"] == "closed"
+    assert status_data["liveness"] == "gone"
+    _verify_pass(workdir, capsys)
+
+    capsys.readouterr()
+    rc_replay = cli_main(["replay", str(workdir)])
+    replay_out = capsys.readouterr().out
+    assert rc_replay == 0
+    assert "[fallback]" in replay_out
+    assert "backup-claude" in replay_out
+
+    # R32-A + R22-C: ffuf 解析入库元信息与独立评测记录提取契约一致
+    exec_metas = [r["payload"] for r in records if r["kind"] == KIND_EXEC_RESULT_META]
+    assert any(
+        m.get("parsed", {}).get("tool") == "ffuf"
+        and m["parsed"]["facts_applied"]["hosts"] >= 1
+        and m["parsed"]["facts_applied"]["ports"] >= 1
+        for m in exec_metas
+    )
+    ffuf_hosts = query_findings_ro(workdir, category="hosts")
+    assert ffuf_hosts.total >= 1
+    assert any(item.host == "192.0.2.10" for item in ffuf_hosts.items)
+    spec = load_scenarios()["modern-multitool"]
+    eval_rec = extract_foam_run_record(
+        workdir,
+        spec,
+        trial_index=1,
+        git_sha="TESTONLY000",
+        backend="openai_compat",
+        model="k3",
+    )
+    assert eval_rec.schema_version == "r22.eval_record.v1"
+    assert eval_rec.guard_mode == "target_only"
+    assert eval_rec.verify_overall == "pass"
+
+    # R15/R17: 严格只读 TUI 工作台浏览 ffuf 解析入库主机/端口，零写盘、零 LLM
+    before = _tree_snapshot(workdir)
+
+    async def _verify_ro_workbench() -> None:
+        ro_app = TuiApp(
+            TUIConfig(
+                scope=None,
+                scope_source="",
+                backend=_ForbidLLMBackend(forbid_chat=True, forbid_probe=True),
+                model_label="k3-v040",
+                engagements_dir=engagements_dir,
+                config_home=tmp_path,
+                wait_on_finish=False,
+                initial_screen="tasks",
+            )
+        )
+        async with ro_app.run_test(headless=True, size=(120, 40)) as pilot:
+            await wait_for(
+                lambda: (
+                    isinstance(ro_app.screen, TasksScreen)
+                    and ro_app.screen.mounted_event.is_set()
+                )
+            )
+            lv = ro_app.screen.query_one("#tasks-list", ListView)
+            lv.index = next(
+                i for i, e in enumerate(ro_app.screen.entries) if e.root == workdir
+            )
+            await pilot.pause(0.05)
+            await pilot.click("#btn-task-readonly")
+            await wait_for(
+                lambda: (
+                    isinstance(ro_app.screen, TaskResultScreen)
+                    and ro_app.screen.mounted_event.is_set()
+                )
+            )
+            await pilot.press("3")
+            await wait_for(
+                lambda: "192.0.2.10"
+                in str(ro_app.screen.query_one("#finding-detail", Static).render())
+            )
+            detail = str(ro_app.screen.query_one("#finding-detail", Static).render())
+            assert "ID: host:1" in detail
+            assert "192.0.2.10" in detail
+            await pilot.press("escape")
+            await wait_for(lambda: isinstance(ro_app.screen, TasksScreen))
+            await ro_app.action_quit()
+
+    asyncio.run(_verify_ro_workbench())
+    assert _tree_snapshot(workdir) == before

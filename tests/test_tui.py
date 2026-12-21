@@ -3452,7 +3452,13 @@ async def test_tui_partial_cleanup_still_releases_lock(tmp_path, monkeypatch):
 
         monkeypatch.setattr(handle.bash, "aclose", fail_close)
         handle.loop.kill("TESTONLY cleanup")
-        await wait_for(lambda: app._final_result is not None)
+        await wait_for(
+            lambda: (
+                app._final_result is not None
+                and app._runtime is not None
+                and app._runtime.close_result is not None
+            )
+        )
         report = app._runtime.close_result
         assert report["cleanup_status"] == "partial"
         assert any("bash 收割异常" in error for error in report["errors"])
@@ -3597,7 +3603,13 @@ async def test_nl_predeclare_releases_then_formal_run_owns_lock(tmp_path):
         acquired.release()
 
         loop.kill("TESTONLY cleanup")
-        await wait_for(lambda: app._final_result is not None)
+        await wait_for(
+            lambda: (
+                app._final_result is not None
+                and app._runtime is not None
+                and app._runtime.close_result is not None
+            )
+        )
         for root in (predeclare_root, run_root):
             acquired = acquire_engagement_lock(root)
             acquired.release()
@@ -3612,7 +3624,13 @@ async def test_tui_run_error_releases_lock(tmp_path):
     async with app.run_test(headless=True, size=(140, 40)) as pilot:
         await enter_main(app, pilot)
         app.submit_text("recon lab")
-        await wait_for(lambda: app._final_result is not None)
+        await wait_for(
+            lambda: (
+                app._final_result is not None
+                and app._runtime is not None
+                and app._runtime.close_result is not None
+            )
+        )
         assert app._final_result.status == "error"
         acquired = acquire_engagement_lock(app.engagement.paths.root)
         acquired.release()
