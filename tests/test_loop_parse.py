@@ -1094,3 +1094,139 @@ async def test_r32_unregistered_tools_unaffected(tmp_path):
         finally:
             if env.index is not None:
                 env.index.close()
+
+
+# ---------------------------------------------------------------------------
+# R32-B:端到端两阶段压缩后,同步与 R06 后台入库事实经免压缩锚点对模型可见
+# ---------------------------------------------------------------------------
+
+
+async def test_r32b_e2e_compressed_sync_and_background_facts_remain_visible(
+    tmp_path, monkeypatch
+):
+    """R32-AC04:旧轮次工具输出被两阶段压缩淘汰后,同步 netexec 与后台 nuclei
+    (R06 JobExitEvent)入库的 hosts/ports/vulns/creds/loot 仍经 ≤1536B 免压缩锚点
+    对模型可见,且发送给后端的完整消息流零 TESTONLY 口令明文泄漏。"""
+    from foam.agent.loop import FACT_ANCHOR_HEADER, FACT_ANCHOR_MAX_BYTES
+
+    shim_dir = tmp_path / "r32b_shims"
+    shim_dir.mkdir()
+    _write_fixture_shim(shim_dir, "netexec", "netexec.txt")
+    _write_fixture_shim(shim_dir, "nuclei", "nuclei_jsonl.jsonl")
+    monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    scope = parse_scope("192.0.2.0/24\nhttp://192.0.2.10:8080/\n")
+    audit_path = tmp_path / "audit.jsonl"
+    audit = AuditLog(audit_path)
+    audit.append(KIND_SCOPE_LOADED, scope_payload(scope, "r32b.scope"))
+    bash = BashTool(tmp_path / "outputs")
+    index = Index(tmp_path / "index.sqlite")
+    index.add_loot("loot/r32b-proof.txt", kind="evidence", note="合成凭证证明")
+
+    big_echo = {
+        "command": "python3 -c \"print('Z' * 3200)\"",
+        "output_budget_bytes": 4000,
+    }
+    script = [
+        # 轮 1:同步 netexec(hosts/ports/creds/vulns 入库)
+        [
+            TextDelta("R1 " + "A" * 600),
+            ToolCall("tc-nxc", "run_command", {"command": "netexec smb 192.0.2.20"}),
+            Usage(10, 10),
+        ],
+        # 轮 2:后台 nuclei(R06 JobExitEvent 异步入库)
+        [
+            TextDelta("R2 " + "B" * 600),
+            ToolCall(
+                "tc-bg-nuclei",
+                "run_command",
+                {
+                    "command": "nuclei -u http://192.0.2.10:8080 -jsonl",
+                    "background": True,
+                },
+            ),
+            Usage(10, 10),
+        ],
+        # 轮 3/4:大输出推高上下文,触发两阶段压缩淘汰轮 1/2 旧消息
+        [
+            TextDelta("R3 " + "C" * 800),
+            ToolCall("tc-pad1", "run_command", big_echo),
+            Usage(10, 10),
+        ],
+        [
+            TextDelta("R4 " + "D" * 800),
+            ToolCall("tc-pad2", "run_command", big_echo),
+            Usage(10, 10),
+        ],
+        FINISH,
+    ]
+    backend = DelayedBackend(script, delay=0.0, bash=bash, wait_jobs=True)
+    registry = ToolRegistry()
+    registry.register_module(TOOL_SCHEMAS, bash.dispatch)
+    loop = AgentLoop(
+        backend=backend,
+        bash=bash,
+        scope=scope,
+        audit=audit,
+        workdir=tmp_path,
+        system_prompt="SYSTEM-PROMPT-COMPACT",
+        registry=registry,
+        index=index,
+        max_context_tokens=2200,
+        keep_recent_messages=2,
+    )
+    try:
+        res = await loop.run("R32-B 长程压缩事实锚定端到端测试")
+        assert res.status == "finished"
+        await _wait_job_exit_tasks(loop)
+
+        records = [
+            json.loads(line)
+            for line in audit_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(r["kind"] == "context_compressed" for r in records)
+        assert any(r["kind"] == "job_exit" for r in records)
+
+        # 检查最后一轮实际发送给 LLM 后端的消息流
+        final_sent = backend.calls[-1]
+        # 轮 1 的 netexec 工具结果确实已被压缩为占位符
+        nxc_tool_msg = next(
+            m for m in final_sent if m.role == "tool" and m.tool_call_id == "tc-nxc"
+        )
+        assert "[已压缩]" in nxc_tool_msg.content
+
+        # 免压缩区存在唯一一条事实锚点 system 消息,与 ENGAGEMENT.md 并列
+        anchor_msgs = [
+            m
+            for m in final_sent
+            if m.role == "system" and m.content.startswith(FACT_ANCHOR_HEADER)
+        ]
+        assert len(anchor_msgs) == 1
+        assert final_sent[0].role == "system"
+        assert final_sent[1].role == "system"
+        assert final_sent[2] is anchor_msgs[0]
+
+        anchor_text = anchor_msgs[0].content
+        assert len(anchor_text.encode("utf-8")) <= FACT_ANCHOR_MAX_BYTES
+        # 同步 netexec 与后台 nuclei 的关键事实及 loot 路径全部保留可见
+        assert "192.0.2.20" in anchor_text
+        assert "445/smb" in anchor_text
+        assert "192.0.2.10" in anchor_text
+        assert "cve-2021-41773" in anchor_text
+        assert r"corp.example.com\admin" in anchor_text
+        assert "loot/r32b-proof.txt" in anchor_text
+
+        # 红线:整条发往模型的消息流与锚点全文均零明文口令泄漏
+        full_wire = "\n".join(m.content for m in final_sent)
+        for secret in (
+            "TESTONLY-AdminPass!",
+            "TESTONLY-WebPass2",
+            "TESTONLY-SshPass",
+            "TESTONLY-WrongPass",
+        ):
+            assert secret not in anchor_text
+            assert secret not in full_wire
+        assert verify(audit_path)
+    finally:
+        index.close()

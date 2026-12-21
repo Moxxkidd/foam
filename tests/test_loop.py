@@ -399,6 +399,197 @@ def test_estimate_tokens_rough():
 
 
 # ---------------------------------------------------------------------------
+# R32-B:长程上下文压缩结构化事实锚定(≤1536 B,零口令明文,无 Index 零副作用)
+# ---------------------------------------------------------------------------
+
+
+def test_r32b_render_fact_anchor_bounded_and_masks_secrets(tmp_path):
+    """R32-AC04:大索引下锚点严格 ≤1536 B、四类均不饿死、空索引返 None、零明文口令。"""
+    from foam.agent.loop import (
+        FACT_ANCHOR_HEADER,
+        FACT_ANCHOR_MAX_BYTES,
+        render_fact_anchor,
+    )
+    from foam.state.index import Index
+
+    assert FACT_ANCHOR_MAX_BYTES == 1536
+    with Index(tmp_path / "index.sqlite") as index:
+        assert render_fact_anchor(index) is None
+
+        for i in range(1, 36):
+            ip = f"192.0.2.{i}"
+            index.upsert_host(ip, f"host{i}.example.com")
+            for port, svc in ((22, "ssh"), (80, "http"), (445, "smb"), (5985, "winrm")):
+                index.upsert_port(ip, port, "tcp", service=svc)
+        for i in range(1, 41):
+            index.add_vuln(
+                f"192.0.2.{(i % 10) + 1}",
+                "nuclei",
+                f"[high] cve-2026-testonly-{i:02d} 超长中文漏洞描述验证截断边界",
+                confidence="high",
+                source="nuclei",
+                evidence_refs=[f"outputs/n{i}.log"],
+            )
+        secrets = []
+        for i in range(1, 21):
+            sec = f"TESTONLY-MegaSecretPass-{i:02d}!"
+            secrets.append(sec)
+            index.add_cred(
+                f"192.0.2.{(i % 5) + 1}",
+                f"corp\\user{i:02d}",
+                sec,
+                source="netexec",
+                evidence_refs=[f"outputs/c{i}.log"],
+            )
+        for i in range(1, 11):
+            index.add_loot(
+                f"loot/dump-table-{i:02d}.csv",
+                kind="sqlmap-dump",
+                note="合成战利品",
+            )
+
+        anchor = render_fact_anchor(index)
+        assert anchor is not None
+        assert anchor.startswith(FACT_ANCHOR_HEADER)
+        assert len(anchor.encode("utf-8")) <= FACT_ANCHOR_MAX_BYTES
+        assert "hosts=35" in anchor and "ports=140" in anchor
+        assert "vulns=40" in anchor and "creds=20" in anchor and "loot=10" in anchor
+        # 四类关键段均必须保留(防单段饿死)
+        assert "- 主机端口:" in anchor
+        assert "- 漏洞线索:" in anchor
+        assert "- 凭据(掩码):" in anchor
+        assert "- 战利品:" in anchor
+        # 红线:全文绝不含任何明文口令
+        for sec in secrets:
+            assert sec not in anchor
+        assert "********" in anchor
+
+        # 极端小预算亦须严格遵守字节上限且不破 UTF-8
+        tight = render_fact_anchor(index, max_bytes=320)
+        assert tight is not None
+        assert len(tight.encode("utf-8")) <= 320
+
+
+async def test_r32b_compression_injects_and_refreshes_exempt_fact_anchor(tmp_path):
+    """R32-AC04:绑定 Index 触发两阶段压缩时自动生成并原地刷新免压缩事实锚点。"""
+    from foam.agent.loop import FACT_ANCHOR_HEADER, FACT_ANCHOR_MAX_BYTES
+    from foam.state.index import Index
+
+    with Index(tmp_path / "index.sqlite") as index:
+        index.upsert_host("192.0.2.20", "dc01.corp.example.com")
+        index.upsert_port("192.0.2.20", 445, "tcp", service="smb")
+        index.add_vuln(
+            "192.0.2.20",
+            "netexec",
+            "SMB/445 特权访问 (Pwn3d!): corp\\admin",
+            confidence="high",
+            source="netexec",
+            evidence_refs=["outputs/nxc.log"],
+        )
+        index.add_cred(
+            "192.0.2.20",
+            r"corp\admin",
+            "TESTONLY-AnchorPass!",
+            source="netexec",
+            evidence_refs=["outputs/nxc.log"],
+        )
+        index.add_loot("loot/sam-dump.txt", kind="dump", note="合成导出")
+
+        env = make_loop(
+            tmp_path,
+            [],
+            loop_kw={
+                "max_context_tokens": 900,
+                "keep_recent_messages": 2,
+                "index": index,
+            },
+        )
+        _seed_conversation(env)
+        env.loop._maybe_compress()
+
+        msgs = env.loop.messages
+        assert msgs[0].role == "system" and msgs[0].content.startswith("SYSTEM-PROMPT")
+        assert msgs[1].role == "system" and msgs[1].content.startswith("ENGAGEMENT-")
+        assert msgs[2].role == "system" and msgs[2].content.startswith(
+            FACT_ANCHOR_HEADER
+        )
+        assert msgs[3].role == "user" and msgs[3].content.startswith("OBJECTIVE-")
+        anchor_1 = msgs[2].content
+        assert len(anchor_1.encode("utf-8")) <= FACT_ANCHOR_MAX_BYTES
+        assert "192.0.2.20" in anchor_1 and "445/smb" in anchor_1
+        assert "Pwn3d!" in anchor_1
+        assert r"corp\admin" in anchor_1
+        assert "loot/sam-dump.txt" in anchor_1
+        assert "TESTONLY-AnchorPass!" not in anchor_1
+
+        # 旧轮次已被两阶段压缩,锚点位于免压缩区原样受保护
+        assert "[已压缩]" in msgs[5].content
+        assert_protocol_consistent(msgs)
+
+        # 新增事实后再次压缩:锚点原地刷新不重复插入
+        index.upsert_host("192.0.2.30", "db.corp.example.com")
+        index.upsert_port("192.0.2.30", 1433, "tcp", service="mssql")
+        env.loop._messages.append(
+            Message.assistant(
+                "D" * 1600, (ToolCall("c3", "run_command", {"command": "z"}),)
+            )
+        )
+        env.loop._messages.append(Message.tool_result("c3", "V" * 4000))
+        env.loop._messages.append(Message.assistant("E" * 400))
+        env.loop._maybe_compress()
+
+        msgs2 = env.loop.messages
+        anchor_msgs = [
+            m
+            for m in msgs2
+            if m.role == "system" and m.content.startswith(FACT_ANCHOR_HEADER)
+        ]
+        assert len(anchor_msgs) == 1
+        assert msgs2[2] is anchor_msgs[0]
+        assert "192.0.2.30" in anchor_msgs[0].content
+        assert "1433/mssql" in anchor_msgs[0].content
+        assert "TESTONLY-AnchorPass!" not in anchor_msgs[0].content
+        assert len(anchor_msgs[0].content.encode("utf-8")) <= FACT_ANCHOR_MAX_BYTES
+
+        comp_records = [
+            r["payload"]
+            for r in audit_records(env)
+            if r["kind"] == "context_compressed"
+        ]
+        assert len(comp_records) == 2
+        assert comp_records[0]["fact_anchor_bytes"] == len(anchor_1.encode("utf-8"))
+        assert comp_records[1]["fact_anchor_bytes"] == len(
+            anchor_msgs[0].content.encode("utf-8")
+        )
+        assert verify(env.audit_path)
+
+
+async def test_r32b_without_index_compression_has_zero_side_effects(tmp_path):
+    """R32-B:未绑定 Index 时触发压缩零副作用,不插入锚点消息。"""
+    from foam.agent.loop import FACT_ANCHOR_HEADER
+
+    env = make_loop(
+        tmp_path,
+        [],
+        loop_kw={"max_context_tokens": 900, "keep_recent_messages": 2},
+    )
+    _seed_conversation(env)
+    before_len = len(env.loop.messages)
+    env.loop._maybe_compress()
+
+    msgs = env.loop.messages
+    assert len(msgs) == before_len
+    assert msgs[2].role == "user" and msgs[2].content.startswith("OBJECTIVE-")
+    assert not any(FACT_ANCHOR_HEADER in m.content for m in msgs)
+    comp = [
+        r["payload"]
+        for r in audit_records(env)
+        if r["kind"] == "context_compressed"
+    ]
+    assert comp[0]["fact_anchor_bytes"] == 0
+
+
+# ---------------------------------------------------------------------------
 # 验收 4:插话 / kill / pause
 # ---------------------------------------------------------------------------
 

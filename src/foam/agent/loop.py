@@ -94,8 +94,9 @@ from foam.state.files import Engagement
 from foam.state.index import Index
 from foam.tools.bash import TOOL_SCHEMAS, BashTool, JobExitEvent
 from foam.tools.output import read_page
-from foam.tools.parse import apply_facts, maybe_parse
+from foam.tools.parse import apply_facts, cap_summary, maybe_parse
 from foam.tools.session import SessionTool
+from foam.tools.state import mask_secret
 
 # ---------------------------------------------------------------------------
 # 常量(设计依据见注释)
@@ -135,6 +136,18 @@ _RAW_ARGS_ECHO_LIMIT = 4_000
 DRAIN_JOB_EXITS_TIMEOUT_SECONDS = 5.0
 #: R18-A:正常结束(/finish)在途动作等待上界(秒);超时后取消在途并统一收割。
 DEFAULT_FINISH_GRACE_SECONDS = 5.0
+#: R32-B:上下文压缩后免压缩区结构化事实锚点的硬体积上界(1.5 KiB UTF-8)。
+FACT_ANCHOR_MAX_BYTES = 1536
+#: R32-B:事实锚点 system 消息固定标题(用于原地识别与刷新,不重复插入)。
+FACT_ANCHOR_HEADER = "# 结构化事实锚点(index.sqlite 免压缩摘要)"
+_VULN_CONFIDENCE_RANK = {
+    "critical": 0,
+    "high": 1,
+    "confirmed": 1,
+    "medium": 2,
+    "low": 3,
+    "info": 4,
+}
 
 #: R07:session_op 审计覆盖的会话工具名(WP-05 五工具)。
 SESSION_TOOL_NAMES = frozenset(
@@ -265,6 +278,234 @@ def estimate_tokens(messages: Sequence[Message]) -> int:
                 json.dumps(call.arguments, ensure_ascii=False)
             )
     return chars // 4
+
+
+def _fit_fact_section(
+    prefix: str, items: Sequence[str], total: int, unit: str, budget: int
+) -> str:
+    """把单类事实行装进指定 UTF-8 字节预算,保留总数提示且不劈裂多字节字符。"""
+    budget = max(budget, 4)
+    full_suffix = f" 等共{total}{unit}" if total > len(items) else ""
+    full_line = prefix + "; ".join(items) + full_suffix
+    if len(full_line.encode("utf-8")) <= budget:
+        return full_line
+    suffix = f" 等共{total}{unit}"
+    packed: list[str] = []
+    for item in items:
+        candidate = prefix + "; ".join([*packed, item]) + suffix
+        if len(candidate.encode("utf-8")) <= budget:
+            packed.append(item)
+        else:
+            break
+    if packed:
+        return prefix + "; ".join(packed) + suffix
+    avail = budget - len((prefix + suffix).encode("utf-8"))
+    if avail >= 4:
+        return prefix + cap_summary(items[0], limit=avail) + suffix
+    return cap_summary(prefix + items[0], limit=budget)
+
+
+def render_fact_anchor(
+    index: Index, *, max_bytes: int = FACT_ANCHOR_MAX_BYTES
+) -> str | None:
+    """从 index.sqlite 渲染有界(严格 ≤ max_bytes UTF-8)结构化事实锚点(R32-B)。
+
+    - 仅覆盖 hosts/ports、vulns、已掩码 creds、loot 四类持久事实;
+    - 空索引返回 None(不浪费上下文预算);
+    - 口令经 ``mask_secret`` 即时掩码,绝不向模型消息流暴露任何明文;
+    - 四类按权重分配字节并回流结余,防止单一长表饿死其余类别。
+    """
+    max_bytes = max(max_bytes, 4)
+    counts = index.counts()
+    if (
+        counts["hosts"]
+        + counts["ports"]
+        + counts["vulns"]
+        + counts["creds"]
+        + counts["loot"]
+    ) == 0:
+        return None
+
+    header = (
+        f"{FACT_ANCHOR_HEADER}\n"
+        f"统计: hosts={counts['hosts']} ports={counts['ports']} "
+        f"vulns={counts['vulns']} creds={counts['creds']} "
+        f"loot={counts['loot']} (完整记录用 state_query 查询)"
+    )
+    header_bytes = len(header.encode("utf-8"))
+    if header_bytes + 16 >= max_bytes:
+        return cap_summary(header, limit=max_bytes)
+
+    hosts_rows = index.query("hosts", limit=200)["rows"]
+    ports_rows = index.query("ports", limit=500)["rows"]
+    vulns_rows = index.query("vulns", limit=200)["rows"]
+    creds_rows = index.query("creds", limit=200)["rows"]
+    loot_rows = index.query("loot", limit=100)["rows"]
+
+    sections: list[dict[str, Any]] = []
+
+    # 1. 存活主机与开放端口
+    ports_by_ip: dict[str, list[str]] = {}
+    for row in ports_rows:
+        ip = str(row["ip"])
+        svc = row.get("service") or row.get("proto") or "tcp"
+        ports_by_ip.setdefault(ip, []).append(f"{row['port']}/{svc}")
+    host_items: list[str] = []
+    seen_ips: set[str] = set()
+    for row in hosts_rows:
+        ip = str(row["ip"])
+        seen_ips.add(ip)
+        hn = row.get("hostname")
+        host_ports = ports_by_ip.get(ip, [])
+        if len(host_ports) > 6:
+            p_text = ",".join(host_ports[:6]) + f"+{len(host_ports) - 6}"
+        else:
+            p_text = ",".join(host_ports)
+        label = f"{ip}({hn})" if hn else ip
+        if p_text:
+            label += f"[{p_text}]"
+        host_items.append(label)
+    for ip, host_ports in ports_by_ip.items():
+        if ip not in seen_ips:
+            p_text = ",".join(host_ports[:6])
+            host_items.append(f"{ip}[{p_text}]")
+    if host_items:
+        sections.append(
+            {
+                "key": "hosts_ports",
+                "prefix": "- 主机端口: ",
+                "items": host_items,
+                "total": max(counts["hosts"], len(host_items)),
+                "unit": "台",
+                "weight": 30,
+            }
+        )
+
+    # 2. 已登记漏洞线索(按核验状态与置信/严重度优先排序)
+    if vulns_rows:
+        ordered_vulns = sorted(
+            enumerate(vulns_rows),
+            key=lambda pair: (
+                0 if pair[1].get("verification_status") == "verified" else 1,
+                _VULN_CONFIDENCE_RANK.get(
+                    str(pair[1].get("confidence") or "").lower(), 5
+                ),
+                pair[0],
+            ),
+        )
+        vuln_items = [
+            f"{row['ip']}[{row['kind']}/"
+            f"{row.get('verification_status') or 'unknown'}] "
+            f"{cap_summary(str(row['title']), 96)}"
+            for _, row in ordered_vulns
+        ]
+        sections.append(
+            {
+                "key": "vulns",
+                "prefix": "- 漏洞线索: ",
+                "items": vuln_items,
+                "total": counts["vulns"],
+                "unit": "项",
+                "weight": 30,
+            }
+        )
+
+    # 3. 已掩码凭据账户(红线:即时 mask_secret,绝不落明文)
+    if creds_rows:
+        cred_items = [
+            f"{row['ip']} {row['username']}/{mask_secret(str(row['secret']))}"
+            f"({row.get('source') or 'parse'},"
+            f"{row.get('verification_status') or 'unknown'})"
+            for row in creds_rows
+        ]
+        sections.append(
+            {
+                "key": "creds",
+                "prefix": "- 凭据(掩码): ",
+                "items": cred_items,
+                "total": counts["creds"],
+                "unit": "组",
+                "weight": 25,
+            }
+        )
+
+    # 4. 战利品路径
+    if loot_rows:
+        loot_items = [
+            f"{cap_summary(str(row['path']), 72)}"
+            + (f"({row['kind']})" if row.get("kind") else "")
+            for row in loot_rows
+        ]
+        sections.append(
+            {
+                "key": "loot",
+                "prefix": "- 战利品: ",
+                "items": loot_items,
+                "total": counts["loot"],
+                "unit": "项",
+                "weight": 15,
+            }
+        )
+
+    if not sections:
+        return cap_summary(header, limit=max_bytes)
+
+    remaining = max_bytes - header_bytes - len(sections)
+    for sec in sections:
+        full_suffix = (
+            f" 等共{sec['total']}{sec['unit']}"
+            if sec["total"] > len(sec["items"])
+            else ""
+        )
+        sec["full_line"] = (
+            sec["prefix"] + "; ".join(sec["items"]) + full_suffix
+        )
+        sec["full_bytes"] = len(sec["full_line"].encode("utf-8"))
+
+    if sum(s["full_bytes"] for s in sections) <= remaining:
+        lines = [header, *(s["full_line"] for s in sections)]
+    else:
+        allocated: dict[str, int] = {}
+        pending = list(sections)
+        pool = remaining
+        while pending:
+            total_weight = sum(s["weight"] for s in pending)
+            settled: list[dict[str, Any]] = []
+            for sec in pending:
+                share = max(24, (pool * sec["weight"]) // total_weight)
+                if sec["full_bytes"] <= share:
+                    allocated[sec["key"]] = sec["full_bytes"]
+                    pool -= sec["full_bytes"]
+                    settled.append(sec)
+            if not settled:
+                used = 0
+                for idx, sec in enumerate(pending):
+                    if idx == len(pending) - 1:
+                        allocated[sec["key"]] = max(16, pool - used)
+                    else:
+                        share = max(16, (pool * sec["weight"]) // total_weight)
+                        allocated[sec["key"]] = share
+                        used += share
+                break
+            pending = [s for s in pending if s["key"] not in allocated]
+        lines = [
+            header,
+            *(
+                _fit_fact_section(
+                    s["prefix"],
+                    s["items"],
+                    s["total"],
+                    s["unit"],
+                    allocated[s["key"]],
+                )
+                for s in sections
+            ),
+        ]
+
+    rendered = "\n".join(lines)
+    if len(rendered.encode("utf-8")) > max_bytes:
+        rendered = cap_summary(rendered, limit=max_bytes)
+    return rendered
 
 
 def message_to_dict(message: Message) -> dict[str, Any]:
@@ -594,6 +835,8 @@ class AgentLoop:
         self._budget_guidance_emitted = False
         # tool_call_id → (output_path, sha256):压缩占位要用的落盘线索
         self._result_hints: dict[str, tuple[str, str]] = {}
+        # R32-B:首次触发两阶段压缩且绑定 Index 后置 True,每轮原地刷新免压缩锚点
+        self._fact_anchor_active = False
         # R06:run 标识(决策 5)——run_started 与 job_exit 审计载荷携带(纯追加)。
         self._run_id = uuid.uuid4().hex[:12]
         # R06:后台终态事件消费(决策 3)——bash 与 index 都在时接线完成回调;
@@ -985,6 +1228,7 @@ class AgentLoop:
             if self._finish_requested:
                 return self._build_finished_result()
             self._refresh_engagement_message()
+            self._refresh_fact_anchor_message()
             self._maybe_emit_phase()
             self._maybe_compress()
             self._maybe_guide_budget()
@@ -2073,11 +2317,56 @@ class AgentLoop:
             index += 1
         return index
 
+    def _find_fact_anchor_index(self) -> int | None:
+        """在头部 system 消息区定位已有的结构化事实锚点消息下标。"""
+        for idx, message in enumerate(self._messages):
+            if message.role != "system":
+                break
+            if message.content.startswith(FACT_ANCHOR_HEADER):
+                return idx
+        return None
+
+    def _refresh_fact_anchor_message(self) -> int:
+        """R32-B:压缩激活且绑定 Index 时,在免压缩区原地生成/刷新事实锚点。
+
+        无 Index 或尚未触发过压缩时零副作用返回 0;索引读取异常时静默容错,
+        守住增强不阻断主环底线。返回当前锚点 UTF-8 字节数。
+        """
+        if self._index is None or not self._fact_anchor_active:
+            return 0
+        existing_idx = self._find_fact_anchor_index()
+        try:
+            anchor = render_fact_anchor(self._index)
+        except sqlite3.Error:
+            if existing_idx is not None:
+                return len(self._messages[existing_idx].content.encode("utf-8"))
+            return 0
+        if anchor is None:
+            if existing_idx is not None:
+                del self._messages[existing_idx]
+            return 0
+        if existing_idx is not None:
+            self._messages[existing_idx] = Message.system(anchor)
+        else:
+            insert_at = 0
+            while (
+                insert_at < len(self._messages)
+                and self._messages[insert_at].role == "system"
+            ):
+                insert_at += 1
+            self._messages.insert(insert_at, Message.system(anchor))
+        return len(anchor.encode("utf-8"))
+
     def _maybe_compress(self) -> None:
         estimated = estimate_tokens(self._messages)
         if estimated <= self._max_context_tokens:
             return
         before = estimated
+        anchor_bytes = 0
+        if self._index is not None:
+            self._fact_anchor_active = True
+            anchor_bytes = self._refresh_fact_anchor_message()
+            estimated = estimate_tokens(self._messages)
         head = self._protected_head()
         tail_from = max(head, len(self._messages) - self._keep_recent)
 
@@ -2121,6 +2410,7 @@ class AgentLoop:
                     estimated -= saved // 4
                     conversation_hits += 1
 
+        estimated = estimate_tokens(self._messages)
         info = {
             "estimated_tokens_before": before,
             "estimated_tokens_after": estimated,
@@ -2128,6 +2418,7 @@ class AgentLoop:
             "tool_results_compressed": tool_hits,
             "conversation_compressed": conversation_hits,
             "still_over_budget": estimated > self._max_context_tokens,
+            "fact_anchor_bytes": anchor_bytes,
         }
         self._audit.append(KIND_CONTEXT_COMPRESSED, info)
         self._observer.on_compressed(info)
