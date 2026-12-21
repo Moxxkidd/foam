@@ -865,3 +865,232 @@ async def test_consume_task_exception_recorded_not_lost(tmp_path, monkeypatch):
     assert any("消费面炸了" in e for e in drain["errors"])  # 错误面进载荷
     assert verify(live.audit_path)
     live.index.close()
+
+
+# ---------------------------------------------------------------------------
+# R32-A:现代高频工具同步 + R06 后台 JobExitEvent 双路径入库与回退回归
+# ---------------------------------------------------------------------------
+
+
+def _write_fixture_shim(
+    shim_dir: Path, name: str, fixture_name: str
+) -> Path:
+    fixture = (FIXTURES / fixture_name).resolve()
+    shim = shim_dir / name
+    shim.write_text(f"#!/bin/sh\ncat '{fixture}'\n", encoding="utf-8")
+    shim.chmod(0o755)
+    return shim
+
+
+def _full_projection(index: Index) -> dict[str, set[tuple]]:
+    """对比同步与后台入库事实的完整业务投影(hosts/ports/vulns/creds)。"""
+    hosts = {
+        tuple(r)
+        for r in index._conn.execute("SELECT ip, hostname FROM hosts")
+    }
+    ports = {
+        tuple(r)
+        for r in index._conn.execute(
+            "SELECT h.ip, p.port, p.proto, p.service FROM ports p "
+            "JOIN hosts h ON h.id = p.host_id"
+        )
+    }
+    vulns = {
+        tuple(r)
+        for r in index._conn.execute(
+            "SELECT h.ip, v.kind, v.title, v.source, v.verification_status "
+            "FROM vulns v JOIN hosts h ON h.id = v.host_id"
+        )
+    }
+    creds = {
+        tuple(r)
+        for r in index._conn.execute(
+            "SELECT h.ip, c.username, c.secret, c.source, c.verification_status "
+            "FROM creds c JOIN hosts h ON h.id = c.host_id"
+        )
+    }
+    return {"hosts": hosts, "ports": ports, "vulns": vulns, "creds": creds}
+
+
+async def test_r32_modern_tools_sync_and_background_job_exit_parity(
+    tmp_path, monkeypatch
+):
+    """R32-AC01/AC03:ffuf/nuclei/netexec/crackmapexec 在同步与后台 JobExitEvent
+    双路径下稳定提取 hosts/ports/vulns/creds,summary ≤500B,口令掩码,
+    verification_status 恒 unverified,证据路径绑定且重复执行幂等。"""
+    shim_dir = tmp_path / "r32_shims"
+    shim_dir.mkdir()
+    _write_fixture_shim(shim_dir, "ffuf", "ffuf_json.json")
+    _write_fixture_shim(shim_dir, "nuclei", "nuclei_jsonl.jsonl")
+    _write_fixture_shim(shim_dir, "netexec", "netexec.txt")
+    _write_fixture_shim(shim_dir, "crackmapexec", "netexec.txt")
+    monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    commands = [
+        "ffuf -u http://192.0.2.10:8080/FUZZ -of json",
+        "nuclei -u http://192.0.2.10:8080 -jsonl",
+        "netexec smb 192.0.2.20",
+        "crackmapexec smb 192.0.2.20",
+        # 重复执行一次验证幂等去重
+        "nuclei -u http://192.0.2.10:8080 -jsonl",
+        "netexec smb 192.0.2.20",
+    ]
+    scope = parse_scope("192.0.2.0/24\nhttp://192.0.2.10:8080/\n")
+
+    async def _run_mode(mode_dir: Path, *, background: bool):
+        mode_dir.mkdir()
+        audit_path = mode_dir / "audit.jsonl"
+        audit = AuditLog(audit_path)
+        audit.append(KIND_SCOPE_LOADED, scope_payload(scope, "r32.scope"))
+        bash = BashTool(mode_dir / "outputs")
+        script = [
+            [
+                ToolCall(
+                    f"tc-{idx}",
+                    "run_command",
+                    {"command": cmd, "background": background},
+                ),
+                Usage(1, 1),
+            ]
+            for idx, cmd in enumerate(commands, 1)
+        ] + [FINISH]
+        backend = DelayedBackend(
+            script, delay=0.0, bash=bash, wait_jobs=background
+        )
+        registry = ToolRegistry()
+        registry.register_module(TOOL_SCHEMAS, bash.dispatch)
+        index = Index(mode_dir / "index.sqlite")
+        loop = AgentLoop(
+            backend=backend,
+            bash=bash,
+            scope=scope,
+            audit=audit,
+            workdir=mode_dir,
+            system_prompt=build_system_prompt(workdir=mode_dir),
+            registry=registry,
+            index=index,
+        )
+        res = await loop.run("R32 现代工具双路径测试")
+        assert res.status == "finished"
+        await _wait_job_exit_tasks(loop)
+        return SimpleNamespace(loop=loop, index=index, audit_path=audit_path)
+
+    sync_env = await _run_mode(tmp_path / "sync", background=False)
+    bg_env = await _run_mode(tmp_path / "bg", background=True)
+    try:
+        # 同步与后台四表投影完全一致(除 source 覆盖顺序外的业务字段)
+        sync_proj = _full_projection(sync_env.index)
+        bg_proj = _full_projection(bg_env.index)
+        assert sync_proj["hosts"] == bg_proj["hosts"]
+        assert sync_proj["ports"] == bg_proj["ports"]
+        assert len(sync_proj["hosts"]) >= 4  # 192.0.2.10 + .20/.21/.22
+        assert len(sync_proj["ports"]) >= 5
+        assert len(sync_proj["vulns"]) >= 7
+        assert len(sync_proj["creds"]) == 3
+
+        # 双路径均为 unverified,且全部绑定真实存在的落盘 outputs/*.log
+        for env in (sync_env, bg_env):
+            vulns = env.index.query("vulns")["rows"]
+            creds = env.index.query("creds")["rows"]
+            assert all(v["verification_status"] == "unverified" for v in vulns)
+            assert all(c["verification_status"] == "unverified" for c in creds)
+            for row in vulns + creds:
+                refs = json.loads(row["evidence_refs"])
+                assert refs and all(Path(ref).is_file() for ref in refs)
+            assert verify(env.audit_path)
+
+        # 同步路径:LLM 工具结果视图摘要 ≤500B 且不含明文口令
+        for idx, expected_prefix in (
+            (1, "[解析摘要:ffuf]\n"),
+            (2, "[解析摘要:nuclei]\n"),
+            (3, "[解析摘要:netexec]\n"),
+            (4, "[解析摘要:crackmapexec]\n"),
+        ):
+            view = tool_result_view(sync_env, f"tc-{idx}")
+            assert view.startswith(expected_prefix)
+            summary_body = view[len(expected_prefix) :]
+            assert len(summary_body.encode("utf-8")) <= 500
+            for secret in (
+                "TESTONLY-AdminPass!",
+                "TESTONLY-WebPass2",
+                "TESTONLY-SshPass",
+            ):
+                assert secret not in view
+
+        # 后台路径:每个 job 产生 job_exit 消费记录并含 parse_tool
+        job_rows = bg_env.index._conn.execute(
+            "SELECT parse_tool, status FROM job_events"
+        ).fetchall()
+        assert len(job_rows) == len(commands)
+        assert all(r["status"] == "consumed" for r in job_rows)
+        assert {r["parse_tool"] for r in job_rows} == {
+            "ffuf", "nuclei", "netexec", "crackmapexec"
+        }
+    finally:
+        sync_env.index.close()
+        bg_env.index.close()
+
+
+async def test_r32_malformed_modern_tool_keeps_generic_view(tmp_path):
+    """R32-AC02:ffuf/nuclei/netexec 畸形输出记 parse_fallback 并回退通用视图。"""
+    for tool_cmd, bad_body in (
+        ("ffuf -u http://192.0.2.10/FUZZ -of json", '{"results": [{"url":'),
+        ("nuclei -u http://192.0.2.10 -jsonl", '{"template-id":"broken"'),
+        ("netexec smb 192.0.2.20", "unknown v99 output without markers\n"),
+    ):
+        sub = tmp_path / tool_cmd.split()[0]
+        sub.mkdir()
+        outputs = sub / "outputs"
+        outputs.mkdir()
+        log_file = outputs / "broken.log"
+        log_file.write_text(bad_body, encoding="utf-8")
+        canned = {
+            "job_id": "badjob1",
+            "status": "completed",
+            "exit_code": 0,
+            "duration_ms": 5,
+            "output_view": GENERIC_VIEW,
+            "output_path": str(log_file),
+            "sha256": hashlib.sha256(bad_body.encode("utf-8")).hexdigest(),
+            "stdout_path": None,
+            "stdout_sha256": None,
+            "stderr_path": None,
+            "stderr_sha256": None,
+            "total_bytes": log_file.stat().st_size,
+            "total_lines": bad_body.count("\n"),
+        }
+        env = make_env(sub, canned, command=tool_cmd)
+        try:
+            res = await env.loop.run("测试畸形回退")
+            assert res.status == "finished"
+            assert tool_result_view(env) == GENERIC_VIEW
+            fallbacks = [r for r in audit_records(env) if r["kind"] == "parse_fallback"]
+            assert len(fallbacks) == 1
+            assert fallbacks[0]["payload"]["tool"] == tool_cmd.split()[0]
+            assert "parsed" not in exec_meta_records(env)[0]["payload"]
+            assert verify(env.audit_path)
+        finally:
+            if env.index is not None:
+                env.index.close()
+
+
+async def test_r32_unregistered_tools_unaffected(tmp_path):
+    """R32-AC05:未注册工具(feroxbuster/自定义脚本)走通用视图、零 parse_fallback。"""
+    for cmd in (
+        "feroxbuster -u http://192.0.2.10/",
+        "python3 -c 'print(192.0.2.10)'",
+    ):
+        sub = tmp_path / ("case_" + cmd.split()[0])
+        sub.mkdir()
+        env = make_env(sub, canned_result(sub, "ffuf_stdout.txt"), command=cmd)
+        try:
+            res = await env.loop.run("测试未注册工具")
+            assert res.status == "finished"
+            assert tool_result_view(env) == GENERIC_VIEW
+            assert not [r for r in audit_records(env) if r["kind"] == "parse_fallback"]
+            assert "parsed" not in exec_meta_records(env)[0]["payload"]
+            assert env.index.counts()["hosts"] == 0
+            assert verify(env.audit_path)
+        finally:
+            if env.index is not None:
+                env.index.close()

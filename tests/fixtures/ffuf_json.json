@@ -1,0 +1,57 @@
+{
+  "commandline": "ffuf -u http://192.0.2.10:8080/FUZZ -w /usr/share/wordlists/common.txt -o ffuf.json -of json",
+  "time": "2026-12-21T00:00:00Z",
+  "results": [
+    {
+      "input": {"FUZZ": "admin"},
+      "position": 1,
+      "status": 200,
+      "length": 512,
+      "words": 40,
+      "lines": 12,
+      "content-type": "text/html",
+      "redirectlocation": "",
+      "url": "http://192.0.2.10:8080/admin",
+      "host": "192.0.2.10:8080"
+    },
+    {
+      "input": {"FUZZ": "api"},
+      "position": 2,
+      "status": 301,
+      "length": 178,
+      "words": 6,
+      "lines": 8,
+      "content-type": "text/html",
+      "redirectlocation": "http://192.0.2.10:8080/api/",
+      "url": "http://192.0.2.10:8080/api",
+      "host": "192.0.2.10:8080"
+    },
+    {
+      "input": {"FUZZ": "backup.zip"},
+      "position": 3,
+      "status": 200,
+      "length": 4096,
+      "words": 120,
+      "lines": 30,
+      "content-type": "application/zip",
+      "redirectlocation": "",
+      "url": "http://192.0.2.10:8080/backup.zip",
+      "host": "192.0.2.10:8080"
+    },
+    {
+      "input": {"FUZZ": ".htaccess"},
+      "position": 4,
+      "status": 403,
+      "length": 277,
+      "words": 20,
+      "lines": 10,
+      "content-type": "text/html",
+      "redirectlocation": "",
+      "url": "http://192.0.2.10:8080/.htaccess",
+      "host": "192.0.2.10:8080"
+    }
+  ],
+  "config": {
+    "url": "http://192.0.2.10:8080/FUZZ"
+  }
+}

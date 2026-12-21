@@ -1,0 +1,4 @@
+[INF] Current nuclei version: v3.3.0 (latest)
+{"template-id":"cve-2021-41773","info":{"name":"Apache HTTP Server 2.4.49 - Path Traversal","severity":"high","tags":["cve","apache","lfi"]},"type":"http","host":"http://web.example.com:8080","matched-at":"http://web.example.com:8080/cgi-bin/.%2e/.%2e/etc/passwd","ip":"192.0.2.10","port":"8080","matcher-name":"passwd"}
+{"template-id":"exposed-env-file","info":{"name":"Exposed .env File","severity":"medium","tags":["exposure","env"]},"type":"http","host":"http://web.example.com:8080","matched-at":"http://web.example.com:8080/.env","ip":"192.0.2.10","port":"8080"}
+{"template-id":"openssh-detect","info":{"name":"OpenSSH Detection","severity":"info","tags":["network","ssh"]},"type":"network","host":"192.0.2.10:22","matched-at":"192.0.2.10:22","ip":"192.0.2.10","port":"22"}

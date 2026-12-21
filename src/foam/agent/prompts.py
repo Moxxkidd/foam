@@ -87,9 +87,9 @@ _SYSTEM_TEMPLATE = """\
   工具:state_query 查询索引(hosts/ports/creds/vulns/loot/notes;creds 的
   secret 默认掩码,完整值只在落盘索引库),state_add_note 记笔记,
   state_add_loot 登记战利品文件(须先放进 engagement 目录再登记)。
-  nmap/sqlmap/gobuster/nikto/hydra/whatweb 的命令输出会被解析层自动
-  入库:摘要直接出现在工具结果里,主机/端口/凭证/漏洞/loot 自动进
-  索引(凭证完整值落盘,视图掩码);解析未命中走通用截断视图,不影响
+  nmap/sqlmap/gobuster/nikto/hydra/whatweb/ffuf/nuclei/netexec/nxc/crackmapexec
+  的命令输出会被解析层自动入库:摘要直接出现在工具结果里,主机/端口/凭证/漏洞/
+  loot 自动进索引(凭证完整值落盘,视图掩码);解析未命中走通用截断视图,不影响
   命令执行。解析层不认的工具产出与手工发现,用 state_add_host /
   state_add_port / state_add_vuln / state_add_cred 登记进索引(按自然键
   去重,重复登记证据并集追加;证据文件须先落盘到 engagement 目录再引用;
@@ -165,9 +165,9 @@ _TARGET_SYSTEM_TEMPLATE = """\
   工具:state_query 查询索引(hosts/ports/creds/vulns/loot/notes;creds 的
   secret 默认掩码,完整值只在落盘索引库),state_add_note 记笔记,
   state_add_loot 登记战利品文件(须先放进 engagement 目录再登记)。
-  nmap/sqlmap/gobuster/nikto/hydra/whatweb 的命令输出会被解析层自动
-  入库:摘要直接出现在工具结果里,主机/端口/凭证/漏洞/loot 自动进
-  索引(凭证完整值落盘,视图掩码);解析未命中走通用截断视图,不影响
+  nmap/sqlmap/gobuster/nikto/hydra/whatweb/ffuf/nuclei/netexec/nxc/crackmapexec
+  的命令输出会被解析层自动入库:摘要直接出现在工具结果里,主机/端口/凭证/漏洞/
+  loot 自动进索引(凭证完整值落盘,视图掩码);解析未命中走通用截断视图,不影响
   命令执行。解析层不认的工具产出与手工发现,用 state_add_host /
   state_add_port / state_add_vuln / state_add_cred 登记进索引(按自然键
   去重,重复登记证据并集追加;证据文件须先落盘到 engagement 目录再引用;

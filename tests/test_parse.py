@@ -226,9 +226,10 @@ def test_whatweb_snapshot():
     ]
 
 
-def test_registry_covers_six_tools():
+def test_registry_covers_registered_tools():
     assert set(PARSERS) == {
         "nmap", "sqlmap", "gobuster", "nikto", "hydra", "whatweb",
+        "ffuf", "nuclei", "netexec", "nxc", "crackmapexec",
     }
 
 
@@ -629,10 +630,14 @@ def test_maybe_parse_bad_parser_result_falls_back(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "tool", ["nmap", "sqlmap", "gobuster", "nikto", "hydra", "whatweb"]
+    "tool",
+    [
+        "nmap", "sqlmap", "gobuster", "nikto", "hydra", "whatweb",
+        "ffuf", "nuclei", "netexec", "nxc", "crackmapexec",
+    ],
 )
 def test_every_parser_no_match_falls_back(tool, tmp_path):
-    """产品底线逐家验证:格式损坏 → 静默回退 + no_match 审计,六家全覆盖。"""
+    """产品底线逐家验证:格式损坏 → 静默回退 + no_match 审计,全量覆盖。"""
     log_path = tmp_path / "audit.jsonl"
     command = f"{tool} --weird-flag 192.0.2.10"
     with AuditLog(log_path) as log:
@@ -728,3 +733,348 @@ def test_register_extends_registry():
         assert result is not None and result.summary == "自定义摘要"
     finally:
         del PARSERS["mytool"]  # 不污染其他用例
+
+
+# ================================================================ R32-A
+# 现代高频工具解析扩编:ffuf / nuclei / netexec(nxc, crackmapexec)
+
+
+def test_ffuf_json_and_file_artifact_snapshot(tmp_path):
+    """R32-AC01:ffuf JSON(stdout 与 -o 文件产物)稳定提 host/port/endpoint。"""
+    raw_json = fixture_text("ffuf_json.json")
+    cmd = (
+        "ffuf -u http://192.0.2.10:8080/FUZZ "
+        "-w /usr/share/wordlists/common.txt -of json"
+    )
+    result = maybe_parse(cmd, raw_json, output_path="outputs/ffuf-json.log")
+    assert result is not None and result.tool == "ffuf"
+    assert len(result.summary.encode("utf-8")) <= SUMMARY_LIMIT_BYTES
+    assert "4 条路径" in result.summary
+    assert "/admin(200)" in result.summary
+    assert "/backup.zip(200)" in result.summary
+
+    hosts = [f for f in result.facts if f["kind"] == "host"]
+    ports = [f for f in result.facts if f["kind"] == "port"]
+    endpoints = [f for f in result.facts if f["kind"] == "endpoint"]
+    assert hosts == [{"kind": "host", "ip": "192.0.2.10"}]
+    assert ports == [
+        {
+            "kind": "port",
+            "host": "192.0.2.10",
+            "port": 8080,
+            "proto": "tcp",
+            "service": "http",
+        }
+    ]
+    assert len(endpoints) == 4
+    api = next(e for e in endpoints if e["path"] == "/api")
+    assert api["status"] == 301
+    assert api["redirect"] == "http://192.0.2.10:8080/api/"
+
+    # -o <json 产物> 路径:stdout 只有 banner,正文从 JSON 产物文件读取
+    artifact = tmp_path / "ffuf-out.json"
+    artifact.write_text(raw_json, encoding="utf-8")
+    file_cmd = (
+        f"ffuf -u http://192.0.2.10:8080/FUZZ -w common.txt -of json -o {artifact}"
+    )
+    from_file = maybe_parse(
+        file_cmd, "ffuf v2.1.0-dev\n:: Done ::\n", output_path="outputs/ffuf-file.log"
+    )
+    assert from_file is not None and from_file.tool == "ffuf"
+    assert from_file.facts == result.facts
+    assert len(from_file.summary.encode("utf-8")) <= SUMMARY_LIMIT_BYTES
+
+
+def test_ffuf_stdout_text_snapshot():
+    """R32-AC01:ffuf 标准输出命中行(含进度 \\r、ANSI、重定向)稳定提取。"""
+    ansi_stdout = "\x1b[32m" + fixture_text("ffuf_stdout.txt") + "\x1b[0m"
+    cmd = "ffuf -u http://web.example.com:8080/FUZZ -w common.txt"
+    result = maybe_parse(cmd, ansi_stdout, output_path="outputs/ffuf-text.log")
+    assert result is not None and result.tool == "ffuf"
+    assert len(result.summary.encode("utf-8")) <= SUMMARY_LIMIT_BYTES
+    assert "3 条路径" in result.summary
+    assert "/admin(200)" in result.summary
+    hosts = [f for f in result.facts if f["kind"] == "host"]
+    ports = [f for f in result.facts if f["kind"] == "port"]
+    endpoints = [f for f in result.facts if f["kind"] == "endpoint"]
+    assert hosts == [{"kind": "host", "ip": "web.example.com"}]
+    assert ports == [
+        {
+            "kind": "port",
+            "host": "web.example.com",
+            "port": 8080,
+            "proto": "tcp",
+            "service": "http",
+        }
+    ]
+    assert [e["path"] for e in endpoints] == ["/admin", "/api", "/.htaccess"]
+    api = next(e for e in endpoints if e["path"] == "/api")
+    assert api["redirect"] == "http://web.example.com:8080/api/"
+
+
+def test_nuclei_jsonl_and_text_snapshot():
+    """R32-AC01/03:nuclei JSONL 与标准文本命中行稳定提取 host/port/vuln 并绑定证据。"""
+    jsonl_res = maybe_parse(
+        "nuclei -u http://web.example.com:8080 -jsonl",
+        fixture_text("nuclei_jsonl.jsonl"),
+        output_path="outputs/nuclei-jsonl.log",
+    )
+    assert jsonl_res is not None and jsonl_res.tool == "nuclei"
+    assert len(jsonl_res.summary.encode("utf-8")) <= SUMMARY_LIMIT_BYTES
+    assert "3 项发现" in jsonl_res.summary
+    assert "high×1" in jsonl_res.summary
+
+    hosts = [f for f in jsonl_res.facts if f["kind"] == "host"]
+    ports = [f for f in jsonl_res.facts if f["kind"] == "port"]
+    vulns = [f for f in jsonl_res.facts if f["kind"] == "vuln"]
+    assert hosts == [
+        {"kind": "host", "ip": "192.0.2.10", "hostname": "web.example.com"}
+    ]
+    assert {(p["host"], p["port"]) for p in ports} == {
+        ("192.0.2.10", 8080),
+        ("192.0.2.10", 22),
+    }
+    assert len(vulns) == 3
+    assert all(v["source"] == "nuclei" for v in vulns)
+    assert all(v["verification_status"] == "unverified" for v in vulns)
+    assert all(v["evidence_refs"] == ["outputs/nuclei-jsonl.log"] for v in vulns)
+    assert all(v["evidence_path"] == "outputs/nuclei-jsonl.log" for v in vulns)
+    assert any("cve-2021-41773" in v["title"] for v in vulns)
+
+    # 标准文本格式(含 ANSI、时间戳、matcher 后缀、[INF] 干扰行)
+    ansi_text = "\x1b[31m" + fixture_text("nuclei_text.txt") + "\x1b[0m"
+    text_res = maybe_parse(
+        "nuclei -u http://192.0.2.10:8080",
+        ansi_text,
+        output_path="outputs/nuclei-text.log",
+    )
+    assert text_res is not None and text_res.tool == "nuclei"
+    assert len(text_res.summary.encode("utf-8")) <= SUMMARY_LIMIT_BYTES
+    text_vulns = [f for f in text_res.facts if f["kind"] == "vuln"]
+    assert len(text_vulns) == 3
+    assert all(v["source"] == "nuclei" for v in text_vulns)
+    assert all(v["verification_status"] == "unverified" for v in text_vulns)
+    assert all(v["evidence_refs"] == ["outputs/nuclei-text.log"] for v in text_vulns)
+    assert not any("Current nuclei version" in v["title"] for v in text_vulns)
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected_tool"),
+    [
+        ("netexec smb 192.0.2.20-22 -u u.txt -p p.txt", "netexec"),
+        ("nxc smb 192.0.2.20-22 -u u.txt -p p.txt", "netexec"),
+        ("crackmapexec smb 192.0.2.20-22 -u u.txt -p p.txt", "crackmapexec"),
+    ],
+)
+def test_netexec_and_crackmapexec_snapshot_and_masking(cmd, expected_tool):
+    """R32-AC01/03:netexec/nxc/crackmapexec 提 host/port/cred/vuln 且零口令明文泄漏。"""
+    raw = "\x1b[32m" + fixture_text("netexec.txt") + "\x1b[0m"
+    result = maybe_parse(cmd, raw, output_path="outputs/nxc-run.log")
+    assert result is not None and result.tool == expected_tool
+    assert len(result.summary.encode("utf-8")) <= SUMMARY_LIMIT_BYTES
+
+    # 红线:summary 及所有 vuln 标题严禁出现任何明文口令
+    for secret in (
+        "TESTONLY-AdminPass!",
+        "TESTONLY-WebPass2",
+        "TESTONLY-SshPass",
+        "TESTONLY-WrongPass",
+    ):
+        assert secret not in result.summary
+        assert all(
+            secret not in str(f.get("title", ""))
+            for f in result.facts
+            if f["kind"] == "vuln"
+        )
+
+    hosts = {f["ip"]: f for f in result.facts if f["kind"] == "host"}
+    assert set(hosts) == {"192.0.2.20", "192.0.2.21", "192.0.2.22"}
+    assert hosts["192.0.2.20"]["hostname"] == "DC01.corp.example.com"
+
+    ports = {
+        (f["host"], f["port"], f["service"])
+        for f in result.facts
+        if f["kind"] == "port"
+    }
+    assert {
+        ("192.0.2.20", 445, "smb"),
+        ("192.0.2.21", 445, "smb"),
+        ("192.0.2.20", 5985, "winrm"),
+        ("192.0.2.22", 22, "ssh"),
+    }.issubset(ports)
+
+    creds = [f for f in result.facts if f["kind"] == "cred"]
+    cred_keys = {(c["host"], c["username"], c["secret"]) for c in creds}
+    assert cred_keys == {
+        ("192.0.2.20", r"corp.example.com\admin", "TESTONLY-AdminPass!"),
+        ("192.0.2.21", r"corp.example.com\svc_web", "TESTONLY-WebPass2"),
+        ("192.0.2.22", "root", "TESTONLY-SshPass"),
+    }
+    # [-] 失败凭据与非凭据 [+] 行绝不混入 creds
+    assert not any(c["secret"] == "TESTONLY-WrongPass" for c in creds)
+    assert all(c["source"] == expected_tool for c in creds)
+    assert all(c["verification_status"] == "unverified" for c in creds)
+    assert all(c["evidence_refs"] == ["outputs/nxc-run.log"] for c in creds)
+
+    vulns = [f for f in result.facts if f["kind"] == "vuln"]
+    titles = [v["title"] for v in vulns]
+    assert any("Pwn3d!" in t for t in titles)
+    assert any("signing:False" in t for t in titles)
+    assert any("SMBv1:True" in t for t in titles)
+    assert any("MS17-010: VULNERABLE" in t for t in titles)
+    assert all(v["source"] == expected_tool for v in vulns)
+    assert all(v["verification_status"] == "unverified" for v in vulns)
+    assert all(v["evidence_refs"] == ["outputs/nxc-run.log"] for v in vulns)
+
+
+def test_r32_malformed_and_truncated_inputs_fallback(tmp_path):
+    """R32-AC02:畸形 JSON、截断 JSONL 与未知版本格式记 parse_fallback 并静默回退。"""
+    bad_json_file = tmp_path / "broken.json"
+    bad_json_file.write_text(
+        '{"commandline": "ffuf", "results": [{"url":', encoding="utf-8"
+    )
+
+    cases = [
+        (
+            "ffuf -u http://192.0.2.10/FUZZ -of json",
+            '{"results": [{"url": "http://192.0.2.10/a"',
+        ),
+        (
+            f"ffuf -u http://192.0.2.10/FUZZ -o {bad_json_file} -of json",
+            ":: Banner only ::\n",
+        ),
+        (
+            "nuclei -u http://192.0.2.10 -jsonl",
+            '{"template-id":"cve-2021-41773","info":{',
+        ),
+        (
+            "nuclei -u http://192.0.2.10",
+            "[INF] nuclei v99 unknown future format without brackets\n",
+        ),
+        (
+            "netexec smb 192.0.2.20",
+            "nxc v99 totally-new-table-format without markers\n",
+        ),
+        (
+            "crackmapexec smb 192.0.2.20",
+            "Traceback (most recent call last):\nRuntimeError: boom\n",
+        ),
+    ]
+    log_path = tmp_path / "audit.jsonl"
+    with AuditLog(log_path) as log:
+        for cmd, raw in cases:
+            res = maybe_parse(cmd, raw, output_path="outputs/bad.log", audit=log)
+            assert res is None
+
+    records = [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(records) == len(cases)
+    assert all(r["kind"] == "parse_fallback" for r in records)
+    assert all(r["payload"]["reason"] in ("no_match", "exception") for r in records)
+    assert audit_mod.verify(log_path)
+
+
+async def test_r32_index_idempotent_dedup_and_evidence_binding(tmp_path):
+    """R32-AC03:重复执行幂等去重、证据并集追加、unverified 不变、视图掩码。"""
+    from foam.state.files import Engagement
+    from foam.tools.state import StateTool
+
+    engagement = Engagement.create(
+        tmp_path / "engagements", "R32 幂等与证据测试", engagement_id="r32-dedup"
+    )
+    ffuf_1 = maybe_parse(
+        "ffuf -u http://192.0.2.10:8080/FUZZ -of json",
+        fixture_text("ffuf_json.json"),
+        output_path="outputs/ffuf-1.log",
+    )
+    nuclei_1 = maybe_parse(
+        "nuclei -u http://web.example.com:8080 -jsonl",
+        fixture_text("nuclei_jsonl.jsonl"),
+        output_path="outputs/nuclei-1.log",
+    )
+    nuclei_2 = maybe_parse(
+        "nuclei -u http://web.example.com:8080 -jsonl",
+        fixture_text("nuclei_jsonl.jsonl"),
+        output_path="outputs/nuclei-2.log",
+    )
+    nxc_1 = maybe_parse(
+        "netexec smb 192.0.2.20-22",
+        fixture_text("netexec.txt"),
+        output_path="outputs/nxc-1.log",
+    )
+    nxc_2 = maybe_parse(
+        "nxc smb 192.0.2.20-22",
+        fixture_text("netexec.txt"),
+        output_path="outputs/nxc-2.log",
+    )
+    assert all(r is not None for r in (ffuf_1, nuclei_1, nuclei_2, nxc_1, nxc_2))
+
+    with Index(engagement.paths.index_db) as index:
+        apply_facts(index, ffuf_1.facts)
+        apply_facts(index, nuclei_1.facts)
+        apply_facts(index, nxc_1.facts)
+        counts_first = index.counts()
+
+        # 第二次同命令不同输出路径重跑:自然键幂等不增行,evidence_refs 并集追加
+        apply_facts(index, ffuf_1.facts)
+        apply_facts(index, nuclei_2.facts)
+        apply_facts(index, nxc_2.facts)
+        counts_second = index.counts()
+        assert counts_second == counts_first
+
+        vulns = index.query("vulns")["rows"]
+        creds = index.query("creds")["rows"]
+        assert len(vulns) >= 7
+        assert len(creds) == 3
+        assert all(v["verification_status"] == "unverified" for v in vulns)
+        assert all(c["verification_status"] == "unverified" for c in creds)
+
+        nuclei_rows = [v for v in vulns if v["source"] == "nuclei"]
+        assert len(nuclei_rows) == 3
+        assert all(
+            json.loads(r["evidence_refs"])
+            == ["outputs/nuclei-1.log", "outputs/nuclei-2.log"]
+            for r in nuclei_rows
+        )
+        assert all(
+            json.loads(c["evidence_refs"])
+            == ["outputs/nxc-1.log", "outputs/nxc-2.log"]
+            for c in creds
+        )
+
+    # LLM 状态工具视图掩码,落盘索引保留完整值
+    with StateTool(engagement) as tool:
+        resp = await tool.dispatch("state_query", {"kind": "creds"})
+    wire = json.dumps(resp, ensure_ascii=False)
+    for secret in ("TESTONLY-AdminPass!", "TESTONLY-WebPass2", "TESTONLY-SshPass"):
+        assert secret not in wire
+    assert all(row["secret_masked"] is True for row in resp["rows"])
+
+    conn = sqlite3.connect(engagement.paths.index_db)
+    try:
+        stored = {
+            row[0]: row[1]
+            for row in conn.execute("SELECT username, secret FROM creds")
+        }
+    finally:
+        conn.close()
+    assert stored[r"corp.example.com\admin"] == "TESTONLY-AdminPass!"
+    assert stored[r"corp.example.com\svc_web"] == "TESTONLY-WebPass2"
+    assert stored["root"] == "TESTONLY-SshPass"
+    engagement.close()
+
+
+def test_r32_unregistered_tools_zero_impact(tmp_path):
+    """R32-AC05:未注册工具(脚本/curl/feroxbuster)不受影响且零 parse_fallback。"""
+    log_path = tmp_path / "audit.jsonl"
+    with AuditLog(log_path) as log:
+        for cmd in (
+            "./custom_enum.sh 192.0.2.10",
+            "curl -s http://192.0.2.10/admin",
+            "feroxbuster -u http://192.0.2.10/",
+        ):
+            assert maybe_parse(cmd, "200 OK /admin\n", audit=log) is None
+    assert log_path.read_text(encoding="utf-8").strip() == ""

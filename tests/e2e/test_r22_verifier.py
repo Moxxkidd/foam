@@ -353,11 +353,12 @@ print(f"[INFO] fetched data logged to text files under '{{out_dir}}'", flush=Tru
 
 
 async def test_modern_multitool_generic_path_and_pty_offline_e2e(tmp_path, monkeypatch):
-    """R22-B：未注册现代工具 ffuf/nuclei 走通用输出路径 + 持久 PTY 会话独立产物验收。"""
+    """R22-B/R32-A：现代多工具 ffuf/nuclei + PTY 独立验收（未注册工具仍走通用路径）。"""
     scenarios = load_scenarios(DEFAULT_SCENARIOS_PATH)
     spec = scenarios["modern-multitool"]
-    assert "ffuf" not in PARSERS
-    assert "nuclei" not in PARSERS
+    assert "ffuf" in PARSERS
+    assert "nuclei" in PARSERS
+    assert "feroxbuster" not in PARSERS
 
     bin_dir = tmp_path / "modernbin"
     bin_dir.mkdir()

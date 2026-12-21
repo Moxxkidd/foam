@@ -1,0 +1,11 @@
+SMB         192.0.2.20      445    DC01             [*] Windows 10 / Server 2019 Build 17763 x64 (name:DC01) (domain:corp.example.com) (signing:False) (SMBv1:True)
+SMB         192.0.2.20      445    DC01             [+] corp.example.com\admin:TESTONLY-AdminPass! (Pwn3d!)
+SMB         192.0.2.20      445    DC01             [+] MS17-010: VULNERABLE
+SMB         192.0.2.20      445    DC01             [+] Enumerated shares
+SMB         192.0.2.21      445    WEB01            [*] Windows Server 2022 Build 20348 x64 (name:WEB01) (domain:corp.example.com) (signing:True) (SMBv1:False)
+SMB         192.0.2.21      445    WEB01            [-] corp.example.com\guest:TESTONLY-WrongPass STATUS_LOGON_FAILURE
+SMB         192.0.2.21      445    WEB01            [+] corp.example.com\svc_web:TESTONLY-WebPass2
+WINRM       192.0.2.20      5985   DC01             [*] http://192.0.2.20:5985/wsman
+WINRM       192.0.2.20      5985   DC01             [+] corp.example.com\admin:TESTONLY-AdminPass! (Pwn3d!)
+SSH         192.0.2.22      22     APP01            [*] SSH-2.0-OpenSSH_8.9p1 Ubuntu-3
+SSH         192.0.2.22      22     APP01            [+] root:TESTONLY-SshPass (Linux)

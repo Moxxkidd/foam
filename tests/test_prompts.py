@@ -14,6 +14,10 @@ vuln/cred)的一句话契约(自然键去重、证据先落盘、验证状态只
 R31(2026-12-17)快照更新(有意行为,见 docs/items/R31.md):「授权声明」末段
 明确 `run_command` 与 `session_open` 启动命令均经过参数级 scope 校验,
 会话内后续 `session_send` 不作参数级校验(网络层强制需 `protected` 模式)。
+
+R32-A(2026-12-21)快照更新(有意行为,见 docs/items/R32.md):「工具使用纪律」
+工作笔记 bullet 同步列出新增自动入库工具 `ffuf/nuclei/netexec/nxc/crackmapexec`,
+不新增任何攻击 playbook 或固定策略指令。
 """
 
 from __future__ import annotations
@@ -98,9 +102,9 @@ _EXPECTED_HEAD = """# 角色
   工具:state_query 查询索引(hosts/ports/creds/vulns/loot/notes;creds 的
   secret 默认掩码,完整值只在落盘索引库),state_add_note 记笔记,
   state_add_loot 登记战利品文件(须先放进 engagement 目录再登记)。
-  nmap/sqlmap/gobuster/nikto/hydra/whatweb 的命令输出会被解析层自动
-  入库:摘要直接出现在工具结果里,主机/端口/凭证/漏洞/loot 自动进
-  索引(凭证完整值落盘,视图掩码);解析未命中走通用截断视图,不影响
+  nmap/sqlmap/gobuster/nikto/hydra/whatweb/ffuf/nuclei/netexec/nxc/crackmapexec
+  的命令输出会被解析层自动入库:摘要直接出现在工具结果里,主机/端口/凭证/漏洞/
+  loot 自动进索引(凭证完整值落盘,视图掩码);解析未命中走通用截断视图,不影响
   命令执行。解析层不认的工具产出与手工发现,用 state_add_host /
   state_add_port / state_add_vuln / state_add_cred 登记进索引(按自然键
   去重,重复登记证据并集追加;证据文件须先落盘到 engagement 目录再引用;
@@ -333,3 +337,14 @@ def test_target_mode_system_prompt_and_greeting_guidance():
     )
     assert "session_send 交互不作参数级校验" in default_prompt
     assert "网络层强制需 protected 模式" in default_prompt
+
+
+def test_system_prompt_lists_r32_parsers_without_playbook():
+    """R32-A:两种模式的工具纪律均同步列出新解析器,且绝不内置固定攻击 playbook。"""
+    for guard_enabled in (True, False):
+        prompt = build_system_prompt(guard_enabled=guard_enabled, **FIXED)
+        for tool in ("ffuf", "nuclei", "netexec", "nxc", "crackmapexec"):
+            assert tool in prompt
+        assert "不是 playbook" in prompt
+        assert "解析未命中走通用截断视图" in prompt
+        assert "必须跑" not in prompt

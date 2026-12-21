@@ -1,0 +1,6 @@
+[INF] Current nuclei version: v3.3.0 (latest)
+[INF] Templates loaded for current scan: 42
+[CVE-2021-41773] [http] [high] http://192.0.2.10:8080/cgi-bin/.%2e/.%2e/etc/passwd
+[2026-12-21 08:00:00] [http-missing-security-headers:x-frame-options] [http] [info] http://192.0.2.10:8080/admin
+[openssh-detect] [network] [info] 192.0.2.10:22 ["SSH-2.0-OpenSSH_8.9p1"]
+[INF] Scan completed in 2.4s. 3 matches found.

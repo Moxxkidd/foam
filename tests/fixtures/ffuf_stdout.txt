@@ -1,0 +1,20 @@
+        /'___\  /'___\           /'___\
+       /\ \__/ /\ \__/  __  __  /\ \__/
+       \ \ ,__\\ \ ,__\/\ \/\ \ \ \ ,__\
+        \ \ \_/ \ \ \_/\ \ \_\ \ \ \ \_/
+         \ \_\   \ \_\  \ \____/  \ \_\
+          \/_/    \/_/   \/___/    \/_/
+
+       v2.1.0-dev
+________________________________________________
+
+ :: Method           : GET
+ :: URL              : http://web.example.com:8080/FUZZ
+ :: Wordlist         : FUZZ: /usr/share/wordlists/common.txt
+________________________________________________
+
+:: Progress: [10/100] :: Job [1/1] :: 0 req/sec :: Duration: [0:00:01] :: Errors: 0 ::admin                   [Status: 200, Size: 512, Words: 40, Lines: 12, Duration: 3ms]
+api                     [Status: 301, Size: 178, Words: 6, Lines: 8, Duration: 2ms]
+    | --> | http://web.example.com:8080/api/
+.htaccess               [Status: 403, Size: 277, Words: 20, Lines: 10, Duration: 2ms]
+:: Progress: [100/100] :: Job [1/1] :: 100 req/sec :: Duration: [0:00:02] :: Errors: 0 ::

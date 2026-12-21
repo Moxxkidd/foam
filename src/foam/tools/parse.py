@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import json
 import re
 import shlex
 import sqlite3
@@ -66,6 +67,12 @@ SUMMARY_LIMIT_BYTES = 500
 
 #: 常见提权/环境包装命令:识别工具名时跳过(裸包装,不带选项)。
 _WRAPPER_COMMANDS = frozenset({"sudo", "doas", "env"})
+
+#: 解析器读取额外落盘产物(-o/-je)的单文件字节上界(与 loop 预算对齐,防 OOM)。
+_PARSE_FILE_BUDGET_BYTES = 1_048_576
+
+#: ANSI 转义序列(颜色/清行等):仅在解析器文本清洗时剥离,不影响落盘原文。
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
 @dataclass
@@ -255,19 +262,80 @@ def apply_facts(index: Index, facts: list[dict[str, Any]]) -> dict[str, int]:
 
 # ================================================================ 工具函数
 
-def _host_port_from_url(url: str) -> tuple[str | None, int | None]:
-    """从 URL 取 (host, port);无显式端口按 scheme 默认。非法返回 (None, None)。"""
+def _host_port_scheme_from_url(
+    url: str,
+) -> tuple[str | None, int | None, str | None]:
+    """从 URL 取 (host, port, scheme);无显式端口按 scheme 默认。非法返回三 None。"""
     try:
         parts = urlsplit(url if "://" in url else f"http://{url}")
         host = parts.hostname
         port = parts.port  # 惰性求值:非数字端口在这里才抛 ValueError
     except ValueError:
-        return None, None
+        return None, None, None
     if host is None:
-        return None, None
+        return None, None, None
+    scheme = (parts.scheme or "http").lower()
     if port is None:
-        port = 443 if parts.scheme == "https" else 80
+        port = 443 if scheme == "https" else 80
+    return host, port, scheme
+
+
+def _host_port_from_url(url: str) -> tuple[str | None, int | None]:
+    """从 URL 取 (host, port);无显式端口按 scheme 默认。非法返回 (None, None)。"""
+    host, port, _ = _host_port_scheme_from_url(url)
     return host, port
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _cmd_option_value(command: str, flags: tuple[str, ...]) -> str | None:
+    """从命令行取指定选项值(支持 `-f val` / `-f=val` / `--flag val`)。"""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    for idx, token in enumerate(tokens):
+        for flag in flags:
+            if token == flag and idx + 1 < len(tokens):
+                return tokens[idx + 1]
+            if token.startswith(flag + "="):
+                return token[len(flag) + 1 :]
+    return None
+
+
+def _read_bounded_file(path_str: str | None) -> str | None:
+    """有界读取工具自产 JSON/JSONL 文件(≤1MiB 常规文件);异常静默返 None。"""
+    if not path_str:
+        return None
+    try:
+        path = Path(path_str)
+        if not path.is_file():
+            return None
+        if path.stat().st_size > _PARSE_FILE_BUDGET_BYTES:
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _split_host_port_target(target: str) -> tuple[str | None, int | None, str | None]:
+    """解析 URL 或 `host:port` 形态目标,返回 (host, port, service)。"""
+    raw = target.strip()
+    if not raw:
+        return None, None, None
+    if "://" in raw:
+        host, port, scheme = _host_port_scheme_from_url(raw)
+        return host, port, scheme
+    # 尝试 IPv6 `[::1]:22` 或 `192.0.2.10:22`
+    try:
+        parts = urlsplit(f"tcp://{raw}")
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None, None, None
+    return host, port, None
 
 
 def _target_host_from_command(command: str) -> str | None:
@@ -925,3 +993,705 @@ def parse_whatweb(
     if len(summaries) > 3:
         summary += f" 等 {len(summaries)} 个"
     return ParsedOutput("whatweb", summary, facts)
+
+
+# ================================================================ ffuf (R32-A)
+
+_FFUF_TEXT_RE = re.compile(
+    r"^(?P<target>.+?)\s+\[Status:\s*(?P<status>\d{3}),\s*Size:\s*(?P<size>\d+)"
+    r"(?:,\s*Words:\s*(?P<words>\d+))?(?:,\s*Lines:\s*(?P<lines>\d+))?"
+    r"(?:,\s*Duration:\s*[^\]]+)?\]\s*$"
+)
+_FFUF_VERBOSE_STATUS_RE = re.compile(
+    r"^\[Status:\s*(?P<status>\d{3}),\s*Size:\s*(?P<size>\d+)"
+    r"(?:,\s*Words:\s*(?P<words>\d+))?(?:,\s*Lines:\s*(?P<lines>\d+))?"
+    r"(?:,\s*Duration:\s*[^\]]+)?\]\s*$"
+)
+_FFUF_REDIRECT_RE = re.compile(r"^\|\s*-->\s*\|\s*(?P<redirect>\S+)")
+_FFUF_URL_RE = re.compile(r"^\|\s*URL\s*\|\s*(?P<url>\S+)")
+_FFUF_BANNER_URL_RE = re.compile(r"^::\s*URL\s*:\s*(?P<url>https?://\S+)")
+_FFUF_INTERESTING = ("200", "201", "204", "301", "302", "307", "308", "401", "403")
+
+
+def _ffuf_parse_json_entries(raw: str) -> list[dict[str, Any]]:
+    """解析 ffuf JSON 对象(`{"results": [...]}`)或 `-json` JSONL 行。"""
+    stripped = raw.lstrip()
+    if not stripped:
+        return []
+    entries: list[dict[str, Any]] = []
+    if stripped.startswith("{"):
+        try:
+            doc = json.loads(stripped)
+        except json.JSONDecodeError:
+            doc = None
+        if isinstance(doc, dict):
+            results = doc.get("results")
+            if isinstance(results, list):
+                for item in results:
+                    if isinstance(item, dict) and "status" in item:
+                        entries.append(item)
+                return entries
+            if "status" in doc and ("url" in doc or "input" in doc):
+                return [doc]
+    # 回退尝试逐行 JSONL(ffuf -json 输出)
+    for line in raw.splitlines():
+        candidate = line.strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            obj = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and "status" in obj and (
+            "url" in obj or "input" in obj
+        ):
+            entries.append(obj)
+    return entries
+
+
+def _ffuf_parse_text_entries(
+    output_text: str, template_url: str | None
+) -> list[dict[str, Any]]:
+    """解析 ffuf 标准输出命中行(兼容进度条 \\r 覆写、ANSI、重定向与 -v 块)。"""
+    cleaned = _strip_ansi(output_text)
+    entries: list[dict[str, Any]] = []
+    pending_verbose: dict[str, Any] | None = None
+    for raw_line in re.split(r"[\r\n]+", cleaned):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if template_url is None:
+            bmatch = _FFUF_BANNER_URL_RE.match(line)
+            if bmatch:
+                template_url = bmatch.group("url")
+                continue
+        if line.startswith("::"):
+            continue
+        rmatch = _FFUF_REDIRECT_RE.match(line)
+        if rmatch and entries:
+            entries[-1]["redirectlocation"] = rmatch.group("redirect")
+            continue
+        umatch = _FFUF_URL_RE.match(line)
+        if umatch:
+            if pending_verbose is not None:
+                pending_verbose["url"] = umatch.group("url")
+                entries.append(pending_verbose)
+                pending_verbose = None
+            elif entries and not entries[-1].get("url"):
+                entries[-1]["url"] = umatch.group("url")
+            continue
+        vmatch = _FFUF_VERBOSE_STATUS_RE.match(line)
+        if vmatch:
+            pending_verbose = {
+                "status": int(vmatch.group("status")),
+                "length": int(vmatch.group("size")),
+            }
+            continue
+        match = _FFUF_TEXT_RE.match(line)
+        if not match:
+            continue
+        pending_verbose = None
+        target = match.group("target").strip()
+        if not target:
+            continue
+        entry: dict[str, Any] = {
+            "status": int(match.group("status")),
+            "length": int(match.group("size")),
+        }
+        if target.startswith(("http://", "https://")):
+            entry["url"] = target
+        elif template_url and "FUZZ" in template_url:
+            entry["url"] = template_url.replace("FUZZ", target, 1)
+            entry["input"] = {"FUZZ": target}
+        else:
+            entry["path"] = target if target.startswith("/") else f"/{target}"
+            if template_url:
+                entry["template_url"] = template_url
+        entries.append(entry)
+    return entries
+
+
+@register("ffuf")
+def parse_ffuf(
+    command: str, output_text: str, output_path: str | None = None
+) -> ParsedOutput | None:
+    """ffuf:支持 JSON 产物(stdout / -o 文件)、JSONL 与标准文本命中行。"""
+    template_url = _cmd_option_value(command, ("-u", "--url"))
+    entries = _ffuf_parse_json_entries(output_text)
+    if not entries:
+        out_file = _cmd_option_value(command, ("-o", "--output"))
+        file_raw = _read_bounded_file(out_file)
+        if file_raw is not None:
+            entries = _ffuf_parse_json_entries(file_raw)
+    if not entries:
+        entries = _ffuf_parse_text_entries(output_text, template_url)
+    if not entries:
+        return None
+
+    facts: list[dict[str, Any]] = []
+    seen_hosts: set[str] = set()
+    seen_ports: set[tuple[str, int, str]] = set()
+    by_status: dict[str, int] = {}
+    highlights: list[str] = []
+
+    def _record_host_port(url_str: str | None) -> None:
+        if not url_str:
+            return
+        host, port, scheme = _host_port_scheme_from_url(url_str)
+        if not host or "fuzz" in host.lower():
+            return
+        if host not in seen_hosts:
+            seen_hosts.add(host)
+            facts.append({"kind": "host", "ip": host})
+        if port is not None:
+            service = "https" if scheme == "https" else "http"
+            pkey = (host, port, service)
+            if pkey not in seen_ports:
+                seen_ports.add(pkey)
+                facts.append(
+                    {
+                        "kind": "port",
+                        "host": host,
+                        "port": port,
+                        "proto": "tcp",
+                        "service": service,
+                    }
+                )
+
+    for entry in entries:
+        try:
+            status_int = int(entry["status"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        status_str = str(status_int)
+        url = entry.get("url")
+        url_str = str(url).strip() if isinstance(url, str) and url.strip() else None
+        _record_host_port(url_str or entry.get("template_url") or template_url)
+
+        path = entry.get("path")
+        if not path and url_str:
+            try:
+                parts = urlsplit(url_str)
+                path = parts.path or "/"
+                if parts.query:
+                    path = f"{path}?{parts.query}"
+            except ValueError:
+                path = None
+        if not path:
+            inp = entry.get("input")
+            if isinstance(inp, dict) and inp:
+                first_val = str(next(iter(inp.values()))).strip()
+                path = first_val if first_val.startswith("/") else f"/{first_val}"
+            else:
+                path = "/"
+        ep_fact: dict[str, Any] = {
+            "kind": "endpoint",
+            "path": str(path),
+            "status": status_int,
+        }
+        if isinstance(entry.get("length"), int):
+            ep_fact["size"] = entry["length"]
+        redirect = entry.get("redirectlocation")
+        if isinstance(redirect, str) and redirect.strip():
+            ep_fact["redirect"] = redirect.strip()
+        if url_str:
+            ep_fact["url"] = url_str
+        facts.append(ep_fact)
+        by_status[status_str] = by_status.get(status_str, 0) + 1
+        if status_str in _FFUF_INTERESTING and status_str != "403":
+            highlights.append(f"{path}({status_str})")
+
+    endpoint_count = sum(1 for f in facts if f["kind"] == "endpoint")
+    if endpoint_count == 0:
+        return None
+    dist = " ".join(f"{s}×{n}" for s, n in sorted(by_status.items()))
+    summary = f"ffuf:命中 {endpoint_count} 条路径({dist})"
+    if highlights:
+        summary += ";亮点:" + ", ".join(highlights[:6])
+        if len(highlights) > 6:
+            summary += f" 等 {len(highlights)} 条"
+    return ParsedOutput("ffuf", summary, facts)
+
+
+# ================================================================ nuclei (R32-A)
+
+_NUCLEI_SEVERITY_ORDER = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+    "info": 4,
+    "unknown": 5,
+}
+_NUCLEI_TEXT_RE = re.compile(
+    r"^(?:\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]\s+)?"
+    r"\[(?P<tid>[^\]]+)\]\s+"
+    r"\[(?P<proto>[A-Za-z0-9_-]+)\]\s+"
+    r"\[(?P<sev>critical|high|medium|low|info|unknown)\]\s+"
+    r"(?P<target>\S+)(?:\s+(?P<extra>.*))?$",
+    re.IGNORECASE,
+)
+
+
+def _nuclei_parse_jsonl(raw: str) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        candidate = line.strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            obj = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        tid = obj.get("template-id") or obj.get("templateID")
+        if not isinstance(tid, str) or not tid.strip():
+            continue
+        info = obj.get("info") if isinstance(obj.get("info"), dict) else {}
+        sev = str(info.get("severity") or obj.get("severity") or "unknown").lower()
+        if sev not in _NUCLEI_SEVERITY_ORDER:
+            sev = "unknown"
+        name = str(info.get("name") or "").strip()
+        matcher = str(
+            obj.get("matcher-name") or obj.get("matcher_name") or ""
+        ).strip()
+        proto = str(obj.get("type") or "http").lower()
+        matched = str(
+            obj.get("matched-at")
+            or obj.get("matched")
+            or obj.get("url")
+            or obj.get("host")
+            or ""
+        ).strip()
+        host_raw = str(obj.get("host") or matched or "").strip()
+        ip_raw = str(obj.get("ip") or "").strip() or None
+        port_val: int | None = None
+        raw_port = obj.get("port")
+        if raw_port is not None and str(raw_port).strip().isdigit():
+            parsed_port = int(str(raw_port).strip())
+            if 1 <= parsed_port <= 65535:
+                port_val = parsed_port
+        hits.append(
+            {
+                "tid": f"{tid.strip()}:{matcher}" if matcher else tid.strip(),
+                "base_tid": tid.strip(),
+                "name": name,
+                "severity": sev,
+                "proto": proto,
+                "matched": matched,
+                "host_raw": host_raw,
+                "ip": ip_raw,
+                "port": port_val,
+            }
+        )
+    return hits
+
+
+def _nuclei_parse_text(raw: str) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    for raw_line in _strip_ansi(raw).splitlines():
+        line = raw_line.strip()
+        match = _NUCLEI_TEXT_RE.match(line)
+        if not match:
+            continue
+        tid = match.group("tid").strip()
+        proto = match.group("proto").strip().lower()
+        sev = match.group("sev").strip().lower()
+        target = match.group("target").strip()
+        hits.append(
+            {
+                "tid": tid,
+                "base_tid": tid.split(":", 1)[0],
+                "name": "",
+                "severity": sev,
+                "proto": proto,
+                "matched": target,
+                "host_raw": target,
+                "ip": None,
+                "port": None,
+            }
+        )
+    return hits
+
+
+@register("nuclei")
+def parse_nuclei(
+    command: str, output_text: str, output_path: str | None = None
+) -> ParsedOutput | None:
+    """nuclei:支持 JSONL(-jsonl/-j/-je)与标准文本命中行;入库恒 unverified。"""
+    hits = _nuclei_parse_jsonl(output_text)
+    if not hits:
+        je_file = _cmd_option_value(command, ("-je", "-jsonl-export", "--jsonl-export"))
+        file_raw = _read_bounded_file(je_file)
+        if file_raw is not None:
+            hits = _nuclei_parse_jsonl(file_raw)
+    if not hits:
+        hits = _nuclei_parse_text(output_text)
+    if not hits:
+        return None
+
+    cli_host = _target_host_from_command(command)
+    facts: list[dict[str, Any]] = []
+    host_facts: dict[str, dict[str, Any]] = {}
+    seen_ports: set[tuple[str, int, str]] = set()
+    seen_vulns: set[tuple[str, str]] = set()
+    by_sev: dict[str, int] = {}
+    ordered_highlights: list[tuple[int, str]] = []
+
+    def _record_host(ip: str, hostname: str | None) -> None:
+        existing = host_facts.get(ip)
+        if existing is None:
+            hfact: dict[str, Any] = {"kind": "host", "ip": ip}
+            if hostname and hostname != ip:
+                hfact["hostname"] = hostname
+            host_facts[ip] = hfact
+            facts.append(hfact)
+        elif hostname and hostname != ip and not existing.get("hostname"):
+            existing["hostname"] = hostname
+
+    for hit in hits:
+        url_host, url_port, url_service = _split_host_port_target(
+            hit["host_raw"] or hit["matched"]
+        )
+        canonical_host = hit["ip"] or url_host or cli_host
+        if not canonical_host:
+            continue
+        hostname = (
+            url_host if (hit["ip"] and url_host and url_host != hit["ip"]) else None
+        )
+        _record_host(canonical_host, hostname)
+
+        port = hit["port"] if hit["port"] is not None else url_port
+        if port is not None:
+            proto_name = hit["proto"]
+            service = url_service or (
+                proto_name
+                if proto_name
+                not in ("network", "javascript", "file", "code", "headless")
+                else "tcp"
+            )
+            pkey = (canonical_host, port, service)
+            if pkey not in seen_ports:
+                seen_ports.add(pkey)
+                facts.append(
+                    {
+                        "kind": "port",
+                        "host": canonical_host,
+                        "port": port,
+                        "proto": "tcp",
+                        "service": service,
+                    }
+                )
+
+        sev = hit["severity"]
+        title = f"[{sev}] {hit['tid']}"
+        if hit["name"] and hit["name"].lower() != hit["base_tid"].lower():
+            title += f" ({hit['name']})"
+        if hit["matched"]:
+            title += f" @ {hit['matched']}"
+
+        vkey = (canonical_host, title)
+        if vkey in seen_vulns:
+            continue
+        seen_vulns.add(vkey)
+        vuln_fact: dict[str, Any] = {
+            "kind": "vuln",
+            "host": canonical_host,
+            "vkind": "nuclei",
+            "title": title,
+            "evidence_path": output_path,
+            "source": "nuclei",
+            "confidence": sev,
+            "verification_status": "unverified",
+        }
+        if output_path:
+            vuln_fact["evidence_refs"] = [output_path]
+        facts.append(vuln_fact)
+        by_sev[sev] = by_sev.get(sev, 0) + 1
+        short_label = f"[{sev}] {hit['tid']}"
+        if hit["matched"]:
+            short_label += f" @ {hit['matched']}"
+        ordered_highlights.append((_NUCLEI_SEVERITY_ORDER.get(sev, 9), short_label))
+
+    if not seen_vulns:
+        return None
+    sev_dist = " ".join(
+        f"{s}×{by_sev[s]}"
+        for s in sorted(by_sev, key=lambda k: _NUCLEI_SEVERITY_ORDER.get(k, 9))
+    )
+    ordered_highlights.sort(key=lambda item: item[0])
+    top_items = [label for _, label in ordered_highlights[:3]]
+    summary = (
+        f"nuclei:命中 {len(seen_vulns)} 项发现({sev_dist}):" + "; ".join(top_items)
+    )
+    if len(ordered_highlights) > 3:
+        summary += f" 等 {len(ordered_highlights)} 项"
+    return ParsedOutput("nuclei", summary, facts)
+
+
+# ================================================================ netexec / cme (R32-A)
+
+_NXC_LINE_RE = re.compile(
+    r"^(?P<proto>[A-Z][A-Z0-9_-]{1,15})\s+"
+    r"(?P<ip>\d{1,3}(?:\.\d{1,3}){3}|[\w.-]+\.[A-Za-z]{2,}|\[?[0-9a-fA-F:]+\]?)\s+"
+    r"(?P<port>\d{1,5})\s+"
+    r"(?P<label>\S+)\s+"
+    r"(?P<marker>\[\*\]|\[\+\]|\[-\]|\[!\])\s*"
+    r"(?P<body>.*)$"
+)
+_NXC_PROTO_SERVICES = {
+    "SMB": "smb",
+    "WINRM": "winrm",
+    "SSH": "ssh",
+    "LDAP": "ldap",
+    "LDAPS": "ldaps",
+    "MSSQL": "mssql",
+    "RDP": "rdp",
+    "FTP": "ftp",
+    "WMI": "wmi",
+    "NFS": "nfs",
+    "VNC": "vnc",
+}
+_NXC_PORT_SERVICES = {
+    21: "ftp",
+    22: "ssh",
+    135: "wmi",
+    389: "ldap",
+    445: "smb",
+    636: "ldaps",
+    1433: "mssql",
+    3389: "rdp",
+    5985: "winrm",
+    5986: "winrm",
+}
+_NXC_META_TAG_RE = re.compile(r"\((?P<k>[A-Za-z0-9_-]+):(?P<v>[^)]*)\)")
+_NXC_TRAILING_TAG_RE = re.compile(
+    r"\s+\((?:Pwn3d!|Guest|Linux|Windows|admin|read|write|domain:[^)]*)\)\s*$",
+    re.IGNORECASE,
+)
+_NXC_NON_CRED_PREFIXES = frozenset({"http", "https", "ftp", "smb", "ldap", "ldaps"})
+_NXC_VULN_BODY_RE = re.compile(
+    r"(?:\bVULNERABLE\b|signing\s+not\s+enforced|guest\s+account\s+enabled"
+    r"|anonymous\s+login)",
+    re.IGNORECASE,
+)
+_NXC_NOT_VULN_RE = re.compile(r"\bnot\s+vulnerable\b", re.IGNORECASE)
+
+
+def _nxc_parse_cred_body(body: str) -> tuple[str, str, bool] | None:
+    """从 netexec `[+]` 行解析有效凭据 `(username, secret, is_pwned)`。
+
+    严防误抓模块/漏洞行(`MS17-010: VULNERABLE`、`Enumerated shares` 等):
+    netexec 凭据行固定形如 `domain\\user:secret` 或 `user:secret`,冒号前无空格、
+    冒号后紧跟非空白口令/哈希。
+    """
+    is_pwned = "(pwn3d!)" in body.lower()
+    cleaned = body.strip()
+    while True:
+        updated = _NXC_TRAILING_TAG_RE.sub("", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated.strip()
+    if ":" not in cleaned:
+        return None
+    principal, _, raw_val = cleaned.partition(":")
+    if not principal or not raw_val:
+        return None
+    if any(ch.isspace() for ch in principal):
+        return None
+    if principal.lower() in _NXC_NON_CRED_PREFIXES:
+        return None
+    if raw_val[0].isspace():
+        return None
+    if raw_val.lower() in ("vulnerable", "true", "false", "enabled", "disabled"):
+        return None
+    return principal, raw_val, is_pwned
+
+
+@register("netexec")
+@register("nxc")
+@register("crackmapexec")
+def parse_netexec(
+    command: str, output_text: str, output_path: str | None = None
+) -> ParsedOutput | None:
+    """netexec/nxc/crackmapexec:提存活主机、开放端口、凭据(视图掩码)与高危标记。"""
+    invoked = _tool_name(command) or "netexec"
+    tool_label = "crackmapexec" if invoked == "crackmapexec" else "netexec"
+
+    facts: list[dict[str, Any]] = []
+    host_facts: dict[str, dict[str, Any]] = {}
+    port_facts: dict[tuple[str, int], dict[str, Any]] = {}
+    seen_creds: set[tuple[str, str, str]] = set()
+    seen_vulns: set[tuple[str, str]] = set()
+    masked_creds: list[str] = []
+    vuln_highlights: list[str] = []
+
+    def _record_host(ip: str, hostname: str | None) -> None:
+        existing = host_facts.get(ip)
+        if existing is None:
+            hfact: dict[str, Any] = {"kind": "host", "ip": ip}
+            if hostname and hostname != ip:
+                hfact["hostname"] = hostname
+            host_facts[ip] = hfact
+            facts.append(hfact)
+            return
+        if hostname and hostname != ip:
+            prev = existing.get("hostname")
+            # 优先用含域名的 FQDN 覆盖裸 NetBIOS 名
+            if not prev or ("." in hostname and "." not in prev):
+                existing["hostname"] = hostname
+
+    def _record_port(
+        ip: str, port: int, service: str, version: str | None = None
+    ) -> None:
+        pkey = (ip, port)
+        existing = port_facts.get(pkey)
+        if existing is None:
+            pfact: dict[str, Any] = {
+                "kind": "port",
+                "host": ip,
+                "port": port,
+                "proto": "tcp",
+                "service": service,
+            }
+            if version:
+                pfact["version"] = version
+            port_facts[pkey] = pfact
+            facts.append(pfact)
+        elif version and not existing.get("version"):
+            existing["version"] = version
+
+    def _record_vuln(ip: str, title: str, confidence: str) -> None:
+        vkey = (ip, title)
+        if vkey in seen_vulns:
+            return
+        seen_vulns.add(vkey)
+        vfact: dict[str, Any] = {
+            "kind": "vuln",
+            "host": ip,
+            "vkind": tool_label,
+            "title": title,
+            "evidence_path": output_path,
+            "source": tool_label,
+            "confidence": confidence,
+            "verification_status": "unverified",
+        }
+        if output_path:
+            vfact["evidence_refs"] = [output_path]
+        facts.append(vfact)
+        vuln_highlights.append(title)
+
+    for raw_line in _strip_ansi(output_text).splitlines():
+        line = raw_line.strip()
+        match = _NXC_LINE_RE.match(line)
+        if not match:
+            continue
+        proto_upper = match.group("proto").upper()
+        ip = match.group("ip").strip("[]")
+        port = int(match.group("port"))
+        if not (1 <= port <= 65535):
+            continue
+        label = match.group("label").strip()
+        marker = match.group("marker")
+        body = match.group("body").strip()
+
+        meta_tags = {
+            m.group("k").lower(): m.group("v").strip()
+            for m in _NXC_META_TAG_RE.finditer(body)
+        }
+        name_tag = meta_tags.get("name")
+        domain_tag = meta_tags.get("domain")
+        hostname: str | None = None
+        if name_tag and domain_tag:
+            hostname = (
+                name_tag
+                if name_tag.lower().endswith("." + domain_tag.lower())
+                else f"{name_tag}.{domain_tag}"
+            )
+        elif name_tag:
+            hostname = name_tag
+        elif label not in ("None", "-", ip):
+            hostname = label
+        _record_host(ip, hostname)
+
+        service = _NXC_PROTO_SERVICES.get(
+            proto_upper, _NXC_PORT_SERVICES.get(port, proto_upper.lower())
+        )
+        banner: str | None = None
+        if marker == "[*]" and body and not body.startswith(("http://", "https://")):
+            stripped_banner = _NXC_META_TAG_RE.sub("", body).strip()
+            if stripped_banner:
+                banner = stripped_banner
+        _record_port(ip, port, service, banner)
+
+        if marker == "[*]":
+            if meta_tags.get("signing", "").lower() == "false":
+                _record_vuln(
+                    ip, f"{proto_upper}/{port} 未强制签名 (signing:False)", "medium"
+                )
+            if meta_tags.get("smbv1", "").lower() == "true":
+                _record_vuln(
+                    ip, f"{proto_upper}/{port} 启用 SMBv1 (SMBv1:True)", "medium"
+                )
+            continue
+
+        if marker == "[-]":
+            continue
+
+        if marker == "[+]":
+            cred_parsed = _nxc_parse_cred_body(body)
+            if cred_parsed is not None:
+                principal, raw_val, is_pwned = cred_parsed
+                ckey = (ip, principal, raw_val)
+                if ckey not in seen_creds:
+                    seen_creds.add(ckey)
+                    cfact: dict[str, Any] = {
+                        "kind": "cred",
+                        "host": ip,
+                        "username": principal,
+                        "secret": raw_val,
+                        "source": tool_label,
+                        "verification_status": "unverified",
+                    }
+                    if output_path:
+                        cfact["evidence_refs"] = [output_path]
+                    facts.append(cfact)
+                    suffix = "(Pwn3d!)" if is_pwned else ""
+                    masked_creds.append(
+                        f"{principal}/{mask_secret(raw_val)}{suffix}"
+                    )
+                if is_pwned:
+                    # 严禁将口令混入 vuln title:只带主体名与协议/端口
+                    _record_vuln(
+                        ip,
+                        f"{proto_upper}/{port} 特权访问 (Pwn3d!): {principal}",
+                        "high",
+                    )
+                continue
+            if "(pwn3d!)" in body.lower():
+                _record_vuln(ip, f"{proto_upper}/{port} 特权访问 (Pwn3d!)", "high")
+            elif _NXC_VULN_BODY_RE.search(body) and not _NXC_NOT_VULN_RE.search(body):
+                conf = "high" if "vulnerable" in body.lower() else "medium"
+                _record_vuln(ip, f"{proto_upper}/{port} {body}", conf)
+            continue
+
+        if marker == "[!]":
+            if _NXC_VULN_BODY_RE.search(body) and not _NXC_NOT_VULN_RE.search(body):
+                conf = "high" if "vulnerable" in body.lower() else "medium"
+                _record_vuln(ip, f"{proto_upper}/{port} {body}", conf)
+
+    if not host_facts:
+        return None
+    parts = [
+        f"{tool_label}:{len(host_facts)} 台存活,端口 {len(port_facts)} 个"
+    ]
+    if masked_creds:
+        shown = ", ".join(masked_creds[:3])
+        extra = f" 等 {len(masked_creds)} 组" if len(masked_creds) > 3 else ""
+        parts.append(f"凭据 {len(masked_creds)} 组({shown}{extra}——完整值已入索引)")
+    if vuln_highlights:
+        shown_v = "; ".join(vuln_highlights[:2])
+        extra_v = f" 等 {len(vuln_highlights)} 项" if len(vuln_highlights) > 2 else ""
+        parts.append(f"高危标记 {len(vuln_highlights)} 项:{shown_v}{extra_v}")
+    return ParsedOutput(tool_label, ";".join(parts), facts)
