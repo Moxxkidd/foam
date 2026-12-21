@@ -68,6 +68,8 @@ KIND_TARGET_DECLARED = "target_declared"
 KIND_MODEL_CHANGED = "model_changed"
 # R17: 持锁活动会话中操作员人工核验发现/凭证状态事件(严禁模型直接写 verified)。
 KIND_FINDING_VERIFIED = "finding_verified"
+# R30-A: protected 模式操作员显式授权/重绑/撤销受控入站回连端口事件。
+KIND_CALLBACK_PORTS_AUTHORIZED = "callback_ports_authorized"
 
 KNOWN_KINDS = frozenset(
     {
@@ -87,6 +89,7 @@ KNOWN_KINDS = frozenset(
         KIND_TARGET_DECLARED,
         KIND_MODEL_CHANGED,
         KIND_FINDING_VERIFIED,
+        KIND_CALLBACK_PORTS_AUTHORIZED,
     }
 )
 

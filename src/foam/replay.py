@@ -29,6 +29,7 @@ from foam.agent.loop import (
     KIND_RUN_STARTED,
 )
 from foam.guard.audit import (
+    KIND_CALLBACK_PORTS_AUTHORIZED,
     KIND_EXEC_DENIED,
     KIND_EXEC_REQUEST,
     KIND_EXEC_RESULT_META,
@@ -320,6 +321,25 @@ def format_record(record: dict[str, Any]) -> str:
         note = str(payload.get("note") or "").strip()
         suffix = f" · {note}" if note else ""
         return head + f"操作员核验:{record_id} {old_s}→{new_s} by {operator}{suffix}"
+    if kind == KIND_CALLBACK_PORTS_AUTHORIZED:
+        action = str(payload.get("action") or "authorized")
+        action_label = {
+            "authorized": "已授权",
+            "updated": "已重绑",
+            "revoked": "已撤销",
+        }.get(action, action)
+        proto = str(payload.get("protocol") or "tcp")
+        ports = [str(p) for p in (payload.get("ports") or [])]
+        ports_text = f"{proto}:{','.join(ports)}" if ports else "(无)"
+        cidrs = ",".join(str(c) for c in (payload.get("bound_cidrs") or [])) or "(空)"
+        return (
+            head
+            + f"受控回连端口({action_label}):{ports_text} "
+            + f"← 源 CIDR:[{cidrs}] "
+            + f"(boundary={payload.get('boundary_id') or '?'} "
+            + f"epoch={payload.get('epoch') or '?'} "
+            + f"source={payload.get('source') or '?'})"
+        )
     # 未知 kind(KNOWN_KINDS 允许后续 WP 扩展):通用摘要,不炸。
     summary = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return head + f"{kind}:{_clip(summary)}"

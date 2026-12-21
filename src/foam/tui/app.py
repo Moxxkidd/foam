@@ -100,6 +100,7 @@ from foam.agent.toolmap import render_tool_map, scan_tools
 from foam.config import get_profile, list_profiles, sanitize_url
 from foam.evidence import write_manifest
 from foam.guard.audit import (
+    KIND_CALLBACK_PORTS_AUTHORIZED,
     KIND_FINDING_VERIFIED,
     KIND_MODEL_CHANGED,
     KIND_SCOPE_CONFIRMED,
@@ -109,6 +110,7 @@ from foam.guard.audit import (
     AuditLog,
 )
 from foam.guard.network import (
+    CALLBACK_PROTOCOL,
     BoundaryError,
     ExecutionUnsupportedError,
     NetworkBoundary,
@@ -308,6 +310,7 @@ class TUIConfig:
     require_welcome: bool = False
     require_scope_ceremony: bool = False
     scope_text: str | None = None
+    callback_ports: tuple[int, ...] = ()
 
     @property
     def home_path(self) -> Path:
@@ -359,9 +362,12 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
         data = config.scope_bytes
         if data is None:
             data = render_canonical_rules(config.scope.rules).encode("utf-8")
-        boundary = NetworkBoundary.create(
-            config.scope, digest=hashlib.sha256(data).hexdigest()
-        )
+        create_kwargs: dict[str, Any] = {
+            "digest": hashlib.sha256(data).hexdigest()
+        }
+        if config.callback_ports:
+            create_kwargs["callback_ports"] = config.callback_ports
+        boundary = NetworkBoundary.create(config.scope, **create_kwargs)
         executor = ToolExecutor(boundary=boundary)
     try:
         bash = BashTool(engagement.paths.outputs, executor=executor)
@@ -378,6 +384,7 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             guard_enabled=config.scope is not None,
             targets=config.targets,
             instruction=config.instruction,
+            callback_ports=config.callback_ports,
         )
         heartbeat = HeartbeatWriter(
             engagement.paths.root, run_id="", entry="tui"
@@ -1639,6 +1646,11 @@ class MainScreen(Screen):
             lines.extend(f"  {rule}" for rule in scope.rules)
         else:
             lines.append("  (空——任何网络目标都会被拒)")
+        if app.config.execution_mode == "protected" and app.config.callback_ports:
+            ports_csv = ",".join(str(p) for p in app.config.callback_ports)
+            lines.append(
+                f"受控回连端口:TCP {ports_csv}(仅允许当前 scope CIDR 源地址入站)"
+            )
         lines.append(f"共 {len(scope.rules)} 条;修改经 /scope <描述> 确认仪式")
         self.narrative.add_notice("info", "\n".join(lines))
 
@@ -1751,6 +1763,7 @@ class MainScreen(Screen):
             index_counts=counts,
             verification_summary=verification,
             has_run=handle is not None,
+            callback_ports=app.config.callback_ports,
         )
         self.narrative.add_notice("info", report)
 
@@ -1971,6 +1984,9 @@ class TuiApp(App[None]):
             meta_items = [self.backend_label, "自由交互模式"]
         if config.execution_mode == "protected":
             meta_items.append("protected")
+            if config.callback_ports:
+                ports_csv = ",".join(str(p) for p in config.callback_ports)
+                meta_items.append(f"回连:TCP {ports_csv}")
         if str(config.instruction or "").strip():
             meta_items.append("已附加指令")
         return " · ".join(meta_items)
@@ -2722,6 +2738,8 @@ class TuiApp(App[None]):
                 mode=mode,
                 scope=self.config.scope if mode == "update" else None,
                 scope_sha256=current_sha,
+                execution_mode=self.config.execution_mode,
+                callback_ports=self.config.callback_ports,
             )
             card = ScopeConfirmCard(guard_context=guard_banner)
             main.narrative.mount_scope_card(card)
@@ -3080,10 +3098,45 @@ class TuiApp(App[None]):
             main.statusbar.set_engagement(engagement.paths.root.name, self.operator)
             main.input_dock.input_box.placeholder = _PLACEHOLDER_RUNNING
             if handle.boundary is not None:
+                cb_ports = tuple(self.config.callback_ports)
+                cb_suffix = ""
+                if cb_ports:
+                    ports_csv = ",".join(str(p) for p in cb_ports)
+                    cb_suffix = f" callback_ports={CALLBACK_PROTOCOL}:{ports_csv}"
+                    scope_digest = (engagement.metadata().get("scope") or {}).get(
+                        "sha256", ""
+                    )
+                    if not scope_digest and self.config.scope_bytes is not None:
+                        scope_digest = hashlib.sha256(
+                            self.config.scope_bytes
+                        ).hexdigest()
+                    audit.append(
+                        KIND_CALLBACK_PORTS_AUTHORIZED,
+                        {
+                            "action": "authorized",
+                            "execution_mode": "protected",
+                            "boundary_id": handle.boundary.boundary_id,
+                            "epoch": handle.boundary.epoch,
+                            "protocol": CALLBACK_PROTOCOL,
+                            "ports": list(cb_ports),
+                            "bound_cidrs": (
+                                [str(net) for net in self.config.scope.cidrs]
+                                if self.config.scope is not None
+                                else []
+                            ),
+                            "scope_digest": scope_digest,
+                            "source": (
+                                "tui_confirm"
+                                if self._scope_frozen_via_nl
+                                else "cli_flag"
+                            ),
+                            "operator": self.operator or "operator",
+                        },
+                    )
                 main.narrative.add_notice(
                     "info",
                     f"执行模式:protected boundary={handle.boundary.boundary_id} "
-                    f"epoch={handle.boundary.epoch}",
+                    f"epoch={handle.boundary.epoch}{cb_suffix}",
                 )
             if resumed_plan is not None:
                 if resumed_plan.scope is not None:
@@ -3719,6 +3772,7 @@ def main(args) -> int:
         ENV_MODEL,
         EXIT_USAGE,
         _build_backend,
+        _resolve_callback_ports,
         _resolve_execution_mode,
         _scope_from_cidr_targets,
     )
@@ -3726,6 +3780,7 @@ def main(args) -> int:
 
     try:
         _resolve_execution_mode(args)
+        callback_ports = _resolve_callback_ports(args)
         exact_workdir, engagements_dir = validate_tui_workdir_args(
             getattr(args, "workdir", None),
             getattr(args, "workdir_parent", None),
@@ -3792,6 +3847,7 @@ def main(args) -> int:
         targets=targets,
         instruction=instruction,
         scope_text=scope_text,
+        callback_ports=callback_ports,
         **kwargs,
     )
     return run_tui(config)

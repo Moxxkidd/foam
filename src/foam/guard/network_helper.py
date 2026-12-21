@@ -30,6 +30,13 @@ from typing import Any
 
 MAX_MESSAGE_SIZE = 64 * 1024
 COMMAND_TIMEOUT = 10.0
+# R30-A: 受控入站回连硬边界（仅 TCP、非特权端口、单 run 最多 16 个离散端口）。
+MIN_CALLBACK_PORT = 1024
+MAX_CALLBACK_PORT = 65535
+MAX_CALLBACK_PORTS = 16
+CALLBACK_PROTOCOL = "tcp"
+_PORT_TOKEN_RE = re.compile(r"^[1-9][0-9]{0,4}$")
+_PROC_TCP_PATHS = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
 # 锁定 root exec/UID 切换的兼容语义；root 子进程也只能获得最小 bounding set。
 REQUIRED_SECUREBITS = 0x0A
 _CAPABILITIES = (
@@ -63,6 +70,7 @@ _MANIFEST_KEYS = {
     "helper_start",
     "generation",
 }
+_OPTIONAL_MANIFEST_KEYS = {"callback_ports"}
 _CLEANED_MANIFEST = "cleaned.json"
 
 
@@ -97,8 +105,153 @@ def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def parse_callback_ports(specs: Any) -> tuple[int, ...]:
+    """解析并校验操作员显式声明的受控 TCP 回连端口（1024-65535，上限 16 个）。"""
+    if specs is None:
+        return ()
+    raw_items = [specs] if isinstance(specs, str) else list(specs)
+    ports: set[int] = set()
+    for raw in raw_items:
+        if not isinstance(raw, str) or not raw.strip() or raw != raw.strip():
+            raise ValueError(
+                f"非法回连端口声明 {raw!r}: 必须为纯端口或窄区间(如 4444 或 8000-8003)"
+            )
+        for token in raw.split(","):
+            if not token:
+                raise ValueError(f"非法回连端口声明 {raw!r}: 含空端口项")
+            if "-" in token:
+                parts = token.split("-")
+                if len(parts) != 2 or not all(
+                    _PORT_TOKEN_RE.fullmatch(p) for p in parts
+                ):
+                    raise ValueError(
+                        f"非法回连端口区间 {token!r}: "
+                        "仅支持纯十进制非特权 TCP 端口区间(1024-65535)"
+                    )
+                lo, hi = int(parts[0]), int(parts[1])
+                if lo > hi:
+                    raise ValueError(
+                        f"非法回连端口区间 {token!r}: 起始端口大于结束端口"
+                    )
+                if lo < MIN_CALLBACK_PORT or hi > MAX_CALLBACK_PORT:
+                    raise ValueError(
+                        f"回连端口 {token!r} 越界: 仅允许非特权端口 "
+                        f"{MIN_CALLBACK_PORT}-{MAX_CALLBACK_PORT}"
+                    )
+                if hi - lo + 1 > MAX_CALLBACK_PORTS:
+                    raise ValueError(
+                        f"回连端口区间 {token!r} 超过单次 run 上限 "
+                        f"{MAX_CALLBACK_PORTS} 个端口"
+                    )
+                ports.update(range(lo, hi + 1))
+            else:
+                if not _PORT_TOKEN_RE.fullmatch(token):
+                    raise ValueError(
+                        f"非法回连端口 {token!r}: 仅支持纯十进制 TCP 端口号(1024-65535)"
+                    )
+                port = int(token)
+                if port < MIN_CALLBACK_PORT or port > MAX_CALLBACK_PORT:
+                    raise ValueError(
+                        f"回连端口 {port} 越界: 仅允许非特权端口 "
+                        f"{MIN_CALLBACK_PORT}-{MAX_CALLBACK_PORT}"
+                    )
+                ports.add(port)
+            if len(ports) > MAX_CALLBACK_PORTS:
+                raise ValueError(
+                    f"授权回连端口总数超过单次 run 上限 {MAX_CALLBACK_PORTS} 个"
+                )
+    return tuple(sorted(ports))
+
+
+def normalize_callback_ports(
+    ports: Any, *, require_canonical: bool = False
+) -> tuple[int, ...]:
+    """校验并规范化回连端口整数序列；helper 协议/manifest 要求已排序去重。"""
+    if ports is None:
+        return ()
+    if require_canonical:
+        if not isinstance(ports, list) or len(ports) > MAX_CALLBACK_PORTS:
+            raise ProtocolError("callback_ports 必须是长度 <=16 的整数数组")
+        prev = 0
+        validated: list[int] = []
+        for item in ports:
+            if (
+                not isinstance(item, int)
+                or isinstance(item, bool)
+                or item < MIN_CALLBACK_PORT
+                or item > MAX_CALLBACK_PORT
+                or item <= prev
+            ):
+                raise ProtocolError(
+                    "callback_ports 必须是严格递增的 1024-65535 整数数组"
+                )
+            prev = item
+            validated.append(item)
+        return tuple(validated)
+    if isinstance(ports, (str, bytes)):
+        raise BoundaryError("callback_ports 必须是整数序列")
+    collected: set[int] = set()
+    for item in ports:
+        if (
+            not isinstance(item, int)
+            or isinstance(item, bool)
+            or item < MIN_CALLBACK_PORT
+            or item > MAX_CALLBACK_PORT
+        ):
+            raise BoundaryError(
+                f"回连端口 {item!r} 非法: 仅允许 "
+                f"{MIN_CALLBACK_PORT}-{MAX_CALLBACK_PORT} 整数"
+            )
+        collected.add(item)
+        if len(collected) > MAX_CALLBACK_PORTS:
+            raise BoundaryError(f"授权回连端口总数超过上限 {MAX_CALLBACK_PORTS}")
+    return tuple(sorted(collected))
+
+
+def find_listening_tcp_ports(
+    *,
+    proc_paths: tuple[Path, ...] = _PROC_TCP_PATHS,
+    require_present: bool = False,
+) -> frozenset[int]:
+    """只读解析 /proc/net/tcp{,6} 中处于 LISTEN(0A) 状态的本地 TCP 端口。"""
+    listening: set[int] = set()
+    found_any = False
+    for proc_path in proc_paths:
+        try:
+            text = proc_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if require_present:
+                raise BoundaryError(
+                    f"无法读取宿主机监听端口表 {proc_path}: {exc}"
+                ) from exc
+            continue
+        found_any = True
+        for line in text.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 4 or parts[3].upper() != "0A":
+                continue
+            _, sep, port_hex = parts[1].rpartition(":")
+            if not sep:
+                continue
+            try:
+                listening.add(int(port_hex, 16))
+            except ValueError:
+                continue
+    if require_present and not found_any:
+        raise BoundaryError("无法读取宿主机 /proc/net/tcp 监听表，拒绝安装回连 DNAT")
+    return frozenset(listening)
+
+
 def _validate_policy(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != {"cidrs", "dns", "digest"}:
+    required = {"cidrs", "dns", "digest"}
+    allowed = required | {"callback_ports"}
+    if (
+        not isinstance(value, dict)
+        or not required.issubset(value)
+        or not set(value).issubset(allowed)
+    ):
         raise ProtocolError("policy 字段不完整或含未知字段")
     cidrs = value["cidrs"]
     if not isinstance(cidrs, list) or len(cidrs) > 4096:
@@ -124,7 +277,17 @@ def _validate_policy(value: Any) -> dict[str, Any]:
         dns = str(address)
     if not isinstance(value["digest"], str) or len(value["digest"]) > 1024:
         raise ProtocolError("policy.digest 非法")
-    return {"cidrs": normalized, "dns": dns, "digest": value["digest"]}
+    callback_ports = list(
+        normalize_callback_ports(
+            value.get("callback_ports", []), require_canonical=True
+        )
+    )
+    return {
+        "cidrs": normalized,
+        "dns": dns,
+        "digest": value["digest"],
+        "callback_ports": callback_ports,
+    }
 
 
 def decode_request(raw: bytes) -> dict[str, Any]:
@@ -288,6 +451,15 @@ def _process_start(pid: int) -> str:
     return text.rsplit(") ", 1)[1].split()[19]
 
 
+def _pid_is_active(pid: int, start: str) -> bool:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        fields = raw.rsplit(") ", 1)[1].split()
+    except OSError:
+        return False
+    return len(fields) > 19 and fields[19] == start and fields[0] != "Z"
+
+
 def read_manifest(
     path: str | Path,
     *,
@@ -314,8 +486,17 @@ def read_manifest(
         value = json.loads(raw, object_pairs_hook=_object_without_duplicates)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise BoundaryError("manifest 格式非法") from exc
-    if not isinstance(value, dict) or set(value) != _MANIFEST_KEYS:
+    if (
+        not isinstance(value, dict)
+        or not _MANIFEST_KEYS.issubset(value)
+        or not set(value).issubset(_MANIFEST_KEYS | _OPTIONAL_MANIFEST_KEYS)
+    ):
         raise BoundaryError("manifest 字段不完整或含未知字段")
+    if "callback_ports" in value:
+        try:
+            normalize_callback_ports(value["callback_ports"], require_canonical=True)
+        except ProtocolError as exc:
+            raise BoundaryError(f"manifest callback_ports 非法: {exc}") from exc
     if value["version"] != 1 or value["boundary_id"] != expected_boundary_id:
         raise BoundaryError("manifest boundary 身份不符")
     config = resource_config(expected_boundary_id)
@@ -381,20 +562,56 @@ def render_nft_rules(
         raise BoundaryError("非法 nft 资源名")
     address4 = str(ipaddress.IPv4Address(ipv4))
     address6 = str(ipaddress.IPv6Address(ipv6))
+    callback_ports = normalize_callback_ports(
+        getattr(policy, "callback_ports", ()) or ()
+    )
+    port_set = (
+        "{ " + ", ".join(str(port) for port in callback_ports) + " }"
+        if callback_ports
+        else ""
+    )
+    v4_cidrs = [network for network in policy.cidrs if network.version == 4]
+    v6_cidrs = [network for network in policy.cidrs if network.version == 6]
     lines = [f"delete table inet {table}"] if replace else []
+    lines.append(f"table inet {table} {{")
+    if callback_ports and (v4_cidrs or v6_cidrs):
+        lines.extend(
+            [
+                "    chain prerouting {",
+                "        type nat hook prerouting priority dstnat; policy accept;",
+            ]
+        )
+        for network in v4_cidrs:
+            lines.append(
+                f'        iifname != "{interface}" iifname != "lo" '
+                f"fib daddr type local ip saddr {network} "
+                f"tcp dport {port_set} dnat ip to {address4}"
+            )
+        for network in v6_cidrs:
+            lines.append(
+                f'        iifname != "{interface}" iifname != "lo" '
+                f"fib daddr type local ip6 saddr {network} "
+                f"tcp dport {port_set} dnat ip6 to {address6}"
+            )
+        lines.append("    }")
     lines.extend(
         [
-            f"table inet {table} {{",
             "    chain forward {",
             "        type filter hook forward priority filter; policy accept;",
-            f'        oifname "{interface}" ip daddr {address4} '
-            "ct state established accept",
-            f'        oifname "{interface}" ip6 daddr {address6} '
-            "ct state established accept",
         ]
     )
     for network in policy.cidrs:
         if network.version == 4:
+            lines.append(
+                f'        oifname "{interface}" ip saddr {network} '
+                f"ip daddr {address4} ct state established accept"
+            )
+            if callback_ports:
+                lines.append(
+                    f'        iifname != "{interface}" oifname "{interface}" '
+                    f"ip saddr {network} ip daddr {address4} "
+                    f"ct status dnat tcp dport {port_set} accept"
+                )
             lines.extend(
                 [
                     f'        iifname "{interface}" ip saddr {address4} '
@@ -404,6 +621,16 @@ def render_nft_rules(
                 ]
             )
         else:
+            lines.append(
+                f'        oifname "{interface}" ip6 saddr {network} '
+                f"ip6 daddr {address6} ct state established accept"
+            )
+            if callback_ports:
+                lines.append(
+                    f'        iifname != "{interface}" oifname "{interface}" '
+                    f"ip6 saddr {network} ip6 daddr {address6} "
+                    f"ct status dnat tcp dport {port_set} accept"
+                )
             lines.extend(
                 [
                     f'        iifname "{interface}" ip6 saddr {address6} '
@@ -416,12 +643,23 @@ def render_nft_rules(
         [
             f'        iifname "{interface}" ip saddr {address4} drop',
             f'        iifname "{interface}" ip6 saddr {address6} drop',
+            f'        oifname "{interface}" ip daddr {address4} drop',
+            f'        oifname "{interface}" ip6 daddr {address6} drop',
             "    }",
             "    chain input {",
             "        type filter hook input priority filter; policy accept;",
             f'        iifname "{interface}" icmpv6 type '
             "{ nd-neighbor-solicit, nd-neighbor-advert } accept",
             f'        iifname "{interface}" drop',
+        ]
+    )
+    if callback_ports:
+        lines.append(
+            f'        iifname != "{interface}" iifname != "lo" '
+            f"fib daddr type local tcp dport {port_set} drop"
+        )
+    lines.extend(
+        [
             "    }",
             "    chain postrouting {",
             "        type nat hook postrouting priority srcnat; policy accept;",
@@ -441,6 +679,7 @@ class _Policy:
     cidrs: tuple[Any, ...]
     dns: Any
     digest: str
+    callback_ports: tuple[int, ...] = ()
 
     @classmethod
     def from_payload(cls, value: dict[str, Any]) -> _Policy:
@@ -448,6 +687,9 @@ class _Policy:
             cidrs=tuple(ipaddress.ip_network(item) for item in value["cidrs"]),
             dns=ipaddress.ip_address(value["dns"]) if value["dns"] else None,
             digest=value["digest"],
+            callback_ports=normalize_callback_ports(
+                value.get("callback_ports", []), require_canonical=True
+            ),
         )
 
 
@@ -562,10 +804,50 @@ class BoundaryHelper:
             "helper_pid": os.getpid(),
             "helper_start": _process_start(os.getpid()),
             "generation": generation,
+            "callback_ports": (
+                list(self.policy.callback_ports) if self.policy is not None else []
+            ),
         }
 
     def _write_manifest(self, generation: dict[str, Any] | None) -> None:
         write_manifest(self.manifest_path, self._manifest_value(generation))
+
+    def _check_callback_port_conflicts(self, ports: tuple[int, ...]) -> None:
+        if not ports:
+            return
+        listening = find_listening_tcp_ports(require_present=True)
+        host_conflicts = sorted(p for p in ports if p in listening)
+        if host_conflicts:
+            joined = ",".join(str(p) for p in host_conflicts)
+            raise BoundaryError(
+                f"受控回连端口 {joined} 已被宿主机 TCP 服务占用，拒绝安装 DNAT"
+            )
+        state_root = self.state_dir.parent
+        if state_root.is_dir():
+            for entry in sorted(state_root.iterdir()):
+                if (
+                    entry.name == self.config.boundary_id
+                    or not entry.is_dir()
+                    or not _BOUNDARY_RE.fullmatch(entry.name)
+                ):
+                    continue
+                peer_manifest = entry / "manifest.json"
+                if not peer_manifest.exists():
+                    continue
+                try:
+                    data = read_manifest(peer_manifest, expected_boundary_id=entry.name)
+                except BoundaryError:
+                    continue
+                if not _pid_is_active(data["helper_pid"], data["helper_start"]):
+                    continue
+                peer_ports = set(data.get("callback_ports") or ())
+                overlap = sorted(p for p in ports if p in peer_ports)
+                if overlap:
+                    joined = ",".join(str(p) for p in overlap)
+                    raise BoundaryError(
+                        f"受控回连端口 {joined} 与活动边界 {entry.name} 冲突，"
+                        "拒绝安装 DNAT"
+                    )
 
     def _install_rules(self, policy: _Policy, *, replace: bool = False) -> None:
         rules = render_nft_rules(
@@ -579,8 +861,17 @@ class BoundaryHelper:
         self.runner.run(["nft", "-f", "-"], input_text=rules)
 
     def _delete_conntrack(self) -> None:
-        for address in (self.config.ipv4, self.config.ipv6):
-            result = self.runner.run(["conntrack", "-D", "-s", address], check=False)
+        # 双向精确清除：-s(出站 orig-src)、-q(入站 DNAT reply-src)、-d(防御性)。
+        commands = (
+            ["conntrack", "-D", "-s", self.config.ipv4],
+            ["conntrack", "-D", "-q", self.config.ipv4],
+            ["conntrack", "-D", "-d", self.config.ipv4],
+            ["conntrack", "-D", "-f", "ipv6", "-s", self.config.ipv6],
+            ["conntrack", "-D", "-f", "ipv6", "-q", self.config.ipv6],
+            ["conntrack", "-D", "-f", "ipv6", "-d", self.config.ipv6],
+        )
+        for argv in commands:
+            result = self.runner.run(argv, check=False)
             if result.returncode not in (0, 1):
                 detail = (result.stderr or result.stdout).strip()
                 raise BoundaryError(f"精确删除 conntrack 失败: {detail}")
@@ -740,6 +1031,8 @@ class BoundaryHelper:
                 "helper": [name for name, _ in _CAPABILITIES],
                 "tool": [],
                 "no_new_privs": True,
+                "callback_ports": list(self.policy.callback_ports),
+                "callback_protocol": CALLBACK_PROTOCOL,
             },
         }, [self.generation.pid_namespace_fd, self.generation.mount_namespace_fd]
 
@@ -762,6 +1055,7 @@ class BoundaryHelper:
                     raise BoundaryError(
                         f"宿主机未预置 {key}=1，拒绝修改全局 forwarding"
                     )
+            self._check_callback_port_conflicts(policy.callback_ports)
             self.runner.run(["ip", "netns", "add", config.netns])
             self._netns_created = True
             self.runner.run(
@@ -902,6 +1196,10 @@ class BoundaryHelper:
         if self.policy is None:
             raise BoundaryError("boundary 尚未创建")
         policy = _Policy.from_payload(policy_value)
+        added_ports = tuple(
+            p for p in policy.callback_ports if p not in self.policy.callback_ports
+        )
+        self._check_callback_port_conflicts(added_ports)
         self._stop_generation()
         try:
             self._write_resolver(policy)
@@ -963,8 +1261,7 @@ class BoundaryHelper:
                 self._stop_generation()
         except (BoundaryError, OSError) as exc:
             errors.append(str(exc))
-        if self._nft_created:
-            self._delete_conntrack_best_effort(errors)
+        # 先删 nftables 阻断新 DNAT/转发再清双方向 conntrack，防清理窗新建流。
         deletions = []
         if self._nft_created:
             deletions.append(
@@ -985,6 +1282,8 @@ class BoundaryHelper:
                         errors.append(f"{label} 删除失败: {output.strip()}")
             except BoundaryError as exc:
                 errors.append(str(exc))
+        if self._nft_created:
+            self._delete_conntrack_best_effort(errors)
         probes = []
         if self._nft_created:
             probes.append(

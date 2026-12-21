@@ -291,6 +291,7 @@ def build_system_prompt(
     guard_enabled: bool = True,
     targets: Sequence[str] = (),
     instruction: str = "",
+    callback_ports: Sequence[int] = (),
 ) -> str:
     """构造 system prompt。
 
@@ -310,10 +311,21 @@ def build_system_prompt(
         else f"{_TOOL_MAP_HEADER}\n\n{TOOL_MAP_PLACEHOLDER}"
     )
     if execution_mode == "protected":
+        normalized_ports = sorted({int(p) for p in callback_ports})
+        if normalized_ports:
+            ports_text = ", ".join(str(p) for p in normalized_ports)
+            inbound_line = (
+                f"- 受控入站回连白名单: 仅授权 TCP {ports_text}"
+                "(仅允许来自当前已冻结 scope CIDR 的源地址入站,"
+                "非授权源 IP 与其余端口仍严格阻断;"
+                "工具在隔离 netns 内监听 0.0.0.0:<port> 或 [::]:<port>);\n"
+            )
+        else:
+            inbound_line = "- 不支持入站监听(反弹 shell、handler 等);\n"
         tool_map_section += (
             "\n\n当前执行模式:execution_mode=protected\n"
             "- 不支持 raw socket/AF_PACKET 类扫描;\n"
-            "- 不支持入站监听(反弹 shell、handler 等);\n"
+            f"{inbound_line}"
             "- scope 仅支持 CIDR,主机名/通配域/URL 不进入 protected 网络边界。"
         )
     if not guard_enabled:

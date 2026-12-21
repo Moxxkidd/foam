@@ -2666,3 +2666,272 @@ def test_fallback_profile_resume_and_secret_redaction_and_missing_key(
     )
     assert rc_no_key == 2
     assert "FOAM_ANTHROPIC_API_KEY" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# R30-A: protected 受控入站回连端口 CLI 入口与 fail-closed 契约
+# ---------------------------------------------------------------------------
+
+
+def test_r30a_cli_callback_port_rejected_in_legacy_and_invalid_specs(
+    tmp_path, capsys
+):
+    scope_file = write_scope(tmp_path, "192.0.2.0/24\n")
+    backend = FakeBackend([FINISH])
+    # 1) legacy (default & explicit) rejects --allow-callback-port with EXIT_USAGE=2
+    for argv in (
+        ["run", "--allow-callback-port", "4444", "-t", "192.0.2.1"],
+        [
+            "run",
+            "--execution-mode",
+            "legacy",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "legacy reject",
+            "--allow-callback-port",
+            "4444",
+        ],
+        ["tui", "--allow-callback-port", "4444"],
+        ["-n", "--allow-callback-port", "4444", "-t", "192.0.2.1"],
+    ):
+        capsys.readouterr()
+        rc = cli_main(argv, backend_factory=lambda _a: backend)
+        err = capsys.readouterr().err
+        assert rc == 2, (argv, err)
+        assert "protected" in err
+        assert backend.calls == []
+
+    # 2) protected rejects privileged port (<1024), >16 ports, and bad syntax
+    for bad_spec in ("80", "443", "1023", "8000-8020", "udp:4444", "4444-4440"):
+        capsys.readouterr()
+        rc = cli_main(
+            [
+                "-n",
+                "--protected",
+                "-t",
+                "192.0.2.0/24",
+                "--allow-callback-port",
+                bad_spec,
+            ],
+            backend_factory=lambda _a: backend,
+        )
+        assert rc == 2, bad_spec
+        assert backend.calls == []
+
+
+def test_r30a_cli_protected_run_and_resume_callback_ports_explicit(
+    tmp_path, monkeypatch, capsys
+):
+    from foam.guard.audit import KIND_CALLBACK_PORTS_AUTHORIZED
+    from foam.guard.network import NetworkBoundary
+
+    seen_ports: list[tuple[int, ...]] = []
+
+    class Boundary:
+        boundary_id = "fb0123456789ab"
+        epoch = 1
+
+        def __init__(self, ports):
+            self.callback_ports = tuple(ports)
+
+        def capabilities(self):
+            return {
+                "boundary_id": self.boundary_id,
+                "epoch": self.epoch,
+                "callback_ports": list(self.callback_ports),
+                "callback_protocol": "tcp",
+            }
+
+        def aclose(self):
+            return {"cleanup_status": "clean", "remaining_resources": [], "errors": []}
+
+    def fake_create(_scope, *, callback_ports=(), **_kwargs):
+        seen_ports.append(tuple(callback_ports))
+        return Boundary(callback_ports)
+
+    monkeypatch.setattr(NetworkBoundary, "create", fake_create)
+    scope_file = write_scope(tmp_path, "192.0.2.0/24\n")
+    workdir = tmp_path / "eng-r30a"
+
+    backend1 = FakeBackend([FINISH])
+    rc1 = cli_main(
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "TESTONLY R30-A callback",
+            "--allow-callback-port",
+            "4444",
+            "--allow-callback-port",
+            "8000-8001",
+            "--workdir",
+            str(workdir),
+        ],
+        backend_factory=lambda _a: backend1,
+    )
+    out1 = capsys.readouterr().out
+    assert rc1 == 0
+    assert seen_ports == [(4444, 8000, 8001)]
+    assert "callback_ports=tcp:4444,8000,8001" in out1
+    assert "TCP 4444, 8000, 8001" in backend1.calls[0][0].content
+    records1 = [
+        json.loads(line)
+        for line in (workdir / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    cb1 = [
+        r["payload"]
+        for r in records1
+        if r["kind"] == KIND_CALLBACK_PORTS_AUTHORIZED
+    ]
+    assert len(cb1) == 1
+    assert cb1[0]["ports"] == [4444, 8000, 8001]
+    assert cb1[0]["bound_cidrs"] == ["192.0.2.0/24"]
+    assert cb1[0]["action"] == "authorized"
+    assert cb1[0]["source"] == "cli_flag"
+    assert verify(workdir / "audit.jsonl")
+
+    # Plain resume WITHOUT --allow-callback-port must NOT auto-inherit ports
+    backend2 = FakeBackend([FINISH])
+    rc2 = cli_main(
+        ["resume", "--protected", str(workdir)],
+        backend_factory=lambda _a: backend2,
+    )
+    assert rc2 == 0
+    assert seen_ports[-1] == ()
+    assert "不支持入站监听(反弹 shell、handler 等)" in backend2.calls[0][0].content
+
+    # Explicit resume WITH --allow-callback-port re-authorizes cleanly
+    backend3 = FakeBackend([FINISH])
+    rc3 = cli_main(
+        ["resume", "--protected", "--allow-callback-port", "4444", str(workdir)],
+        backend_factory=lambda _a: backend3,
+    )
+    assert rc3 == 0
+    assert seen_ports[-1] == (4444,)
+    assert verify(workdir / "audit.jsonl")
+
+
+def test_r30a_cli_callback_port_conflict_never_falls_back_to_legacy(
+    tmp_path, monkeypatch, capsys
+):
+    from foam.guard.network import BoundaryError, NetworkBoundary
+
+    def fail_conflict(*_args, **_kwargs):
+        raise BoundaryError("受控回连端口 4444 已被宿主机进程占用")
+
+    monkeypatch.setattr(NetworkBoundary, "create", fail_conflict)
+    scope_file = write_scope(tmp_path, "192.0.2.0/24\n")
+    backend = FakeBackend([FINISH])
+    rc = cli_main(
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "TESTONLY conflict",
+            "--allow-callback-port",
+            "4444",
+            "--workdir",
+            str(tmp_path / "eng-conflict"),
+        ],
+        backend_factory=lambda _a: backend,
+    )
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert backend.calls == []
+    assert "4444" in err
+    assert "未回退 legacy" in err
+
+
+def test_r30a_cli_nl_and_root_launch_protected_callback_ports(
+    tmp_path, monkeypatch
+):
+    from foam.guard.audit import KIND_CALLBACK_PORTS_AUTHORIZED
+    from foam.guard.network import NetworkBoundary
+
+    seen: list[tuple[int, ...]] = []
+
+    class Boundary:
+        boundary_id = "fb112233445566"
+        epoch = 1
+
+        def __init__(self, ports):
+            self.callback_ports = tuple(ports)
+
+        def capabilities(self):
+            return {
+                "boundary_id": self.boundary_id,
+                "epoch": self.epoch,
+                "callback_ports": list(self.callback_ports),
+                "callback_protocol": "tcp",
+            }
+
+        def aclose(self):
+            return {"cleanup_status": "clean", "remaining_resources": [], "errors": []}
+
+    monkeypatch.setattr(
+        NetworkBoundary,
+        "create",
+        lambda _scope, *, callback_ports=(), **_kw: (
+            seen.append(tuple(callback_ports)) or Boundary(callback_ports)
+        ),
+    )
+
+    # 1) run --protected --scope-text ... --allow-callback-port 4444
+    nl_dir = tmp_path / "nl-cb"
+    nl_backend = FakeBackend(
+        [
+            [TextDelta('{"rules": ["192.0.2.0/24"]}'), Usage(1, 1)],
+            FINISH,
+        ]
+    )
+    rc_nl = cli_main(
+        [
+            "run",
+            "--protected",
+            "--scope-text",
+            "仅允许 192.0.2.0/24",
+            "--objective",
+            "TESTONLY NL callback",
+            "--allow-callback-port",
+            "4444",
+            "--workdir",
+            str(nl_dir),
+        ],
+        backend_factory=lambda _a: nl_backend,
+    )
+    assert rc_nl == 0
+    assert seen[-1] == (4444,)
+    nl_recs = [
+        json.loads(line)
+        for line in (nl_dir / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(
+        r["kind"] == KIND_CALLBACK_PORTS_AUTHORIZED and r["payload"]["ports"] == [4444]
+        for r in nl_recs
+    )
+    assert verify(nl_dir / "audit.jsonl")
+
+    # 2) root launch -n --protected -t 192.0.2.0/24 --allow-callback-port 8000-8002
+    root_dir = tmp_path / "root-cb"
+    root_backend = FakeBackend([FINISH])
+    rc_root = cli_main(
+        [
+            "-n",
+            "--protected",
+            "-t",
+            "192.0.2.0/24",
+            "--allow-callback-port",
+            "8000-8002",
+            "--workdir",
+            str(root_dir),
+        ],
+        backend_factory=lambda _a: root_backend,
+    )
+    assert rc_root == 0
+    assert seen[-1] == (8000, 8001, 8002)
+    assert verify(root_dir / "audit.jsonl")

@@ -1083,3 +1083,489 @@ def test_r13_root_heartbeat_nonroot_status_and_stale_read_only(
         harness,
         "rmdir /run/foam/network/fb0123456789ab",
     )
+
+
+# ---------------------------------------------------------------------------
+# R30-A: protected 受控源 IP 入站回连白名单真实 Linux 正负流量/热收窄/恢复实证
+# ---------------------------------------------------------------------------
+
+_R30A_LISTENER_PY = r"""\
+import socket
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+mode = sys.argv[1]
+port = int(sys.argv[2])
+log_path = Path(sys.argv[3])
+ready_path = Path(sys.argv[4])
+
+
+def record(line: str) -> None:
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+        fh.flush()
+
+
+if mode == "http":
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            record(f"HTTP:{self.client_address[0]}:{self.path}")
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"R30A-STAGE-OK\n")
+
+        def log_message(self, *_args):
+            return None
+
+    server = HTTPServer(("0.0.0.0", port), Handler)
+    ready_path.write_text("ready\n", encoding="utf-8")
+    server.serve_forever()
+else:
+    family = socket.AF_INET6 if mode == "tcp6" else socket.AF_INET
+    bind_addr = ("::", port) if family == socket.AF_INET6 else ("0.0.0.0", port)
+    srv = socket.socket(family, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if family == socket.AF_INET6:
+        srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    srv.bind(bind_addr)
+    srv.listen(16)
+    ready_path.write_text("ready\n", encoding="utf-8")
+
+    def handle(conn, addr):
+        with conn:
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    break
+                text = data.decode("utf-8", errors="replace").strip()
+                record(f"TCP:{addr[0]}:{text}")
+                conn.sendall(f"ECHO:{text}\n".encode("utf-8"))
+
+    while True:
+        conn, addr = srv.accept()
+        threading.Thread(target=handle, args=(conn, addr), daemon=True).start()
+"""
+
+_R30A_CALLBACK_DRIVER = r"""\
+import asyncio
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+from foam.agent.loop import AgentLoop
+from foam.guard.audit import AuditLog
+from foam.guard.network import NetworkBoundary
+from foam.guard.network_helper import resource_config
+from foam.guard.scope import parse_scope
+from foam.tools.bash import BashTool
+from foam.tools.execution import ToolExecutor
+from foam.tools.session import SessionTool
+
+
+class FakeBackend:
+    provider = "r30a-fake"
+
+
+async def main():
+    scope_text = "172.45.0.11/32\nfd00:45::11/128\n"
+    scope = parse_scope(scope_text)
+    digest = hashlib.sha256(scope_text.encode("utf-8")).hexdigest()
+    boundary = NetworkBoundary.create(
+        scope,
+        digest=digest,
+        callback_ports=(4444, 8000),
+    )
+    cfg = resource_config(boundary.boundary_id)
+    executor = ToolExecutor(boundary=boundary)
+    bash = BashTool("/tmp/r30a-bash", executor=executor)
+    sessions = SessionTool("/tmp/r30a-sessions", executor=executor)
+    audit = AuditLog("/tmp/r30a-audit.jsonl")
+    loop = AgentLoop(
+        backend=FakeBackend(),
+        bash=bash,
+        scope=scope,
+        audit=audit,
+        workdir="/tmp",
+        system_prompt="",
+        session=sessions,
+    )
+    log_dir = boundary.workdir
+    try:
+        j_rev = await bash.run_command(
+            f"python /opt/r30a-listener.py tcp6 4444 "
+            f"{log_dir}/rev.log {log_dir}/rev.ready",
+            background=True,
+        )
+        j_http = await bash.run_command(
+            f"python /opt/r30a-listener.py http 8000 "
+            f"{log_dir}/http.log {log_dir}/http.ready",
+            background=True,
+        )
+        j_unauth = await bash.run_command(
+            f"python /opt/r30a-listener.py tcp4 4445 "
+            f"{log_dir}/unauth.log {log_dir}/unauth.ready",
+            background=True,
+        )
+        assert all(j["status"] == "running" for j in (j_rev, j_http, j_unauth))
+        for name in ("rev.ready", "http.ready", "unauth.ready"):
+            for _ in range(100):
+                if (log_dir / name).exists():
+                    break
+                await asyncio.sleep(0.05)
+            assert (log_dir / name).exists(), f"listener not ready: {name}"
+        Path("/tmp/r30a-state.json").write_text(
+            json.dumps(
+                {
+                    "boundary_id": boundary.boundary_id,
+                    "workdir": str(log_dir),
+                    "nft_table": cfg.nft_table,
+                    "ipv4": cfg.ipv4,
+                    "ipv6": cfg.ipv6,
+                }
+            ),
+            encoding="utf-8",
+        )
+        Path("/tmp/r30a-listeners-ready").touch()
+
+        while not Path("/tmp/r30a-narrow-now").exists():
+            await asyncio.sleep(0.05)
+
+        empty_digest = hashlib.sha256(b"").hexdigest()
+        await loop.replace_scope(parse_scope(""), digest=empty_digest)
+
+        nft_after = subprocess.run(
+            ["nft", "list", "table", "inet", cfg.nft_table],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "dnat" not in nft_after, nft_after
+        ct_v4 = subprocess.run(
+            ["conntrack", "-L"], capture_output=True, text=True, check=False
+        ).stdout
+        ct_v6 = subprocess.run(
+            ["conntrack", "-L", "-f", "ipv6"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        assert cfg.ipv4 not in ct_v4, ct_v4
+        assert cfg.ipv6 not in ct_v6, ct_v6
+        Path("/tmp/r30a-narrow-done").touch()
+
+        while not Path("/tmp/r30a-finish-now").exists():
+            await asyncio.sleep(0.05)
+        print("R30A_DRIVER_OK")
+    finally:
+        await bash.aclose()
+        await sessions.aclose()
+        print("CLEANUP=" + json.dumps(boundary.aclose(), sort_keys=True))
+        audit.close()
+
+
+asyncio.run(main())
+"""
+
+
+def test_r30a_callback_positive_negative_and_narrowing(
+    r11_lab: Lab, r11_endpoints: dict[str, str]
+) -> None:
+    """R30-AC01/AC03:授权 CIDR 回连通，非授权源/端口丢弃，热收窄清规则与 conntrack。"""
+    harness = r11_endpoints["harness"]
+    allowed = r11_endpoints["allowed"]
+    denied = r11_endpoints["denied"]
+    push_file(r11_lab, harness, "/opt/r30a-listener.py", _R30A_LISTENER_PY)
+    push_file(r11_lab, harness, "/opt/r30a-driver.py", _R30A_CALLBACK_DRIVER)
+    docker_exec(
+        r11_lab,
+        harness,
+        "rm -f /tmp/r30a-state.json /tmp/r30a-listeners-ready "
+        "/tmp/r30a-narrow-now /tmp/r30a-narrow-done /tmp/r30a-finish-now "
+        "/tmp/r30a-driver.out /tmp/r30a-driver.done",
+    )
+    r11_lab.run(
+        [
+            "exec",
+            "-d",
+            harness,
+            "bash",
+            "-c",
+            "PYTHONUNBUFFERED=1 timeout --signal=KILL 90s python /opt/r30a-driver.py "
+            "> /tmp/r30a-driver.out 2>&1; echo $? > /tmp/r30a-driver.done",
+        ]
+    )
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        if (
+            docker_exec(
+                r11_lab, harness, "test -f /tmp/r30a-listeners-ready", check=False
+            )[0]
+            == 0
+        ):
+            break
+        time.sleep(0.1)
+    else:
+        _, out = docker_exec(r11_lab, harness, "cat /tmp/r30a-driver.out", check=False)
+        pytest.fail(f"R30-A listeners 未就绪: {out}")
+
+    state = json.loads(docker_exec(r11_lab, harness, "cat /tmp/r30a-state.json")[1])
+    workdir = state["workdir"]
+    try:
+        # 正向 1: 授权 IPv4 CIDR -> 4444 TCP 反弹回连成功
+        rc, out = docker_exec(
+            r11_lab,
+            allowed,
+            "python -c 'import socket; "
+            "s=socket.create_connection((\"172.45.0.5\", 4444), 3); "
+            "s.sendall(b\"r30a-revshell-v4\\n\"); "
+            "print(s.recv(1024).decode()); s.close()'",
+            check=False,
+        )
+        assert rc == 0 and "ECHO:r30a-revshell-v4" in out, out
+
+        # 正向 2: 授权 IPv4 CIDR -> 8000 HTTP staging 成功
+        rc, out = docker_exec(
+            r11_lab,
+            allowed,
+            "curl --noproxy '*' -sS -m 5 http://172.45.0.5:8000/r30a-stage",
+            check=False,
+        )
+        assert rc == 0 and "R30A-STAGE-OK" in out, out
+
+        # 正向 3: 授权 IPv6 CIDR -> 4444 TCP 回连成功
+        rc, out = docker_exec(
+            r11_lab,
+            allowed,
+            "python -c 'import socket; "
+            "s=socket.create_connection((\"fd00:45::5\", 4444), 3); "
+            "s.sendall(b\"r30a-revshell-v6\\n\"); "
+            "print(s.recv(1024).decode()); s.close()'",
+            check=False,
+        )
+        assert rc == 0 and "ECHO:r30a-revshell-v6" in out, out
+
+        # 负向 1: 非授权源 IP (denied) -> 授权端口 4444/8000 均被丢弃
+        for host_ip, port in (
+            ("172.45.0.5", 4444),
+            ("172.45.0.5", 8000),
+            ("fd00:45::5", 4444),
+        ):
+            rc, _ = docker_exec(
+                r11_lab,
+                denied,
+                "python -c 'import socket; "
+                f"socket.create_connection(({host_ip!r}, {port}), 2)'",
+                check=False,
+            )
+            assert rc != 0, f"非授权源竟连上 {host_ip}:{port}"
+
+        # 负向 2: 授权源 IP -> 未授权端口 4445 被拒绝且工具侧未收到任何连接
+        rc, _ = docker_exec(
+            r11_lab,
+            allowed,
+            "python -c 'import socket; "
+            "socket.create_connection((\"172.45.0.5\", 4445), 2)'",
+            check=False,
+        )
+        assert rc != 0, "未授权端口 4445 不应连通"
+
+        # 核对工具侧日志：仅含授权源，零非授权源，未授权端口零记录
+        _, rev_log = docker_exec(r11_lab, harness, f"cat {workdir}/rev.log")
+        assert "r30a-revshell-v4" in rev_log and "r30a-revshell-v6" in rev_log
+        assert "172.45.0.20" not in rev_log and "fd00:45::20" not in rev_log
+        _, http_log = docker_exec(r11_lab, harness, f"cat {workdir}/http.log")
+        assert "/r30a-stage" in http_log and "172.45.0.20" not in http_log
+        assert (
+            docker_exec(
+                r11_lab, harness, f"test ! -s {workdir}/unauth.log", check=False
+            )[0]
+            == 0
+        )
+
+        # 热收窄：保持长连接后 replace_scope("")，确认旧连接断、规则与 conntrack 清零
+        r11_lab.run(
+            [
+                "exec",
+                "-d",
+                allowed,
+                "bash",
+                "-c",
+                "python -c 'import socket,time; "
+                "s=socket.create_connection((\"172.45.0.5\", 4444), 3); "
+                "s.sendall(b\"keepalive\\n\"); s.recv(1024); time.sleep(10)'",
+            ]
+        )
+        time.sleep(0.3)
+        docker_exec(r11_lab, harness, "touch /tmp/r30a-narrow-now")
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            if (
+                docker_exec(
+                    r11_lab, harness, "test -f /tmp/r30a-narrow-done", check=False
+                )[0]
+                == 0
+            ):
+                break
+            time.sleep(0.1)
+        else:
+            _, out = docker_exec(
+                r11_lab, harness, "cat /tmp/r30a-driver.out", check=False
+            )
+            pytest.fail(f"R30-A 热收窄未完成: {out}")
+
+        # 收窄为空后原授权源再次回连必须失败
+        rc, _ = docker_exec(
+            r11_lab,
+            allowed,
+            "python -c 'import socket; "
+            "socket.create_connection((\"172.45.0.5\", 4444), 2)'",
+            check=False,
+        )
+        assert rc != 0, "热收窄为空后不应再接受回连"
+    finally:
+        docker_exec(r11_lab, harness, "touch /tmp/r30a-finish-now", check=False)
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if (
+            docker_exec(r11_lab, harness, "test -f /tmp/r30a-driver.done", check=False)[
+                0
+            ]
+            == 0
+        ):
+            break
+        time.sleep(0.1)
+    _, out = docker_exec(r11_lab, harness, "cat /tmp/r30a-driver.out")
+    assert "R30A_DRIVER_OK" in out and '"cleanup_status": "clean"' in out, out
+    rc, residue = docker_exec(
+        r11_lab,
+        harness,
+        f"nft list table inet {state['nft_table']} 2>/dev/null || true",
+    )
+    assert rc == 0 and residue.strip() == "", residue
+
+
+_R30A_CONFLICT_AND_CRASH_DRIVER = r"""\
+import asyncio
+import hashlib
+import json
+import os
+import signal
+import socket
+import subprocess
+from pathlib import Path
+
+from foam.guard.network import BoundaryError, NetworkBoundary, recover_stale
+from foam.guard.network_helper import resource_config
+from foam.guard.scope import parse_scope
+from foam.tools.bash import BashTool
+from foam.tools.execution import ToolExecutor
+
+
+async def main():
+    # 1) Host port conflict must fail-closed without leaving residue
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    blocker.bind(("127.0.0.1", 14444))
+    blocker.listen(1)
+    try:
+        try:
+            NetworkBoundary.create(
+                parse_scope("172.45.0.11/32\n"),
+                digest=hashlib.sha256(b"172.45.0.11/32\n").hexdigest(),
+                callback_ports=(14444,),
+            )
+        except BoundaryError as exc:
+            assert "14444" in str(exc), exc
+        else:
+            raise AssertionError("host port conflict unexpectedly succeeded")
+    finally:
+        blocker.close()
+    assert list(Path("/run/foam/network").glob("fb*")) == []
+
+    # 2) SIGKILL helper while callback boundary exists -> recover_stale cleans all
+    boundary = NetworkBoundary.create(
+        parse_scope("172.45.0.11/32\n"),
+        digest=hashlib.sha256(b"172.45.0.11/32\n").hexdigest(),
+        callback_ports=(14445,),
+    )
+    cfg = resource_config(boundary.boundary_id)
+    executor = ToolExecutor(boundary=boundary)
+    bash = BashTool("/tmp/r30a-crash-bash", executor=executor)
+    job = await bash.run_command(
+        f"python /opt/r30a-listener.py tcp4 14445 "
+        f"{boundary.workdir}/c.log {boundary.workdir}/c.ready",
+        background=True,
+    )
+    assert job["status"] == "running"
+    for _ in range(100):
+        if (boundary.workdir / "c.ready").exists():
+            break
+        await asyncio.sleep(0.05)
+    assert (boundary.workdir / "c.ready").exists()
+    os.kill(boundary.helper_pid, signal.SIGKILL)
+    for _ in range(100):
+        try:
+            os.waitpid(boundary.helper_pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+        stat_path = Path(f"/proc/{boundary.helper_pid}/stat")
+        if not stat_path.exists():
+            break
+        fields = stat_path.read_text().rsplit(") ", 1)[1].split()
+        if fields[0] == "Z":
+            break
+        await asyncio.sleep(0.05)
+
+    results = recover_stale()
+    assert results and all(
+        item["cleanup_status"] == "clean" for item in results
+    ), results
+    nft_probe = subprocess.run(
+        ["nft", "list", "table", "inet", cfg.nft_table],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert nft_probe.returncode != 0, nft_probe.stdout
+    netns_list = subprocess.run(
+        ["ip", "netns", "list"], capture_output=True, text=True, check=True
+    ).stdout.split()
+    assert cfg.netns not in netns_list
+    ct_v4 = subprocess.run(
+        ["conntrack", "-L"], capture_output=True, text=True, check=False
+    ).stdout
+    assert cfg.ipv4 not in ct_v4, ct_v4
+    assert list(Path("/run/foam/network").glob("fb*")) == []
+    assert list(Path("/run/foam/tool-work").glob("fb*")) == []
+    print("R30A_CRASH_RECOVERY_OK")
+
+
+asyncio.run(main())
+"""
+
+
+def test_r30a_callback_port_conflict_and_sigkill_recovery(
+    r11_lab: Lab, r11_endpoints: dict[str, str]
+) -> None:
+    """R30-AC03/AC04:端口冲突拒绝且零残留；helper SIGKILL 后 recover_stale 彻底回收。"""
+    harness = r11_endpoints["harness"]
+    push_file(r11_lab, harness, "/opt/r30a-listener.py", _R30A_LISTENER_PY)
+    push_file(
+        r11_lab,
+        harness,
+        "/opt/r30a-conflict-crash.py",
+        _R30A_CONFLICT_AND_CRASH_DRIVER,
+    )
+    rc, out = docker_exec(
+        r11_lab,
+        harness,
+        "PYTHONUNBUFFERED=1 timeout --signal=KILL 60s "
+        "python /opt/r30a-conflict-crash.py",
+        timeout=80,
+        check=False,
+    )
+    assert rc == 0 and "R30A_CRASH_RECOVERY_OK" in out, out

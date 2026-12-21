@@ -1110,3 +1110,50 @@ def test_r31_session_open_denied_replay_stats_and_verify(tmp_path, capsys):
     assert cli_main(["verify", str(root)]) == 0
     verify_out = capsys.readouterr().out
     assert "会话审计 tracked" in verify_out
+
+
+def test_r30a_format_record_renders_callback_ports_authorized(tmp_path):
+    from foam.guard.audit import KIND_CALLBACK_PORTS_AUTHORIZED, KNOWN_KINDS
+    from foam.replay import format_record
+
+    assert KIND_CALLBACK_PORTS_AUTHORIZED in KNOWN_KINDS
+    audit_path = tmp_path / "audit.jsonl"
+    with AuditLog(audit_path) as log:
+        rec1 = log.append(
+            KIND_CALLBACK_PORTS_AUTHORIZED,
+            {
+                "action": "authorized",
+                "execution_mode": "protected",
+                "boundary_id": "fb0123456789ab",
+                "epoch": 1,
+                "protocol": "tcp",
+                "ports": [4444, 8000],
+                "bound_cidrs": ["192.0.2.0/24"],
+                "scope_digest": "ab" * 32,
+                "source": "cli_flag",
+                "operator": "cli",
+            },
+        )
+        rec2 = log.append(
+            KIND_CALLBACK_PORTS_AUTHORIZED,
+            {
+                "action": "revoked",
+                "execution_mode": "protected",
+                "boundary_id": "fb0123456789ab",
+                "epoch": 2,
+                "protocol": "tcp",
+                "ports": [],
+                "bound_cidrs": [],
+                "scope_digest": "cd" * 32,
+                "source": "scope_update",
+                "operator": "alice",
+            },
+        )
+    assert verify(audit_path)
+    line1 = format_record(rec1)
+    assert "受控回连端口" in line1
+    assert "tcp:4444,8000" in line1
+    assert "192.0.2.0/24" in line1
+    line2 = format_record(rec2)
+    assert "受控回连端口" in line2
+    assert "revoked" in line2 or "已撤销" in line2

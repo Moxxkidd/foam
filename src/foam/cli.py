@@ -175,15 +175,18 @@ from foam.evidence import (
     write_manifest,
 )
 from foam.guard.audit import (
+    KIND_CALLBACK_PORTS_AUTHORIZED,
     KIND_SCOPE_CONFIRMED,
     KIND_SCOPE_LOADED,
     KIND_TARGET_DECLARED,
     AuditLog,
 )
 from foam.guard.network import (
+    CALLBACK_PROTOCOL,
     BoundaryError,
     ExecutionUnsupportedError,
     NetworkBoundary,
+    parse_callback_ports,
     protected_remediation,
 )
 from foam.guard.scope import GuardDecision, Scope, parse_scope, scope_payload
@@ -393,6 +396,15 @@ def _add_backend_args(parser: argparse.ArgumentParser) -> None:
         "--protected",
         action="store_true",
         help="启用 protected 执行边界(等价 --execution-mode protected;不回退 legacy)",
+    )
+    parser.add_argument(
+        "--allow-callback-port",
+        action="append",
+        dest="callback_ports",
+        default=[],
+        metavar="SPEC",
+        help="仅 protected 可用(可重复):显式授权受控 TCP 回连端口/窄区间"
+        "(1024-65535,上限 16 个,仅放行当前冻结 scope CIDR 源地址入站)",
     )
 
 
@@ -1023,6 +1035,23 @@ def _resolve_execution_mode(args: argparse.Namespace) -> str:
     return str(args.execution_mode)
 
 
+def _resolve_callback_ports(args: argparse.Namespace) -> tuple[int, ...]:
+    """R30-A:校验 --allow-callback-port(仅 protected 允许;非 protected/非法即拒)。"""
+    raw_specs = getattr(args, "callback_ports", None) or ()
+    if not raw_specs:
+        return ()
+    if getattr(args, "execution_mode", "legacy") != "protected":
+        raise ConfigError(
+            "--allow-callback-port 仅适用于 protected 模式"
+            "(请显式指定 --protected 或 --execution-mode protected);"
+            "legacy 模式无网络隔离,已拒绝启动"
+        )
+    try:
+        return parse_callback_ports(raw_specs)
+    except (ValueError, BoundaryError) as exc:
+        raise ConfigError(f"--allow-callback-port 参数非法:{exc}") from None
+
+
 def _load_targets_and_instruction(
     args: argparse.Namespace,
 ) -> tuple[list[str], str]:
@@ -1171,6 +1200,7 @@ def _assemble_runtime(
     targets: Sequence[str] = (),
     instruction: str = "",
     fallback: FallbackTarget | None = None,
+    callback_ports: tuple[int, ...] = (),
 ) -> _Runtime:
     """engagement 布局 + 三组工具 + 主环的一次性装配(WP-10 接线点①③)。
 
@@ -1203,9 +1233,28 @@ def _assemble_runtime(
             raise BoundaryError(
                 "protected 模式缺少冻结 scope 边界;拒绝启动且不回退 legacy"
             )
-        boundary = NetworkBoundary.create(scope, digest=scope_digest)
+        create_kwargs: dict[str, Any] = {"digest": scope_digest}
+        if callback_ports:
+            create_kwargs["callback_ports"] = callback_ports
+        boundary = NetworkBoundary.create(scope, **create_kwargs)
         runtime.boundary = boundary
         executor = ToolExecutor(boundary=boundary)
+        if callback_ports:
+            audit.append(
+                KIND_CALLBACK_PORTS_AUTHORIZED,
+                {
+                    "action": "authorized",
+                    "execution_mode": "protected",
+                    "boundary_id": boundary.boundary_id,
+                    "epoch": boundary.epoch,
+                    "protocol": CALLBACK_PROTOCOL,
+                    "ports": list(callback_ports),
+                    "bound_cidrs": [str(net) for net in scope.cidrs],
+                    "scope_digest": scope_digest,
+                    "source": "cli_flag",
+                    "operator": "cli",
+                },
+            )
     bash = BashTool(engagement.paths.outputs, executor=executor)
     runtime.bash = bash
     session = SessionTool(engagement.paths.outputs / "sessions", executor=executor)
@@ -1226,6 +1275,7 @@ def _assemble_runtime(
         guard_enabled=scope is not None,
         targets=cleaned_targets,
         instruction=cleaned_inst,
+        callback_ports=callback_ports,
     )
     loop_kwargs: dict[str, Any] = {}
     if args.max_context_tokens is not None:
@@ -1261,9 +1311,15 @@ def _assemble_runtime(
     runtime.toolmap_line = render_startup_line(scan)
     runtime.backend = backend
     if runtime.boundary is not None:
+        cb_suffix = (
+            f" callback_ports={CALLBACK_PROTOCOL}:"
+            f"{','.join(str(p) for p in callback_ports)}"
+            if callback_ports
+            else ""
+        )
         print(
             f"[execution] mode=protected boundary={runtime.boundary.boundary_id} "
-            f"epoch={runtime.boundary.epoch}",
+            f"epoch={runtime.boundary.epoch}{cb_suffix}",
             flush=True,
         )
     elif scope is not None:
@@ -1481,6 +1537,7 @@ async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) ->
             getattr(args, "workdir", None), getattr(args, "workdir_parent", None)
         )
         _resolve_execution_mode(args)
+        callback_ports = _resolve_callback_ports(args)
         targets, instruction = _load_targets_and_instruction(args)
     except (ConfigError, ValueError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)
@@ -1499,7 +1556,11 @@ async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) ->
     resolve_backend_args(args)  # P1-1:flag > env > profile > 内置默认,就地回填
     if getattr(args, "scope_text", None) is not None:
         return await _cmd_run_nl(
-            args, backend_factory, targets=targets, instruction=instruction
+            args,
+            backend_factory,
+            targets=targets,
+            instruction=instruction,
+            callback_ports=callback_ports,
         )
 
     scope: Scope | None = None
@@ -1574,6 +1635,7 @@ async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) ->
                 targets=targets,
                 instruction=instruction,
                 fallback=fallback,
+                callback_ports=callback_ports,
             )
         except BoundaryError as exc:
             print(_format_protected_boundary_error(exc), file=sys.stderr)
@@ -1601,6 +1663,7 @@ async def _cmd_run_nl(
     *,
     targets: Sequence[str] = (),
     instruction: str = "",
+    callback_ports: tuple[int, ...] = (),
 ) -> int:
     """run --scope-text:NL 一次性编译 → 自动冻结 → 装配(headless 非交互,Q6)。
 
@@ -1696,6 +1759,7 @@ async def _cmd_run_nl(
                 targets=targets,
                 instruction=instruction,
                 fallback=fallback,
+                callback_ports=callback_ports,
             )
         except BoundaryError as exc:
             print(_format_protected_boundary_error(exc), file=sys.stderr)
@@ -1736,6 +1800,7 @@ def _resume_preflight(args: argparse.Namespace):
 async def _cmd_resume(args: argparse.Namespace, backend_factory: BackendFactory) -> int:
     try:
         _resolve_execution_mode(args)
+        callback_ports = _resolve_callback_ports(args)
     except ConfigError as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -1786,6 +1851,7 @@ async def _cmd_resume(args: argparse.Namespace, backend_factory: BackendFactory)
                 targets=targets,
                 instruction=instruction,
                 fallback=fallback,
+                callback_ports=callback_ports,
             )
         except BoundaryError as exc:
             print(_format_protected_boundary_error(exc), file=sys.stderr)
@@ -2012,6 +2078,7 @@ def _cmd_tui(args: argparse.Namespace) -> int:
             getattr(args, "workdir", None), getattr(args, "workdir_parent", None)
         )
         _resolve_execution_mode(args)
+        _resolve_callback_ports(args)
         targets, instruction = _load_targets_and_instruction(args)
     except (ConfigError, ValueError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)

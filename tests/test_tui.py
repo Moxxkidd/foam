@@ -4774,3 +4774,117 @@ async def test_r31_tui_session_open_denied_card_and_target_only_allows(tmp_path)
         header2 = await wait_card_part(card2, ".card-header")
         assert header2.startswith("✓") and "已开" in header2
         assert "护栏拒绝" not in header2
+
+
+async def test_r30a_tui_protected_callback_ports_confirm_card_displays_and_audits(
+    tmp_path, monkeypatch
+):
+    from foam.guard.audit import KIND_CALLBACK_PORTS_AUTHORIZED
+    from foam.guard.network import NetworkBoundary
+
+    seen_ports: list[tuple[int, ...]] = []
+
+    class Boundary:
+        boundary_id = "fb0123456789ab"
+        epoch = 1
+
+        def __init__(self, ports):
+            self.callback_ports = tuple(ports)
+
+        def capabilities(self):
+            return {
+                "boundary_id": self.boundary_id,
+                "epoch": self.epoch,
+                "callback_ports": list(self.callback_ports),
+                "callback_protocol": "tcp",
+            }
+
+        def aclose(self):
+            return {"cleanup_status": "clean", "remaining_resources": [], "errors": []}
+
+    def fake_create(_scope, *, callback_ports=(), **_kwargs):
+        seen_ports.append(tuple(callback_ports))
+        return Boundary(callback_ports)
+
+    monkeypatch.setattr(NetworkBoundary, "create", fake_create)
+    script = [
+        [TextDelta('{"rules": ["192.0.2.0/24"]}'), Usage(1, 1)],
+        [TextDelta("ready"), Usage(1, 1)],
+    ]
+    config = make_config(
+        tmp_path,
+        script,
+        scope=None,
+        scope_source="",
+        execution_mode="protected",
+        callback_ports=(4444, 8000),
+        wait_on_finish=True,
+    )
+    app = TuiApp(config)
+    async with app.run_test(headless=True, size=(140, 40)) as pilot:
+        main = await enter_main(app, pilot)
+        assert "回连:TCP 4444,8000" in app.banner_meta
+        app.submit_text("仅允许 192.0.2.0/24")
+        card = await wait_scope_card(main)
+        await wait_for(lambda: not card.query_one("#scope-confirm").disabled)
+        ctx_text = str(card.query_one("#scope-card-context").render())
+        assert "4444" in ctx_text and "8000" in ctx_text
+        press_card(card, "scope-confirm")
+        await wait_for(
+            lambda: app.run_handle is not None
+            and app.run_handle.loop.status == "idle"
+        )
+        assert seen_ports == [(4444, 8000)]
+        assert "TCP 4444, 8000" in config.backend.calls[1][0].content
+        app.submit_text("/scope")
+        await pilot.pause(0.1)
+        assert any("4444,8000" in n.content for n in notices_containing(main, "回连"))
+        app.submit_text("/status")
+        await pilot.pause(0.1)
+        assert any(
+            "4444,8000" in n.content for n in notices_containing(main, "受控回连")
+        )
+        records = audit_records(app)
+        cb_records = [
+            r["payload"]
+            for r in records
+            if r["kind"] == KIND_CALLBACK_PORTS_AUTHORIZED
+        ]
+        assert len(cb_records) == 1
+        assert cb_records[0]["ports"] == [4444, 8000]
+        assert cb_records[0]["bound_cidrs"] == ["192.0.2.0/24"]
+        assert cb_records[0]["source"] == "tui_confirm"
+
+
+def test_r30a_tui_main_rejects_legacy_callback_port_and_passes_protected(
+    tmp_path, monkeypatch, capsys
+):
+    from foam.cli import build_parser
+    from foam.tui import app as tui_app
+
+    captured = []
+    monkeypatch.setattr(tui_app, "run_tui", lambda cfg: captured.append(cfg) or 0)
+    monkeypatch.setenv("FOAM_LLM_API_KEY", "sk-TESTONLY")
+    monkeypatch.setenv("FOAM_LLM_BASE_URL", "https://api.example.com/v1")
+
+    parser = build_parser()
+    legacy_args = parser.parse_args(["tui", "--allow-callback-port", "4444"])
+    rc_legacy = tui_app.main(legacy_args)
+    assert rc_legacy == 2
+    assert "protected" in capsys.readouterr().err
+    assert captured == []
+
+    prot_args = parser.parse_args(
+        [
+            "tui",
+            "--protected",
+            "-t",
+            "192.0.2.0/24",
+            "--allow-callback-port",
+            "8000,4444",
+        ]
+    )
+    rc_prot = tui_app.main(prot_args)
+    assert rc_prot == 0
+    assert len(captured) == 1
+    assert captured[0].callback_ports == (4444, 8000)

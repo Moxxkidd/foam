@@ -348,3 +348,24 @@ def test_system_prompt_lists_r32_parsers_without_playbook():
         assert "不是 playbook" in prompt
         assert "解析未命中走通用截断视图" in prompt
         assert "必须跑" not in prompt
+
+
+def test_r30a_protected_prompt_reflects_authorized_callback_ports():
+    with_cb = build_system_prompt(
+        execution_mode="protected",
+        callback_ports=(4444, 8000),
+        **FIXED,
+    )
+    assert "execution_mode=protected" in with_cb
+    assert "TCP 4444, 8000" in with_cb
+    assert "仅允许来自当前已冻结 scope CIDR" in with_cb
+    assert "raw socket/AF_PACKET" in with_cb
+    assert "不支持入站监听(反弹 shell、handler 等)" not in with_cb
+    assert "不是 playbook" in with_cb
+
+    without_cb = build_system_prompt(
+        execution_mode="protected",
+        callback_ports=(),
+        **FIXED,
+    )
+    assert "不支持入站监听(反弹 shell、handler 等)" in without_cb

@@ -4591,3 +4591,103 @@ async def test_fallback_blocked_when_budget_exhausted_and_switches_at_most_once(
         len([r for r in audit_records(env_once) if r["kind"] == "model_changed"]) == 1
     )
     assert verify(env_once.audit_path)
+
+
+async def test_r30a_authorized_callback_port_not_misclassified_and_replace_audits(
+    tmp_path,
+):
+    from foam.guard.audit import KIND_CALLBACK_PORTS_AUTHORIZED
+    from foam.tools.execution import ToolExecutor
+
+    class _CallbackBoundary(_CapabilityBoundary):
+        def __init__(self, ports=(4444,)):
+            self.callback_ports = tuple(ports)
+            self.apply_calls = []
+
+        def capabilities(self):
+            return {
+                "boundary_id": self.boundary_id,
+                "epoch": self.epoch,
+                "callback_ports": list(self.callback_ports),
+                "callback_protocol": "tcp",
+            }
+
+        def apply_scope(self, scope, *, dns=None, digest="", callback_ports=None):
+            self.epoch += 1
+            if callback_ports is not None:
+                self.callback_ports = tuple(callback_ports)
+            self.apply_calls.append(
+                {
+                    "cidrs": [str(c) for c in scope.cidrs],
+                    "digest": digest,
+                    "callback_ports": self.callback_ports,
+                }
+            )
+
+    scope = parse_scope("127.0.0.0/8\n")
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    audit.append(KIND_SCOPE_LOADED, scope_payload(scope, "test.scope"))
+    boundary = _CallbackBoundary(ports=(4444,))
+    bash = BashTool(tmp_path / "outputs", executor=ToolExecutor(boundary=boundary))
+
+    async def fake_run(arguments):
+        return {
+            "job_id": "fake-cb",
+            "status": "completed",
+            "exit_code": 1,
+            "duration_ms": 5,
+            "output_view": "Permission denied",
+            "output_path": str(tmp_path / "fake.log"),
+            "sha256": None,
+            "total_bytes": 17,
+        }
+
+    registry = ToolRegistry()
+    schema = next(item for item in TOOL_SCHEMAS if item["name"] == "run_command")
+    registry.register(schema, fake_run)
+    backend = FakeBackend(
+        [
+            [
+                ToolCall("tc-ok-port", "run_command", {"command": "nc -lvnp 4444"}),
+                Usage(1, 1),
+            ],
+            [
+                ToolCall("tc-bad-port", "run_command", {"command": "nc -lvnp 9999"}),
+                Usage(1, 1),
+            ],
+            [TextDelta("done"), Usage(1, 1)],
+        ]
+    )
+    loop = AgentLoop(
+        backend=backend,
+        bash=bash,
+        scope=scope,
+        audit=audit,
+        workdir=tmp_path,
+        system_prompt="TESTONLY",
+        registry=registry,
+    )
+    env = SimpleNamespace(
+        loop=loop, backend=backend, audit=audit, audit_path=tmp_path / "audit.jsonl"
+    )
+    # 1) replace_scope re-binds callback_ports to narrowed scope and audits update
+    await loop.replace_scope(parse_scope("192.0.2.0/24\n"), digest="d-narrow")
+    assert boundary.apply_calls[-1]["callback_ports"] == (4444,)
+    cb_events = [
+        r["payload"]
+        for r in audit_records(env)
+        if r["kind"] == KIND_CALLBACK_PORTS_AUTHORIZED
+    ]
+    assert len(cb_events) == 1
+    assert cb_events[0]["action"] == "updated"
+    assert cb_events[0]["ports"] == [4444]
+    assert cb_events[0]["bound_cidrs"] == ["192.0.2.0/24"]
+
+    # 2) Run checks authorized port vs unauthorized port R14-D classification
+    res = await loop.run("check callback capability")
+    assert res.status == "finished"
+    ok_payload = json.loads(tool_messages(env, "tc-ok-port")[0].content)
+    assert "capability_error" not in ok_payload
+    bad_payload = json.loads(tool_messages(env, "tc-bad-port")[0].content)
+    assert bad_payload["capability_error"]["category"] == "inbound_listen"
+    assert verify(env.audit_path)

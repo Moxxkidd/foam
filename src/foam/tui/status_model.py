@@ -745,21 +745,36 @@ def build_scope_guard_context(
     mode: str,
     scope: Any | None,
     scope_sha256: str | None = None,
+    execution_mode: str = "legacy",
+    callback_ports: Sequence[int] = (),
 ) -> tuple[str, str]:
     """构造 scope 确认卡横幅与侧栏姿态说明(覆盖 scope_guard 与 target_only 两前态)。"""
+    ports = sorted({int(p) for p in callback_ports})
+    cb_banner = ""
+    cb_posture = ""
+    if execution_mode == "protected" and ports:
+        ports_csv = ",".join(str(p) for p in ports)
+        cb_banner = (
+            f"\n受控入站回连端口: TCP {ports_csv}"
+            "（确认冻结后仅允许所确认 scope CIDR 源地址入站，"
+            "非授权源 IP 与其余端口严格阻断）"
+        )
+        cb_posture = f"·回连TCP:{ports_csv}"
     if mode == "update" and scope is not None:
         sha12 = (scope_sha256 or "")[:12] or "unknown"
         banner = (
             f"当前生效护栏: scope_guard(共 {len(scope.rules)} 条规则, "
             f"sha256:{sha12}) —— 编译与确认期间旧范围仍在执行,确认冻结后才换代。"
+            f"{cb_banner}"
         )
-        posture = f"scope_guard({len(scope.rules)}条,{sha12})旧范围仍在执行"
+        posture = f"scope_guard({len(scope.rules)}条,{sha12})旧范围仍在执行{cb_posture}"
         return banner, posture
     banner = (
         "当前执行态: target_only(尚未启用参数级硬护栏) —— "
         "编译与确认期间暂未启用参数级拦截,确认冻结后才生效。"
+        f"{cb_banner}"
     )
-    return banner, "target_only(未启用硬护栏,冻结后生效)"
+    return banner, f"target_only(未启用硬护栏,冻结后生效){cb_posture}"
 
 
 def _budget_resume_flag(stop_reason: str) -> str:
@@ -853,6 +868,7 @@ def format_status_report(
     index_counts: dict[str, int] | None = None,
     verification_summary: dict[str, dict[str, int]] | None = None,
     has_run: bool = True,
+    callback_ports: Sequence[int] = (),
 ) -> str:
     """构造 /status 通知内容:清晰分离执行投影、阶段来源、索引事实与模型表述。"""
     badge, _ = status_bar_badge(snap)
@@ -880,6 +896,11 @@ def format_status_report(
         )
     lines.append(f"业务阶段 {snap.phase or '未记录'} (来源 ENGAGEMENT.md)")
     lines.append(f"执行模式 {execution_mode} · 护栏 {guard_mode}")
+    if execution_mode == "protected" and callback_ports:
+        ports_csv = ",".join(str(p) for p in sorted({int(p) for p in callback_ports}))
+        lines.append(
+            f"受控回连端口 TCP {ports_csv}(仅允许当前已冻结 scope CIDR 源地址入站)"
+        )
     if has_run:
         if context_used is not None:
             lines.append(f"context 估算 {context_used}/{context_limit} tokens")

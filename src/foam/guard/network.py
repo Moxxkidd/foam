@@ -23,19 +23,31 @@ from typing import Any
 
 from foam.guard import network_helper
 from foam.guard.network_helper import (
+    CALLBACK_PROTOCOL,
+    MAX_CALLBACK_PORT,
+    MAX_CALLBACK_PORTS,
     MAX_MESSAGE_SIZE,
+    MIN_CALLBACK_PORT,
     BoundaryError,
     ExecutionUnsupportedError,
+    normalize_callback_ports,
+    parse_callback_ports,
 )
 from foam.state.heartbeat import process_is_active
 
 __all__ = [
     "BoundaryError",
+    "CALLBACK_PROTOCOL",
     "ExecutionUnsupportedError",
+    "MAX_CALLBACK_PORT",
+    "MAX_CALLBACK_PORTS",
+    "MIN_CALLBACK_PORT",
     "NetworkBoundary",
     "NetworkPolicy",
     "PROTECTED_REMEDIATION",
     "list_stale_boundaries",
+    "normalize_callback_ports",
+    "parse_callback_ports",
     "probe_protected",
     "protected_remediation",
     "recover_stale",
@@ -99,6 +111,7 @@ class NetworkPolicy:
     cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
     dns: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     digest: str = ""
+    callback_ports: tuple[int, ...] = ()
 
     @classmethod
     def from_scope(
@@ -107,6 +120,7 @@ class NetworkPolicy:
         *,
         dns: str | None = None,
         digest: str = "",
+        callback_ports: Any = (),
     ) -> NetworkPolicy:
         if scope.hosts or scope.wildcards or scope.url_prefixes:
             raise BoundaryError("protected 网络边界仅支持 CIDR；混合 scope 整体拒绝")
@@ -120,13 +134,15 @@ class NetworkPolicy:
                 raise BoundaryError("DNS 必须是显式 IP 地址") from exc
             if not any(address in network for network in scope.cidrs):
                 raise BoundaryError("DNS 必须落在某个授权 CIDR 内")
-        return cls(tuple(scope.cidrs), address, digest)
+        normalized_ports = normalize_callback_ports(callback_ports)
+        return cls(tuple(scope.cidrs), address, digest, normalized_ports)
 
     def as_payload(self) -> dict[str, Any]:
         return {
             "cidrs": [str(network) for network in self.cidrs],
             "dns": str(self.dns) if self.dns is not None else None,
             "digest": self.digest,
+            "callback_ports": list(self.callback_ports),
         }
 
 
@@ -349,6 +365,50 @@ class _ClientGeneration:
                 pass
 
 
+def _check_callback_port_conflicts(
+    ports: tuple[int, ...],
+    *,
+    state_root: Path,
+    exclude_boundary_id: str | None = None,
+) -> None:
+    """在创建或扩展受控回连端口前检查宿主机监听占用与活动边界冲突。"""
+    if not ports:
+        return
+    listening = network_helper.find_listening_tcp_ports()
+    host_conflicts = sorted(p for p in ports if p in listening)
+    if host_conflicts:
+        joined = ",".join(str(p) for p in host_conflicts)
+        raise BoundaryError(
+            f"受控回连端口 {joined} 已被宿主机 TCP 服务占用，拒绝启动"
+        )
+    if state_root.is_dir():
+        for entry in sorted(state_root.iterdir()):
+            if (
+                entry.name == exclude_boundary_id
+                or not entry.is_dir()
+                or not network_helper._BOUNDARY_RE.fullmatch(entry.name)
+            ):
+                continue
+            manifest_path = entry / "manifest.json"
+            if not manifest_path.exists():
+                continue
+            try:
+                data = network_helper.read_manifest(
+                    manifest_path, expected_boundary_id=entry.name
+                )
+            except BoundaryError:
+                continue
+            if not _process_is_active(data["helper_pid"], data["helper_start"]):
+                continue
+            peer_ports = set(data.get("callback_ports") or ())
+            overlap = sorted(p for p in ports if p in peer_ports)
+            if overlap:
+                joined = ",".join(str(p) for p in overlap)
+                raise BoundaryError(
+                    f"受控回连端口 {joined} 与活动边界 {entry.name} 冲突，拒绝启动"
+                )
+
+
 class NetworkBoundary:
     """一个 run 的网络与代际所有权；所有管理操作同步且有超时。"""
 
@@ -396,10 +456,13 @@ class NetworkBoundary:
         *,
         dns: str | None = None,
         digest: str = "",
+        callback_ports: Any = (),
         state_root: str | Path | None = None,
         work_root: str | Path | None = None,
     ) -> NetworkBoundary:
-        policy = NetworkPolicy.from_scope(scope, dns=dns, digest=digest)
+        policy = NetworkPolicy.from_scope(
+            scope, dns=dns, digest=digest, callback_ports=callback_ports
+        )
         _require_supported()
         preflight = getattr(_HelperTransport, "preflight", None)
         if preflight is not None:
@@ -416,6 +479,7 @@ class NetworkBoundary:
         failed = [item for item in recovered if item["cleanup_status"] != "clean"]
         if failed:
             raise BoundaryError(f"历史 boundary 恢复未完成，拒绝新 run: {failed}")
+        _check_callback_port_conflicts(policy.callback_ports, state_root=state_base)
         transport = None
         generation = None
         fds = []
@@ -502,6 +566,10 @@ class NetworkBoundary:
     def mount_namespace_fd(self) -> int:
         return self._active_generation().mount_namespace_fd
 
+    @property
+    def callback_ports(self) -> tuple[int, ...]:
+        return self._policy.callback_ports
+
     def capabilities(self) -> dict[str, Any]:
         return dict(self._capabilities)
 
@@ -565,14 +633,34 @@ class NetworkBoundary:
             generation.close()
 
     def apply_scope(
-        self, scope: Any, *, dns: str | None = None, digest: str = ""
+        self,
+        scope: Any,
+        *,
+        dns: str | None = None,
+        digest: str = "",
+        callback_ports: Any = None,
     ) -> None:
         if self._failed or self._closed_result is not None:
             raise BoundaryError("边界已失败或关闭，拒绝恢复旧执行")
         generation = None
         fds = []
         try:
-            policy = NetworkPolicy.from_scope(scope, dns=dns, digest=digest)
+            effective_ports = (
+                self._policy.callback_ports
+                if callback_ports is None
+                else callback_ports
+            )
+            policy = NetworkPolicy.from_scope(
+                scope, dns=dns, digest=digest, callback_ports=effective_ports
+            )
+            added_ports = tuple(
+                p for p in policy.callback_ports if p not in self._policy.callback_ports
+            )
+            _check_callback_port_conflicts(
+                added_ports,
+                state_root=self._state_dir.parent,
+                exclude_boundary_id=self.boundary_id,
+            )
             response, fds = self._transport.request(
                 {"op": "apply", "policy": policy.as_payload()}, fd_count=2
             )

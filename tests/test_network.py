@@ -864,3 +864,385 @@ def test_list_stale_boundaries_is_read_only_and_never_recovers(
         for path in state.rglob("*")
     }
     assert after == before
+
+
+# ------------------------------------------------ R30-A controlled callbacks
+
+
+def test_r30a_parse_callback_ports_valid_and_limits():
+    parse = network.parse_callback_ports
+    assert parse([]) == ()
+    assert parse(["4444"]) == (4444,)
+    assert parse(["8000,4444", "4444", "9001-9003"]) == (
+        4444,
+        8000,
+        9001,
+        9002,
+        9003,
+    )
+    assert parse(["1024", "65535"]) == (1024, 65535)
+    assert parse(["8000-8015"]) == tuple(range(8000, 8016))  # 16 ports exact cap
+
+    for bad in (
+        [""],
+        ["   "],
+        ["0"],
+        ["80"],
+        ["443"],
+        ["1023"],
+        ["65536"],
+        ["04444"],
+        ["-4444"],
+        ["4444-4440"],
+        ["8000-8016"],  # 17 ports > cap 16
+        ["tcp:4444"],
+        ["udp:4444"],
+        ["4444/tcp"],
+        ["4444:8444"],
+        ["abc"],
+        ["4444,"],
+        ["4444,,8000"],
+        [f"{p}" for p in range(8000, 8017)],  # 17 distinct ports
+    ):
+        with pytest.raises((ValueError, BoundaryError)):
+            parse(bad)
+
+
+def test_r30a_policy_and_protocol_validate_callback_ports():
+    policy = NetworkPolicy.from_scope(
+        parse_scope("192.0.2.0/24\n2001:db8::/32"),
+        callback_ports=(8000, 4444),
+        digest="sha256:r30a",
+    )
+    assert policy.callback_ports == (4444, 8000)
+    payload = policy.as_payload()
+    assert payload["callback_ports"] == [4444, 8000]
+
+    decoded = network_helper.decode_request(
+        json.dumps({"op": "create", "policy": payload}, separators=(",", ":")).encode()
+    )
+    assert decoded["policy"]["callback_ports"] == [4444, 8000]
+
+    # Backward compat: omitted callback_ports defaults to []
+    legacy_req = network_helper.decode_request(
+        json.dumps(
+            {
+                "op": "create",
+                "policy": {"cidrs": [], "dns": None, "digest": ""},
+            }
+        ).encode()
+    )
+    assert legacy_req["policy"]["callback_ports"] == []
+
+    for bad_ports in (
+        "4444",
+        [True],
+        [80],
+        [1023],
+        [65536],
+        [4444, 4444],
+        [8000, 4444],  # helper requires normalized sorted unique
+        list(range(8000, 8017)),
+    ):
+        with pytest.raises(network_helper.ProtocolError):
+            network_helper.decode_request(
+                json.dumps(
+                    {
+                        "op": "create",
+                        "policy": {
+                            "cidrs": ["192.0.2.0/24"],
+                            "dns": None,
+                            "digest": "",
+                            "callback_ports": bad_ports,
+                        },
+                    }
+                ).encode()
+            )
+
+
+def test_r30a_nft_rules_bind_callback_dnat_and_forward_strictly_to_scope_cidrs():
+    policy = NetworkPolicy.from_scope(
+        parse_scope("192.0.2.0/24\n2001:db8::/32"),
+        callback_ports=(4444, 8000),
+    )
+    rules = network_helper.render_nft_rules(
+        policy,
+        table="fnr30a",
+        interface="vr30a",
+        ipv4="10.255.0.2",
+        ipv6="fd11::2",
+    )
+    assert "flush ruleset" not in rules
+    assert "policy drop" not in rules
+    assert "related" not in rules
+    assert "udp dport" not in rules
+    # prerouting DNAT strictly bound to scope CIDRs + specified TCP ports
+    assert "type nat hook prerouting priority dstnat; policy accept;" in rules
+    assert (
+        'iifname != "vr30a" iifname != "lo" fib daddr type local '
+        "ip saddr 192.0.2.0/24 tcp dport { 4444, 8000 } dnat ip to 10.255.0.2"
+        in rules
+    )
+    assert (
+        'iifname != "vr30a" iifname != "lo" fib daddr type local '
+        "ip6 saddr 2001:db8::/32 tcp dport { 4444, 8000 } dnat ip6 to fd11::2"
+        in rules
+    )
+    # forward: per-CIDR established (never unscoped), per-CIDR ct status dnat + drops
+    assert (
+        'oifname "vr30a" ip saddr 192.0.2.0/24 ip daddr 10.255.0.2 '
+        "ct state established accept" in rules
+    )
+    assert (
+        'oifname "vr30a" ip daddr 10.255.0.2 ct state established accept' not in rules
+    )
+    assert (
+        'iifname != "vr30a" oifname "vr30a" ip saddr 192.0.2.0/24 '
+        "ip daddr 10.255.0.2 ct status dnat tcp dport { 4444, 8000 } accept"
+        in rules
+    )
+    assert (
+        'iifname != "vr30a" oifname "vr30a" ip6 saddr 2001:db8::/32 '
+        "ip6 daddr fd11::2 ct status dnat tcp dport { 4444, 8000 } accept"
+        in rules
+    )
+    assert 'oifname "vr30a" ip daddr 10.255.0.2 drop' in rules
+    assert 'oifname "vr30a" ip6 daddr fd11::2 drop' in rules
+    # input: unauthorized sources to callback ports silently dropped
+    assert (
+        'iifname != "vr30a" iifname != "lo" fib daddr type local '
+        "tcp dport { 4444, 8000 } drop" in rules
+    )
+
+    # Narrowed to empty CIDRs with callback_ports still set -> zero DNAT / zero accept
+    empty_rules = network_helper.render_nft_rules(
+        NetworkPolicy.from_scope(parse_scope(""), callback_ports=(4444,)),
+        table="fnr30a",
+        interface="vr30a",
+        ipv4="10.255.0.2",
+        ipv6="fd11::2",
+        replace=True,
+    )
+    assert "chain prerouting" not in empty_rules
+    assert "dnat" not in empty_rules
+    assert "ct status dnat" not in empty_rules
+    assert 'oifname "vr30a" ip daddr 10.255.0.2 drop' in empty_rules
+
+    # Default protected (no callback_ports) -> no prerouting / no input port drop
+    default_rules = network_helper.render_nft_rules(
+        NetworkPolicy.from_scope(parse_scope("192.0.2.0/24")),
+        table="fnr30a",
+        interface="vr30a",
+        ipv4="10.255.0.2",
+        ipv6="fd11::2",
+    )
+    assert "chain prerouting" not in default_rules
+    assert "dnat" not in default_rules
+    assert "tcp dport" not in default_rules
+
+
+def test_r30a_conntrack_cleanup_deletes_both_outbound_and_inbound_dnat(tmp_path):
+    class RecordingRunner:
+        def __init__(self, rc=1):
+            self.calls = []
+            self.rc = rc
+
+        def run(self, argv, **kwargs):
+            self.calls.append(argv)
+            return SimpleNamespace(
+                returncode=self.rc, stdout="", stderr="0 flow entries"
+            )
+
+    runner = RecordingRunner(rc=1)
+    helper = make_helper(tmp_path, runner)
+    helper._delete_conntrack()
+    ipv4 = helper.config.ipv4
+    ipv6 = helper.config.ipv6
+    assert ["conntrack", "-D", "-s", ipv4] in runner.calls
+    assert ["conntrack", "-D", "-q", ipv4] in runner.calls
+    assert ["conntrack", "-D", "-d", ipv4] in runner.calls
+    assert ["conntrack", "-D", "-f", "ipv6", "-s", ipv6] in runner.calls
+    assert ["conntrack", "-D", "-f", "ipv6", "-q", ipv6] in runner.calls
+    assert ["conntrack", "-D", "-f", "ipv6", "-d", ipv6] in runner.calls
+
+    fail_helper = make_helper(tmp_path / "fail", RecordingRunner(rc=2))
+    with pytest.raises(BoundaryError, match="conntrack"):
+        fail_helper._delete_conntrack()
+
+
+def test_r30a_host_and_active_boundary_port_conflict_fails_closed(
+    tmp_path, monkeypatch
+):
+    proc_tcp = tmp_path / "tcp"
+    proc_tcp6 = tmp_path / "tcp6"
+    # 0x115C = 4444 (LISTEN=0A), 0x2328 = 9000 (ESTABLISHED=01 -> ignored)
+    proc_tcp.write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue\n"
+        "   0: 00000000:115C 00000000:0000 0A 00000000:00000000\n"
+        "   1: 0100007F:2328 0100007F:C350 01 00000000:00000000\n",
+        encoding="utf-8",
+    )
+    # 0x1F40 = 8000 (LISTEN=0A)
+    zero_v6 = "0" * 32
+    proc_tcp6.write_text(
+        "  sl  local_address                         rem_address  st\n"
+        f"   0: {zero_v6}:1F40 {zero_v6}:0000 0A\n",
+        encoding="utf-8",
+    )
+    listening = network_helper.find_listening_tcp_ports(
+        proc_paths=(proc_tcp, proc_tcp6)
+    )
+    assert listening == frozenset({4444, 8000})
+
+    monkeypatch.setattr(
+        network_helper, "find_listening_tcp_ports", lambda **_kw: frozenset({4444})
+    )
+    with pytest.raises(BoundaryError, match="4444"):
+        NetworkBoundary.create(
+            parse_scope("192.0.2.0/24"),
+            callback_ports=(4444,),
+            state_root=tmp_path / "state",
+            work_root=tmp_path / "work",
+        )
+    assert FakeTransport.instances == []
+    state_dir = tmp_path / "state"
+    assert not state_dir.exists() or list(state_dir.iterdir()) == []
+
+    # Active peer boundary manifest reserving port 8080 must also block new create
+    monkeypatch.setattr(
+        network_helper, "find_listening_tcp_ports", lambda **_kw: frozenset()
+    )
+    state_root = tmp_path / "state_peer"
+    peer_id = "fb0123456789ab"
+    peer_dir = state_root / peer_id
+    peer_dir.mkdir(parents=True, mode=0o700)
+    peer_dir.chmod(0o700)
+    peer_manifest = {**manifest_data(peer_id), "callback_ports": [8080]}
+    network_helper.write_manifest(peer_dir / "manifest.json", peer_manifest)
+    orig_read = network_helper.read_manifest
+    monkeypatch.setattr(
+        network_helper,
+        "read_manifest",
+        lambda path, *, expected_boundary_id, owner_uid=0: orig_read(
+            path, expected_boundary_id=expected_boundary_id, owner_uid=os.getuid()
+        ),
+    )
+    monkeypatch.setattr(network, "_process_is_active", lambda _pid, _start: True)
+    monkeypatch.setattr(network, "recover_stale", lambda **_kw: [])
+    with pytest.raises(BoundaryError, match="8080"):
+        NetworkBoundary.create(
+            parse_scope("192.0.2.0/24"),
+            callback_ports=(8080,),
+            state_root=state_root,
+            work_root=tmp_path / "work_peer",
+        )
+    assert FakeTransport.instances == []
+
+
+def test_r30a_manifest_callback_ports_and_legacy_v1_compat(tmp_path):
+    legacy_path = tmp_path / "legacy.json"
+    legacy_data = manifest_data()
+    legacy_path.write_text(json.dumps(legacy_data), encoding="utf-8")
+    legacy_path.chmod(0o600)
+    assert (
+        network_helper.read_manifest(
+            legacy_path,
+            expected_boundary_id=legacy_data["boundary_id"],
+            owner_uid=os.getuid(),
+        )
+        == legacy_data
+    )
+
+    new_path = tmp_path / "new.json"
+    new_data = {**manifest_data(), "callback_ports": [4444, 8000]}
+    new_path.write_text(json.dumps(new_data), encoding="utf-8")
+    new_path.chmod(0o600)
+    loaded = network_helper.read_manifest(
+        new_path,
+        expected_boundary_id=new_data["boundary_id"],
+        owner_uid=os.getuid(),
+    )
+    assert loaded["callback_ports"] == [4444, 8000]
+
+    for bad in ([80], [True], [8000, 4444], [4444, 4444], list(range(8000, 8017))):
+        bad_path = tmp_path / "bad.json"
+        bad_path.write_text(
+            json.dumps({**manifest_data(), "callback_ports": bad}), encoding="utf-8"
+        )
+        bad_path.chmod(0o600)
+        with pytest.raises(BoundaryError, match="manifest"):
+            network_helper.read_manifest(
+                bad_path,
+                expected_boundary_id=new_data["boundary_id"],
+                owner_uid=os.getuid(),
+            )
+
+
+def test_r30a_apply_scope_preserves_or_revokes_callback_ports(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        network_helper, "find_listening_tcp_ports", lambda **_kw: frozenset()
+    )
+    boundary = NetworkBoundary.create(
+        parse_scope("192.0.2.0/24"),
+        callback_ports=(4444, 8000),
+        digest="d1",
+        state_root=tmp_path / "state",
+        work_root=tmp_path / "work",
+    )
+    try:
+        assert boundary.callback_ports == (4444, 8000)
+        boundary.retire_generation()
+        boundary.apply_scope(parse_scope("192.0.2.10/32"), digest="d2")
+        assert boundary.callback_ports == (4444, 8000)
+        assert FakeTransport.instances[0].requests[-1]["policy"]["callback_ports"] == [
+            4444,
+            8000,
+        ]
+        boundary.retire_generation()
+        boundary.apply_scope(
+            parse_scope("192.0.2.10/32"), digest="d3", callback_ports=()
+        )
+        assert boundary.callback_ports == ()
+        assert FakeTransport.instances[0].requests[-1]["policy"]["callback_ports"] == []
+    finally:
+        boundary.aclose()
+
+
+def test_r30a_helper_create_port_conflict_fails_closed_with_clean_cleanup(
+    tmp_path, monkeypatch
+):
+    class OkRunner:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, argv, **kwargs):
+            self.calls.append(argv)
+            if argv[:2] == ["sysctl", "-n"]:
+                return SimpleNamespace(returncode=0, stdout="1\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    runner = OkRunner()
+    helper = make_helper(tmp_path, runner)
+    monkeypatch.setattr(
+        network_helper.shutil,
+        "which",
+        lambda *_a, **_kw: "/usr/sbin/conntrack",
+    )
+    monkeypatch.setattr(
+        network_helper,
+        "find_listening_tcp_ports",
+        lambda **_kw: frozenset({4444}),
+    )
+    with pytest.raises(BoundaryError, match="4444"):
+        helper.create(
+            {
+                "cidrs": ["192.0.2.0/24"],
+                "dns": None,
+                "digest": "d1",
+                "callback_ports": [4444],
+            }
+        )
+    # Conflict detected before creating netns/veth/nft
+    assert not any(argv[:2] == ["ip", "netns"] for argv in runner.calls)
+    assert not any(argv[:1] == ["nft"] for argv in runner.calls)
+    assert (helper.state_dir / network_helper._CLEANED_MANIFEST).exists()

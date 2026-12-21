@@ -77,6 +77,7 @@ from foam.agent.prompts import (
 from foam.agent.refusal import KIND_REFUSAL_DETECTED
 from foam.agent.refusal import detect as refusal_detect
 from foam.guard.audit import (
+    KIND_CALLBACK_PORTS_AUTHORIZED,
     KIND_EXEC_REQUEST,
     KIND_EXEC_RESULT_META,
     KIND_JOB_EXIT,
@@ -170,7 +171,33 @@ KIND_BUDGET_WARNING = "budget_warning"
 _PERMISSION_FAILURE_RE = re.compile(r"operation not permitted|permission denied", re.I)
 
 
-def _capability_command(command: str) -> dict[str, str] | None:
+def _extract_nc_listen_port(tokens: Sequence[str]) -> int | None:
+    """从 nc/ncat 监听命令提取可辨识的整数端口；无法确定返回 None。"""
+    args = list(tokens[1:])
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in ("-p", "--port") and idx + 1 < len(args):
+            return int(args[idx + 1]) if args[idx + 1].isdigit() else None
+        if tok.startswith("--port="):
+            val = tok.split("=", 1)[1]
+            return int(val) if val.isdigit() else None
+        if tok.startswith("-") and not tok.startswith("--") and "p" in tok[1:]:
+            after_p = tok[1:].split("p", 1)[1]
+            if after_p:
+                return int(after_p) if after_p.isdigit() else None
+            if idx + 1 < len(args) and args[idx + 1].isdigit():
+                return int(args[idx + 1])
+        idx += 1
+    for tok in reversed(args):
+        if tok.isdigit():
+            return int(tok)
+    return None
+
+
+def _capability_command(
+    command: str, *, callback_ports: Sequence[int] = ()
+) -> dict[str, str] | None:
     try:
         tokens = shlex.split(command)
     except ValueError:
@@ -191,6 +218,22 @@ def _capability_command(command: str) -> dict[str, str] | None:
     if tool in {"nc", "ncat"} and any(
         flag in tokens for flag in ("-l", "-lvnp")
     ):
+        allowed = {int(p) for p in callback_ports}
+        if allowed:
+            listen_port = _extract_nc_listen_port(tokens)
+            if listen_port is not None and listen_port in allowed:
+                return None
+            ports_text = ", ".join(str(p) for p in sorted(allowed))
+            return {
+                "tool": tool,
+                "category": "inbound_listen",
+                "reason": (
+                    f"protected 执行边界仅授权 TCP {ports_text} 受控入站回连,"
+                    "未授权端口或特权端口(<1024)不可用；这是能力/权限限制,"
+                    "不表示目标不存在或 scope 拒绝。"
+                ),
+                "retry_policy": "require_operator_interjection",
+            }
         return {
             "tool": tool,
             "category": "inbound_listen",
@@ -1023,7 +1066,12 @@ class AgentLoop:
         self._backend = backend
 
     async def replace_scope(
-        self, scope: Scope, *, digest: str = "", dns: str | None = None
+        self,
+        scope: Scope,
+        *,
+        digest: str = "",
+        dns: str | None = None,
+        callback_ports: Sequence[int] | None = None,
     ) -> None:
         """legacy 原子换引用；protected 停派发、杀旧代际并换新边界。"""
         if self._status in ("finished", "stopped", "killed", "error", "cancelled"):
@@ -1035,6 +1083,7 @@ class AgentLoop:
             if boundary is None:
                 self._scope = scope
                 return
+            old_ports = tuple(getattr(boundary, "callback_ports", ()) or ())
             self._dispatch_gate.clear()
             try:
                 async with self._executor.generation_transition():
@@ -1053,12 +1102,37 @@ class AgentLoop:
                     drain = await self.drain_job_exits()
                     if drain.get("errors"):
                         raise RuntimeError(f"旧 job 事件排空失败: {drain['errors']}")
+                    apply_kwargs: dict[str, Any] = {"dns": dns, "digest": digest}
+                    if callback_ports is not None:
+                        apply_kwargs["callback_ports"] = callback_ports
                     await asyncio.to_thread(
-                        boundary.apply_scope, scope, dns=dns, digest=digest
+                        boundary.apply_scope, scope, **apply_kwargs
                     )
                     if self._dispatch_stopped:
                         raise RuntimeError("run 正在收尾,拒绝恢复新代际")
                     self._scope = scope
+                    new_ports = tuple(getattr(boundary, "callback_ports", ()) or ())
+                    if old_ports or new_ports:
+                        action = (
+                            "revoked"
+                            if (old_ports and not new_ports)
+                            else "updated"
+                        )
+                        self._audit.append(
+                            KIND_CALLBACK_PORTS_AUTHORIZED,
+                            {
+                                "action": action,
+                                "execution_mode": "protected",
+                                "boundary_id": getattr(boundary, "boundary_id", ""),
+                                "epoch": getattr(boundary, "epoch", None),
+                                "protocol": "tcp",
+                                "ports": list(new_ports),
+                                "bound_cidrs": [str(net) for net in scope.cidrs],
+                                "scope_digest": digest,
+                                "source": "scope_update",
+                                "operator": self._operator or "operator",
+                            },
+                        )
                     if self._index is not None:
                         self._bash.on_job_exit = self._schedule_job_exit
             except Exception as exc:
@@ -1542,14 +1616,17 @@ class AgentLoop:
     def _protected_capability_error(
         self, command: str, result: dict[str, Any]
     ) -> dict[str, str] | None:
-        if self._executor.capabilities().get("execution_mode") != "protected":
+        caps = self._executor.capabilities()
+        if caps.get("execution_mode") != "protected":
             return None
         evidence = " ".join(
             str(result.get(key) or "") for key in ("output_view", "error")
         )
         if not _PERMISSION_FAILURE_RE.search(evidence):
             return None
-        return _capability_command(command)
+        return _capability_command(
+            command, callback_ports=tuple(caps.get("callback_ports") or ())
+        )
 
     async def _execute_tool(self, call: ToolCall) -> dict[str, Any]:
         await self._dispatch_gate.wait()
@@ -1583,8 +1660,12 @@ class AgentLoop:
                         "mode": "target_only",
                     },
                 )
-            if self._executor.capabilities().get("execution_mode") == "protected":
-                candidate = _capability_command(command)
+            caps = self._executor.capabilities()
+            if caps.get("execution_mode") == "protected":
+                candidate = _capability_command(
+                    command,
+                    callback_ports=tuple(caps.get("callback_ports") or ()),
+                )
                 key = (
                     (candidate["tool"], candidate["category"])
                     if candidate is not None
