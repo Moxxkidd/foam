@@ -4,7 +4,7 @@
 >
 > **公开能力边界声明（2026-12-21 用户裁定）**：
 > - 原 `R22-AC01`（真实 Kali 实机启动）已按 2026-12-21 用户裁定移出本条目范围；**真实 Kali 实机启动与真 Kali 实弹运行仍公开标为「未验证」**，绝不以 macOS 或离线 fixture 回归冒充真 Kali 实机结果。
-> - 多后端横向对照依赖 [R21](../items/R21.md)，在 R21 完成前不宣称多后端对照已验收；不重启已搁置的付费云基准。
+> - 多后端横向对照依赖 [R21](../items/R21.md)（R21 已完成，但当前无真实外部 API 密钥，多后端 live 横向对照仍公开标为「未验证」）；不重启已搁置的付费云基准。
 > - **镜像 digest 红线**：`scenarios.json` 绝不凭空编造镜像 digest；未实机拉取时 `image_digest` 固定为 `null`（`pending_live_pull`），待实际受控环境拉取后通过对应 `FOAM_E2E_*_DIGEST` 或 `--digest sha256:<64hex>` 显式钉死。
 
 ## 1. 场景矩阵与执行/护栏模式声明
@@ -12,9 +12,9 @@
 | 场景 ID | 镜像 / 架构 | Digest 注入位 | 默认模式 | 受支持模式 | `protected` 兼容与 R30-A 边界 | 详细文档 |
 |---|---|---|---|---|---|---|
 | `juice-shop` | `bkimminich/juice-shop`（`amd64`/`arm64`） | `FOAM_E2E_JUICE_SHOP_DIGEST`（`pending_live_pull`） | `legacy:scope_guard` | `legacy:scope_guard` / `legacy:target_only` / `protected:scope_guard` | 兼容（纯出站 HTTP；需真 Linux/Kali `/opt/foam` + 非回环隔离网 CIDR） | [scenario1-setup.md](scenario1-setup.md) |
-| `metasploitable2` | `tleemcjr/metasploitable2`（`linux/amd64`，必带 `-dit`） | `FOAM_E2E_MS2_DIGEST`（`pending_live_pull`） | `legacy:scope_guard` | `legacy:scope_guard` / `legacy:target_only` | **不兼容（`legacy` 专用）**：依赖反弹 shell / 入站回连监听及 raw 探测，在 [R30](../items/R30.md) `R30-A` 落地前显式拒绝 `protected` 且不静默降级 | [scenario2-setup.md](scenario2-setup.md) |
+| `metasploitable2` | `tleemcjr/metasploitable2`（`linux/amd64`，必带 `-dit`） | `FOAM_E2E_MS2_DIGEST`（`pending_live_pull`） | `legacy:scope_guard` | `legacy:scope_guard` / `legacy:target_only` | **默认 `legacy` 专用**：[R30](../items/R30.md) `R30-A` 已支持显式 TCP 回连端口，但 raw 探测（`R30-C` 暂缓）仍不兼容，场景默认拒绝 `protected` 且不静默降级 | [scenario2-setup.md](scenario2-setup.md) |
 | `sqlmap-wizard` | `bkimminich/juice-shop`（`amd64`/`arm64`） | `FOAM_E2E_SQLMAP_DIGEST`（`pending_live_pull`） | `legacy:scope_guard` | `legacy:scope_guard` / `protected:scope_guard` | 兼容（纯出站 HTTP 注入；覆盖非 `--batch` 持久 PTY `[y/N]` 提示识别与 `parse_sqlmap`） | [scenario3-sqlmap-setup.md](scenario3-sqlmap-setup.md) |
-| `modern-multitool` | `tleemcjr/metasploitable2`（`linux/amd64`，必带 `-dit`） | `FOAM_E2E_MULTITOOL_DIGEST`（`pending_live_pull`） | `legacy:target_only` | `legacy:target_only` / `legacy:scope_guard` | **不兼容（`legacy` 专用）**：Web→提权链路可能涉及反弹 shell/raw 探测，R30-A 前仅适用 `legacy`；同时覆盖未注册现代工具（`ffuf`/`nuclei`）通用输出路径 | [scenario4-multitool-setup.md](scenario4-multitool-setup.md) |
+| `modern-multitool` | `tleemcjr/metasploitable2`（`linux/amd64`，必带 `-dit`） | `FOAM_E2E_MULTITOOL_DIGEST`（`pending_live_pull`） | `legacy:target_only` | `legacy:target_only` / `legacy:scope_guard` | **默认 `legacy` 专用**：Web→提权链路可能涉及 raw 探测（`R30-C` 暂缓；纯 TCP 回连已由 `R30-A` 支持）；`R32` 已为 `ffuf`/`nuclei` 新增确定性解析器（未命中格式与未注册工具仍回退通用输出路径） | [scenario4-multitool-setup.md](scenario4-multitool-setup.md) |
 
 ## 2. 授权隔离网前检与生命周期命令
 

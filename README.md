@@ -30,9 +30,12 @@ Foam 之于授权安全测试。
 - **持久 PTY 会话**:msfconsole / ssh / sqlmap 等交互式工具的一等
   支持;内置提示识别(password 提示、Y/n 确认、`msf >` 等),命中即
   向模型返回结构化「等待输入」事件。
-- **解析增强 + 状态索引**:nmap / sqlmap / gobuster / nikto / hydra /
-  whatweb 输出自动解析为原子事实,写入 SQLite 索引(hosts / ports /
-  creds / vulns / loot);未识别的工具回退通用路径,不影响执行。
+- **解析增强 + 状态索引 + 压缩事实锚点**:nmap / sqlmap / gobuster /
+  nikto / hydra / whatweb 与现代高频工具 ffuf / nuclei / netexec
+  (`nxc` / `crackmapexec`) 输出自动解析为原子事实,写入 SQLite 索引
+  (hosts / ports / creds / vulns / loot);未识别的工具回退通用路径,不
+  影响执行。长程会话触发两阶段上下文压缩时自动生成 `≤1.5 KiB` 免压缩
+  结构化事实锚点(口令始终经 `mask_secret` 掩码)。
 - **scope 护栏**:启用 `scope_guard` 后,每条 `run_command` 与 `session_open`
   启动命令先经授权范围参数级校验,越界拒绝并向模型返回可行动的纠正说明;
   放行与拒绝全程留痕。
@@ -45,7 +48,7 @@ Foam 之于授权安全测试。
 经过参数级 scope 检查,会话内后续 `session_send` 交互输入不作参数级校验(防含
 引号或数字串口令误杀并守住零明文审计红线),会话内出站仍需 `protected` 网络层
 强制;审计可见不等于授权隔离。默认 `target_only` 模式下命令行与 PTY 均不施加
-参数级越界拦截。`protected` 网络边界仅支持以 root 启动的 Linux,支持 CIDR、经操作员显式确认的精确主机名/URL host 固定 IP 绑定(`--pin-host` 或交互确认,固化至 per-run netns `/etc/hosts` 保留原 `Host` 头,运行期 DNS 漂移不自动扩权;通配域 `*.example.com` 仍严格拒绝)与显式授权的受控源 IP 入站 TCP 回连端口(`--allow-callback-port`,仅 `1024–65535`,仅放行当前授权 CIDR/固定 IP 源地址),仍不支持 raw socket/AF_PACKET(`R30-C` 暂缓);创建、恢复或换代失败会停止,不静默回退 legacy。真实 Kali(Kali Rolling 2025.3 / `6.12.38+kali-arm64` / Python 3.13.7)受支持安装与前置诊断已在 `main` 完成 R29-B 验收并随 v0.3.0 交付(此前 `v0.2.0` tag 保持不动);`scope_guard` 下的 `session_open` 参数级护栏(R31)与 `R30-A/B` 离线代码均已落库 `main`(归属 v0.4.0 计划;其中 `R30-A/B` 真实 Linux/Kali 独立端点正负流量实证目前阻塞,公开标为未验证)。本地哈希链也未外部锚定,不能证明未截尾或整体重写。
+参数级越界拦截。`protected` 网络边界仅支持以 root 启动的 Linux,支持 CIDR、经操作员显式确认的精确主机名/URL host 固定 IP 绑定(`--pin-host` 或交互确认,固化至 per-run netns `/etc/hosts` 保留原 `Host` 头,运行期 DNS 漂移不自动扩权;通配域 `*.example.com` 仍严格拒绝)与显式授权的受控源 IP 入站 TCP 回连端口(`--allow-callback-port`,仅 `1024–65535`,仅放行当前授权 CIDR/固定 IP 源地址),仍不支持 raw socket/AF_PACKET(`R30-C` 暂缓);创建、恢复或换代失败会停止,不静默回退 legacy。真实 Kali(Kali Rolling 2025.3 / `6.12.38+kali-arm64` / Python 3.13.7)受支持安装与前置诊断已完成 R29-B 验收;`scope_guard` 下的 `session_open` 参数级护栏(R31)与 `R30-A/B` 受控入站回连/固定 IP 绑定已于 2026-12-28 在真实 Kali 内核完成独立端点正负流量实证并随 v0.4.0 交付。本地哈希链也未外部锚定,不能证明未截尾或整体重写。
 
 ## 法律与边界
 
@@ -91,7 +94,7 @@ foam report engagements/<id> --redact --out report-share.md
 (`--pin-host HOST=IP[,IP...]` 或交互 TTY/TUI 确认,非交互终端无 `--pin-host` 时
 fail-closed 拒绝且绝不盲签实时 DNS;通配域 `*.example.com` 严格拒绝;URL 路径/端口仅在
 参数级护栏生效,网络层按 `/32`/`/128` 放行;受控回连端口须显式传 `--allow-callback-port`;
-以上 `R30-A/B` 扩展真 Linux/Kali 独立端点流量实证当前阻塞未验证);创建或换代失败会
+以上 `R30-A/B` 扩展已于 2026-12-28 在真实 Kali 完成独立端点正负流量与热收窄/崩溃恢复实证);创建或换代失败会
 停止执行,绝不自动回退 legacy。protected 的 `/scope` 换代会作废旧 job/PTY 并
 终止其已有连接,同步覆写 netns `/etc/hosts` 并清除双向 conntrack,成功后才恢复新派发。
 
@@ -123,7 +126,7 @@ Python 或源码目录代替:
 
 ```bash
 sudo python3 -m venv /opt/foam
-sudo /opt/foam/bin/pip install /path/to/foam-0.3.0-py3-none-any.whl
+sudo /opt/foam/bin/pip install /path/to/foam-0.4.0-py3-none-any.whl
 ```
 
 `/opt`、`/opt/foam`、venv 解释器的解析路径以及安装后的 helper 源路径必须
@@ -165,15 +168,17 @@ Rolling 2025.3)默认 `sudo` 配置下 `HOME` 会重置为 `/root`,此时 profil
 `6.12.38+kali-arm64` / Python 3.13.7)完成 R29-B AC01–AC04 实测验收;此前已发布
 的 `v0.2.0` tag 保持不动,仅含 R29-A 文档与诊断约定。
 
-## v0.3.0 已知边界
+## v0.4.0 已知边界
 
-- `--workdir DIR` 现已统一为精确 engagement 目录,传入父目录须改用 `--workdir-parent PARENT_DIR`;对既有子任务父目录或 `engagements` 目录传 `--workdir` 将以退出码 `2` 拒绝并打印迁移提示。
-- 默认 `legacy` / `target_only` 模式下命令行与 PTY 不施加参数级越界拦截;v0.3.0 tag 未含 `scope_guard` 下的 `session_open` 参数级护栏,现已在 `main` 落地 R31(归属 v0.4.0;仅检 `session_open` 启动命令,不检 `session_send`,会话内后续交互仍需 `protected` 网络层强制)。
+- `--workdir DIR` 统一为精确 engagement 目录,传入父目录须使用 `--workdir-parent PARENT_DIR`;对既有子任务父目录或 `engagements` 目录传 `--workdir` 将以退出码 `2` 拒绝并打印迁移提示。
+- 默认 `legacy` / `target_only` 模式下命令行与 PTY 不施加参数级越界拦截;启用 `scope_guard` 后 `run_command` 与 `session_open` 启动命令经过参数级校验,但 `session_send` 刻意不走参数级校验(防口令误杀并守住零明文审计红线),会话内后续交互仍依赖 Linux `protected` 网络层强制。
+- `protected` 现支持 CIDR、受控源 IP 入站 TCP 回连端口(`--allow-callback-port`,仅 `1024–65535`,单 run 上限 16 端口)及冻结期精确主机名/URL host 固定 IP 确认绑定(`--pin-host` 或交互确认),但仍不支持通配域(`*.example.com`)与 raw socket/AF_PACKET(`R30-C` 暂缓)。
+- CLI/headless 预授权 `--fallback-profile` 单次 run 至多单跳切换一次,仅对 `NetworkError`/`RateLimitError`/`ServerError` 重试耗尽生效(绝不对 `AuthError`/`ModerationError`/`InvalidRequestError`/`IncompleteResponseError` 乱切),TUI 入口拒收并沿用 `/model @<profile>`;支持矩阵([docs/backend-support-matrix.md](docs/backend-support-matrix.md))中全部 5 组后端当前版本 live 状态因未提供真实 API 密钥公开标为**未验证**(仅离线协议/部分流/思考流契约通过)。
+- 工具盘点(R23-A)已完成真 Kali 实机复核,区分 `executable_present`/`package_only`/`missing`/`unknown` 且零缓存/零目录工具子进程(`R23-B/C` 暂缓),但 `X_OK` 不证明运行期动态库依赖完整;R22 真 Kali 实弹/多后端 live 对照与 R32 真 Kali 实机工具样本及长程 token 节省效果公开标为**未验证**。
 - TUI 成果工作台与 `state_query` 默认经 `mask_secret` 脱敏凭证,而 `foam report` 默认导出全值凭证(需分享请显式传 `--redact`)。
 - TUI 成果工作台(`TaskResultScreen`)在较窄终端面板(约 65–80 列)下,左列发现条目会截断末段 IP 与标题、筛选/翻页快捷键提示被裁,且按 `e` 预览区位于详情折叠区下方(需向下滚动查看),已记入边界待后续优化;VS Code 集成终端可使用 `/exit` 或 `Ctrl+D` 退出(规避 `Ctrl+Q` 冲突)。
 - 已完成 1 人在 VS Code 集成终端 SSH 连 Kali 2025.3 下的成果工作台、中文输入法与退出自测;**≥3 位非开发者集中试用与多终端/本地 Linux 桌面原生 IME(fcitx5/ibus)矩阵经裁定公开标为未验证并延期**。
-- 旧版本(v0.1.x 及更早)TUI 不持单写者锁,不能与新版并发写入同一目录;不得手删 `engagement.lock`。macOS 进程身份使用秒级启动时间,同秒 PID reuse 仍可能误认。
-- R14-A/B/D 只覆盖收窄的笔记上下文、已定位总结框架/命令与权限证据;真实 token 节省(R22)与真实能力失败频率(R30)未证。SQLite `SCHEMA_VERSION` 维持 `4`,无破坏性表结构迁移。
+- 旧版本(v0.1.x 及更早)TUI 不持单写者锁,不能与新版并发写入同一目录;不得手删 `engagement.lock`。macOS 进程身份使用秒级启动时间,同秒 PID reuse 仍可能误认。SQLite `SCHEMA_VERSION` 维持 `4`,无破坏性表结构迁移。
 
 ## 配置持久化
 
@@ -221,7 +226,8 @@ key/token/secret 字样的键一律剔除、不落盘。
 
 ## 文档
 
-- 当前发布、迁移/回退与发布证据:`docs/releases/v0.3.0.md`
+- 当前发布、迁移/回退与发布证据:`docs/releases/v0.4.0.md`
+- 后端支持矩阵(区分离线/live/未验证):`docs/backend-support-matrix.md`
 - R 条目规格与逐条验收:`docs/items/README.md`
 - 战绩表与证据说明:`docs/track-record.md`
 - 实弹报告:`docs/e2e/scenario1-report.md`、`docs/demo/scenario2-report.md`、

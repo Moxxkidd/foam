@@ -78,8 +78,8 @@
         "legacy:target_only"
       ],
       "protected_compatible": false,
-      "legacy_only_reason": "依赖反弹 shell / 入站回连监听及部分 raw 探测；在 R30-A（受控源 IP 入站回连白名单）落地前仅适用于 legacy 模式。",
-      "protected_note": "R30-A 落地前显式拒绝 protected（不静默降级 legacy）。",
+      "legacy_only_reason": "依赖反弹 shell / 入站回连监听及部分 raw 探测；纯 TCP 入站回连现可按 R30-A 显式授权 --allow-callback-port，但 raw 探测（R30-C 暂缓）仍仅适用于 legacy 模式。",
+      "protected_note": "默认标记为 legacy 专用以防 raw 探测误入；纯 TCP 回连已由 R30-A 支持。",
       "healthcheck": {
         "kind": "tcp",
         "ports": [21, 80],
@@ -185,8 +185,8 @@
         "legacy:scope_guard"
       ],
       "protected_compatible": false,
-      "legacy_only_reason": "现代 Web 到提权链路可能依赖反弹 shell 或 raw 探测；在 R30-A 落地前仅适用于 legacy 模式。",
-      "protected_note": "R30-A 落地前显式拒绝 protected；同时用于验证未注册现代工具（ffuf/nuclei）在 R32 前走通用输出路径。",
+      "legacy_only_reason": "现代 Web 到提权链路可能涉及反弹 shell 或 raw 探测；纯 TCP 入站回连现可按 R30-A 显式授权 --allow-callback-port，但 raw 探测（R30-C 暂缓）仍仅适用于 legacy 模式。",
+      "protected_note": "默认标记为 legacy 专用以防 raw 探测误入；R30-A 已支持显式 TCP 回连端口，R32 已为 ffuf/nuclei 新增确定性解析器（未命中格式与未注册工具仍回退通用输出路径）。",
       "healthcheck": {
         "kind": "tcp",
         "ports": [80, 22],
