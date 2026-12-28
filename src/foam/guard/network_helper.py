@@ -1023,13 +1023,13 @@ class BoundaryHelper:
         self.runner.run(["nft", "-f", "-"], input_text=rules)
 
     def _delete_conntrack(self) -> None:
-        # 双向精确清除：-s(出站 orig-src)、-q(入站 DNAT reply-src)、-d(防御性)。
+        # 双向精确清除：-s(orig-src)、-r(入站 DNAT reply-src)、-d(orig-dst)。
         commands = (
             ["conntrack", "-D", "-s", self.config.ipv4],
-            ["conntrack", "-D", "-q", self.config.ipv4],
+            ["conntrack", "-D", "-r", self.config.ipv4],
             ["conntrack", "-D", "-d", self.config.ipv4],
             ["conntrack", "-D", "-f", "ipv6", "-s", self.config.ipv6],
-            ["conntrack", "-D", "-f", "ipv6", "-q", self.config.ipv6],
+            ["conntrack", "-D", "-f", "ipv6", "-r", self.config.ipv6],
             ["conntrack", "-D", "-f", "ipv6", "-d", self.config.ipv6],
         )
         for argv in commands:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -499,6 +500,8 @@ def test_tool_adapter_uses_fixed_namespace_and_nonroot_wrapper(tmp_path):
         ]
         assert f"--mount=/proc/self/fd/{boundary.mount_namespace_fd}" in argv
         assert f"--pid=/proc/self/fd/{boundary.pid_namespace_fd}" in argv
+        assert f"--wdns={boundary.workdir}" in argv
+        assert not any(arg.startswith("--wd=") for arg in argv)
         assert "-F" not in argv and "--no-fork" not in argv
         assert "setpriv" in argv
         assert "--reuid=65534" in argv
@@ -510,6 +513,13 @@ def test_tool_adapter_uses_fixed_namespace_and_nonroot_wrapper(tmp_path):
         assert boundary.pid_namespace_fd in spawned["pass_fds"]
         assert boundary.mount_namespace_fd in spawned["pass_fds"]
         assert spawned["cwd"] == str(boundary.workdir)
+        assert stat.S_IMODE((tmp_path / "state").lstat().st_mode) == 0o700
+        assert (
+            stat.S_IMODE((tmp_path / "state" / boundary.boundary_id).lstat().st_mode)
+            == 0o700
+        )
+        assert stat.S_IMODE((tmp_path / "work").lstat().st_mode) == 0o711
+        assert stat.S_IMODE(boundary.workdir.lstat().st_mode) == 0o700
     finally:
         boundary.aclose()
 
@@ -1059,11 +1069,13 @@ def test_r30a_conntrack_cleanup_deletes_both_outbound_and_inbound_dnat(tmp_path)
     ipv4 = helper.config.ipv4
     ipv6 = helper.config.ipv6
     assert ["conntrack", "-D", "-s", ipv4] in runner.calls
-    assert ["conntrack", "-D", "-q", ipv4] in runner.calls
+    assert ["conntrack", "-D", "-r", ipv4] in runner.calls
     assert ["conntrack", "-D", "-d", ipv4] in runner.calls
     assert ["conntrack", "-D", "-f", "ipv6", "-s", ipv6] in runner.calls
-    assert ["conntrack", "-D", "-f", "ipv6", "-q", ipv6] in runner.calls
+    assert ["conntrack", "-D", "-f", "ipv6", "-r", ipv6] in runner.calls
     assert ["conntrack", "-D", "-f", "ipv6", "-d", ipv6] in runner.calls
+    assert ["conntrack", "-D", "-q", ipv4] not in runner.calls
+    assert ["conntrack", "-D", "-f", "ipv6", "-q", ipv6] not in runner.calls
 
     fail_helper = make_helper(tmp_path / "fail", RecordingRunner(rc=2))
     with pytest.raises(BoundaryError, match="conntrack"):

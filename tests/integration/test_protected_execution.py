@@ -496,6 +496,7 @@ from foam.cli import main
 
 class Backend:
     provider = "r11-cli-fake"
+    model = "r11-cli-fake"
 
     def __init__(self, marker):
         self.marker = marker
@@ -860,6 +861,7 @@ from foam.cli import main
 
 class Backend:
     provider = "r11-recovery-fake"
+    model = "r11-recovery-fake"
 
     async def aclose(self):
         return None

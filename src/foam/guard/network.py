@@ -238,8 +238,8 @@ def _require_supported() -> None:
     network_helper.require_supported()
 
 
-def _private_directory(path: Path) -> None:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _private_directory(path: Path, *, mode: int = 0o700) -> None:
+    path.mkdir(mode=mode, parents=True, exist_ok=True)
     info = path.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -247,7 +247,7 @@ def _private_directory(path: Path) -> None:
         or info.st_uid != os.geteuid()
     ):
         raise BoundaryError(f"边界目录所有权或类型不安全: {path}")
-    path.chmod(0o700)
+    path.chmod(mode)
 
 
 def _private_workdir(path: Path) -> None:
@@ -579,8 +579,12 @@ class NetworkBoundary:
         generation = None
         fds = []
         try:
+            if work_base == Path("/run/foam/tool-work"):
+                _private_directory(work_base.parent, mode=0o755)
             _private_directory(state_base)
-            _private_directory(work_base)
+            # tool-work 父目录需 0711（仅可穿越、不可列举/写入），
+            # 否则 UID 65534 无法访问 HOME/TMPDIR（workdir 仍 0700 65534:65534）。
+            _private_directory(work_base, mode=0o711)
             _private_directory(state_dir)
             _private_workdir(workdir)
             transport = _HelperTransport(boundary_id, state_dir, workdir)
@@ -686,6 +690,7 @@ class NetworkBoundary:
             "nsenter",
             f"--mount=/proc/self/fd/{generation.mount_namespace_fd}",
             f"--pid=/proc/self/fd/{generation.pid_namespace_fd}",
+            f"--wdns={self.workdir}",
             "ip",
             "netns",
             "exec",

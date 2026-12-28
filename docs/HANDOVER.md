@@ -1659,3 +1659,20 @@ WP-13(整合)依赖全部
   - **`R30-A/B` 仍为阻塞**：真实 Linux/Kali 独立端点正负流量实证未执行，`R30-AC01`–`AC04` 与 [v0.4.0.md](releases/v0.4.0.md) 对应发布门槛保持 `[ ]`；
   - **其余未验证面与暂缓项已如实登记**：[backend-support-matrix.md](backend-support-matrix.md) 全部 5 组后端当前 live 状态未验证、`R22`/`R23-A`/`R32` 真实 Kali 实机与实弹效果未验证、暂缓项 `R30-C`/`R23-B/C` 保持未实施（以及 `v0.3.0` 延续的 3 人试用/本地桌面 IME/窄屏 UX 边界）。
 - **下一步入口**：等待用户就 **`R30-A/B` 阻塞门**与正式发版授权作出裁定（恢复真实 Linux/Kali 核销 `R30-AC01`–`AC04` 后发版，或明确裁定延期/标为未验证再执行 bump `0.4.0`、tag 与 GitHub Release）；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。
+
+
+## 当前状态（2026-12-28：真 Kali 核销 R30-A/B 与 R23-A，修复三项真机缺陷，v0.4.0 硬阻塞门解除）
+
+- **真实 Kali 实证收口（`Kali GNU/Linux Rolling 2025.3` / 内核 `6.12.38+kali-arm64` / `Python 3.13.7` / `Docker 28.5.2`，`192.168.13.134`）**：
+  - **首跑暴露并根修 3 项真机缺陷**（充分印证真机内核实证不可替代）：
+    1. [network.py](../src/foam/guard/network.py)：`/run/foam/tool-work` 由 `0700` 改为 `0711 root:root`（仅可穿越、不可列举/写入，`state_base`/`state_dir`/`workdir` 维持 `0700`；默认路径时确保 `/run/foam` 为 `0755`），`nsenter` 增加 `--wdns={self.workdir}`（修 R11 遗留 `UID 65534` 访问 `HOME`/`TMPDIR`/`workdir` `EACCES` 与 `setns(CLONE_NEWNS)` 重置 `cwd=/` 问题）；
+    2. [network_helper.py](../src/foam/guard/network_helper.py)：`_delete_conntrack()` 将误写的 `-q`（`--reply-dst`）修正为 **`-r`（`--reply-src`）**，根治入站 DNAT 连接热收窄与清理时的 conntrack 漏删，并更新 [test_network.py](../tests/test_network.py) 显式防回归；
+    3. [loop.py](../src/foam/agent/loop.py) 与 [test_protected_execution.py](../tests/integration/test_protected_execution.py)：防御性读取 `getattr(backend, "model", "")` 并补齐旧 R11 集成测试桩 `model` 字段。
+  - **真机实测全绿并核销 `R30-AC01`–`AC04`**：
+    - `FOAM_INTEGRATION=1 python3 -m pytest -v tests/integration/test_protected_execution.py` = **`15 passed in 56.11s`**（R11/R13/R30-A/R30-B 全绿，`foam.r11.run` 零残留）；
+    - 裸机 `/opt/foam` root venv 联合实测（`--pin-host app.r30kali.test=10.203.11.2 --allow-callback-port 14444,18000`）：工具 `cwd == HOME == TMPDIR` 可写、`/run/foam/tool-work` 不可列举、精确域名保留原 `Host` 头、授权源入站回连通、非授权源与未授权端口阻断、通配/非 TTY/`legacy` 传参均 `rc=2`、`foam verify --json` `overall=pass`（23 条链同时含 `callback_ports_authorized` 与 `host_bindings_confirmed`）、结项零 `fn*`/`ftb*`/`/run/foam`/`/etc/netns`/Foam conntrack 残留；
+    - **`R23-A` 真 Kali 盘点复核通过**：`/opt/foam/bin/foam doctor --json` 与 `scan_tools()` 精准分出 `88/137` 可执行、`5` 仅包（`psexec.py`/`wmiexec.py`/`secretsdump.py`/`GetUserSPNs.py`/`getNPUsers.py`）、`44` 缺失、`0` 未知，地图 `2036 B ≤ 2048 B`，无缓存无工具子进程；
+    - Kali 收尾：清空全部临时目录/测试 netns/veth/`DOCKER-USER` 规则，恢复 `net.ipv6.conf.all.forwarding=0`，删除 `/etc/sudoers.d/99-foam-r30-temp` 并验证 `sudo -k && sudo -n true` 恢复需密码。
+  - **本机全量门禁与打包复验（macOS 26.3 arm64 / Python 3.12.14 / ruff 0.16.3）**：前序 `871e2fc` CI run [`50718591855`](https://github.com/Moxxkidd/foam/actions/runs/50718591855) 已 5/5 全绿；本次修复后 `.venv/bin/ruff check .` = `All checks passed!`、`git diff --check` 无输出、`.venv/bin/python -m pytest -q` = **`1205 passed, 48 skipped in 379.59s (0:06:19)`**，`/tmp` 干净构建 wheel `427964 B` / sdist `396138 B`（52 成员零泄漏、`52/52` 重构一致，已清理）。
+- **已同步文档**：[R30.md](items/R30.md) 标为完成（`R30-AC01`–`AC04` 全核销，`R30-C` 仍暂缓）、[R23.md](items/R23.md) 追加真 Kali 复核实录、[v0.4.0.md](releases/v0.4.0.md) 解除 `R30-A/B` 阻塞并更新发布门槛与未验证面（后端 live 矩阵、`R22` 真 Kali 实弹、`R32` 真 Kali 工具样本与 `v0.3.0` 延续 UX 边界继续如实标为未验证）。
+- **下一步入口**：**v0.4.0 全部代码条目与真机硬阻塞门均已完成**，尚未 bump `0.4.0`、未打 `v0.4.0` tag、未创建 GitHub Release；等待用户明确授权后即可执行正式发版流程（bump `0.4.0`、收口 3 处次要文档漂移、候选 CI、annotated `v0.4.0` tag 与 GitHub Release）；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。

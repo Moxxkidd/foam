@@ -1508,10 +1508,10 @@ class AgentLoop:
         self._fallback_used = True
         old_backend = self._backend
         old_provider = old_backend.provider
-        old_model = old_backend.model
+        old_model = getattr(old_backend, "model", "")
         new_backend = target.build_backend()
         new_provider = new_backend.provider
-        new_model = new_backend.model or target.model
+        new_model = getattr(new_backend, "model", "") or target.model
         info: dict[str, Any] = {
             "old_provider": old_provider,
             "old_model": old_model,
@@ -1639,8 +1639,9 @@ class AgentLoop:
                         "measurement_status": usage.measurement_status,
                     }
                 )
-                if self._backend.model:
-                    payload["model"] = self._backend.model
+                backend_model = getattr(self._backend, "model", "")
+                if backend_model:
+                    payload["model"] = backend_model
                 if error_type is not None:
                     payload["error_type"] = error_type
                 if outcome in ("completed", "malformed"):
