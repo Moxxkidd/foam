@@ -816,7 +816,8 @@ def test_cli_defaults_unchanged_without_profile(isolated_home, capsys):
     assert rc == 0
     assert probe.seen == {
         "backend": "openai_compat",  # 内置默认后端(现状同款)
-        "model": "k3",  # 内置默认模型(现状在 _build_backend 里兜底,解析链接管)
+        # 内置默认模型(现状在 _build_backend 里兜底,解析链接管)
+        "model": cli.DEFAULT_OPENAI_MODEL,
         "base_url": None,  # openai_compat 无内置默认
     }
     out = capsys.readouterr().out

@@ -238,7 +238,7 @@ from foam.tools.state import TOOL_SCHEMAS as STATE_TOOL_SCHEMAS
 from foam.tools.state import StateTool
 
 #: openai_compat 的默认模型(WP-03 实测模型);可用 --model 或 env 覆盖。
-DEFAULT_OPENAI_MODEL = "k3"
+DEFAULT_OPENAI_MODEL = "deepseek-flash"
 #: claude 后端的默认模型;可用 --model 或 env 覆盖。
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-5"
 #: 非密钥配置环境变量(API key 由各后端自己的 env 读取,不经本文件)。

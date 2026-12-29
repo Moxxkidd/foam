@@ -1739,14 +1739,15 @@ def test_support_matrix_honest_status_and_ci_isolation():
         "FOAM_BACKEND_LIVE=1",
     ):
         assert required in text, f"支持矩阵缺少必要条目或状态声明: {required}"
-    # 无凭据后端不得被伪造为当前版本 live 通过
+    # 无凭据后端不得被伪造为当前版本 live 通过；DeepSeek 仅实测 deepseek-flash
     for line in text.splitlines():
-        if any(
-            marker in line
-            for marker in ("| `claude`", "DeepSeek", "GLM", "OpenRouter")
-        ):
-            if line.strip().startswith("|"):
-                assert "未验证" in line, f"无凭据后端行必须如实标未验证: {line}"
+        if not line.strip().startswith("|"):
+            continue
+        if any(marker in line for marker in ("| `claude`", "GLM", "OpenRouter")):
+            assert "未验证" in line, f"无凭据后端行必须如实标未验证: {line}"
+        if "DeepSeek" in line:
+            assert "deepseek-flash" in line and "live 通过" in line, line
+            assert "未验证" in line, f"DeepSeek 未实测子模型须如实标未验证: {line}"
     ci_text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     active_ci = "\n".join(
         line for line in ci_text.splitlines() if not line.lstrip().startswith("#")

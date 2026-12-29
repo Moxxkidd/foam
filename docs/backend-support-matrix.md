@@ -2,7 +2,7 @@
 
 > 原则：严格区分 **离线通过**（`MockTransport` / 本地合成 SSE 契约测试）、**live 通过**（带日期、Foam 版本与真实端点冒烟记录）与 **未验证**（未提供对应环境变量凭据或未在当前版本实跑）。**离线协议通过不等于全提供方 live 支持，历史版本 live 记录不冒充当前版本新跑。**
 
-最后更新：2026-12-28（Foam `0.4.0`，基线 `R21`）
+最后更新：2026-12-29（Foam `0.4.0`，基线 `R21`；`main` 补测 DeepSeek `deepseek-flash` live smoke 通过）
 
 ## 1. 按 Provider / Model 的支持现状
 
@@ -10,7 +10,7 @@
 |---|---|---|---|---|---|---|
 | `openai_compat` | Kimi K3（`k3` / `k3-256k`，`https://api.kimi.com/coding/v1`） | **离线通过**（流式拼接、部分流零提前/零重复工具派发、`finish_reason=length` 判 `IncompleteResponseError`、缺 `[DONE]` 判 `StreamError`、缺 usage 判 `unknown`、401 回显 key 脱敏） | **离线通过**（`reasoning_content` → `ReasoningDelta`，审计只记 `sha256` + 字符数） | **未验证**（`0.4.0` 当前环境未提供 `FOAM_LLM_API_KEY`，未发起外网调用；历史版本 live 通过见右列） | 历史 live 通过：`2026-08-20`（`0.0.1` WP-03 探针 16 轮，0/8 审核拦截，JSON 合法率 100%）、`2026-08-25`（WP-11 Juice Shop 18 轮）、`2026-08-26`（WP-12 MS2 29 轮）、`2026-09-08`（`0.1.0` HTB Meow 15 轮）；离线最新：`2026-12-28`（`0.4.0`） | `FOAM_LLM_API_KEY` + `FOAM_LLM_BASE_URL`；历史实测归档见 [WP-03](dev-logs/WP-03.md) 与 [战绩表](track-record.md)，不冒充 `0.4.0` 新跑 |
 | `claude` | Anthropic Claude（`claude-sonnet-5` 默认及 Extended Thinking 模型，`https://api.anthropic.com`） | **离线通过**（Messages SSE、`stop_reason=max_tokens` 判 `IncompleteResponseError`、缺 `message_stop` 判 `StreamError`、部分流/重复块零工具派发、缺 usage 判 `unknown`、401 回显 key 脱敏） | **离线通过**（`thinking_delta` → `ReasoningDelta`，忽略 `signature_delta`/`redacted_thinking`，与 OpenAI 逐字节同构，审计只记哈希） | **未验证**（未提供 `FOAM_ANTHROPIC_API_KEY`） | 离线最新：`2026-12-28`（`0.4.0`）；live：未验证 | `FOAM_ANTHROPIC_API_KEY`（可选 `FOAM_ANTHROPIC_BASE_URL` / `FOAM_ANTHROPIC_MODEL`） |
-| `openai_compat` | DeepSeek（`deepseek-chat` / `deepseek-reasoner`） | **离线通过**（复用 `OpenAICompatBackend` 协议契约） | **离线通过**（`reasoning_content` 通道契约已覆盖） | **未验证**（未提供凭据） | 离线最新：`2026-12-28`（`0.4.0`）；live：未验证 | `FOAM_LLM_API_KEY` + `FOAM_LLM_BASE_URL` |
+| `openai_compat` | DeepSeek（`deepseek-flash` / `DeepSeek-V4.1-Flash` 默认，另列 `deepseek-v4-pro`，`https://api.deepseek.com/v1`） | **离线通过**（复用 `OpenAICompatBackend` 协议契约） | **离线+live 通过**（`deepseek-flash` 实测返回 `reasoning_content` → `ReasoningDelta`） | **`deepseek-flash` live 通过**（`2026-12-29` `0.4.0` 真 Kali 实测：`/models` `verified`、单轮 `echo_smoke` 工具调用+思考流+实测 usage、两轮 tool-call 回传 `smoke-ok` 零报错、零密钥回显）；`deepseek-v4-pro` 未验证 | live 最新：`2026-12-29`（`0.4.0`，`deepseek-flash`，真 Kali）；离线最新：`2026-12-29`（`0.4.0`） | `FOAM_LLM_API_KEY` + `FOAM_LLM_BASE_URL=https://api.deepseek.com/v1`（`DEFAULT_OPENAI_MODEL="deepseek-flash"`） |
 | `openai_compat` | GLM（`glm-*` OpenAI 兼容端点） | **离线通过**（复用 `OpenAICompatBackend` 协议契约） | 视上游端点是否返回 `reasoning_content` | **未验证**（未提供凭据） | 离线最新：`2026-12-28`（`0.4.0`）；live：未验证 | `FOAM_LLM_API_KEY` + `FOAM_LLM_BASE_URL` |
 | `openai_compat` | OpenRouter（OpenAI 兼容网关） | **离线通过**（含 200 流内 `error` 对象与 `429`/审核关键词映射） | 视上游模型是否返回 `reasoning_content` | **未验证**（未提供凭据） | 离线最新：`2026-12-28`（`0.4.0`）；live：未验证 | `FOAM_LLM_API_KEY` + `FOAM_LLM_BASE_URL` |
 
