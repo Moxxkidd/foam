@@ -1015,7 +1015,8 @@ _FFUF_INTERESTING = ("200", "201", "204", "301", "302", "307", "308", "401", "40
 
 def _ffuf_parse_json_entries(raw: str) -> list[dict[str, Any]]:
     """解析 ffuf JSON 对象(`{"results": [...]}`)或 `-json` JSONL 行。"""
-    stripped = raw.lstrip()
+    cleaned = _strip_ansi(raw)
+    stripped = cleaned.lstrip()
     if not stripped:
         return []
     entries: list[dict[str, Any]] = []
@@ -1033,8 +1034,8 @@ def _ffuf_parse_json_entries(raw: str) -> list[dict[str, Any]]:
                 return entries
             if "status" in doc and ("url" in doc or "input" in doc):
                 return [doc]
-    # 回退尝试逐行 JSONL(ffuf -json 输出)
-    for line in raw.splitlines():
+    # 回退尝试逐行 JSONL(ffuf -json 输出,先剥离 \x1b[2K 等 ANSI 清除序列)
+    for line in cleaned.splitlines():
         candidate = line.strip()
         if not candidate.startswith("{"):
             continue
@@ -1180,7 +1181,14 @@ def parse_ffuf(
         if not path:
             inp = entry.get("input")
             if isinstance(inp, dict) and inp:
-                first_val = str(next(iter(inp.values()))).strip()
+                # ffuf 2.1.0-dev JSON 的 input 含 FFUFHASH 键,优先取 FUZZ 或首个非哈希键
+                raw_input = inp.get("FUZZ")
+                if raw_input is None:
+                    raw_input = next(
+                        (v for k, v in inp.items() if k != "FFUFHASH"),
+                        next(iter(inp.values())),
+                    )
+                first_val = str(raw_input).strip()
                 path = first_val if first_val.startswith("/") else f"/{first_val}"
             else:
                 path = "/"
@@ -1467,7 +1475,15 @@ _NXC_PORT_SERVICES = {
 }
 _NXC_META_TAG_RE = re.compile(r"\((?P<k>[A-Za-z0-9_-]+):(?P<v>[^)]*)\)")
 _NXC_TRAILING_TAG_RE = re.compile(
-    r"\s+\((?:Pwn3d!|Guest|Linux|Windows|admin|read|write|domain:[^)]*)\)\s*$",
+    r"\s+(?:\((?:Pwn3d!|Guest|Linux|Windows|admin|read|write|domain:[^)]*)\)\s*)+$",
+    re.IGNORECASE,
+)
+# netexec/nxc 1.4.0 SSH 认证成功行尾缀:
+# `{user}:{secret} {mark_pwned()} {uac}{platform}[ - Shell access!]`
+_NXC_SSH_SUFFIX_RE = re.compile(
+    r"(?:(?:\s+|(?<=\))\s*)(?:with UAC - )?"
+    r"(?:Linux|Windows|Network Devices)\s*-\s*Shell access!"
+    r"|(?:\s{2,}|(?<=\))\s+)(?:with UAC - )?(?:Linux|Windows|Network Devices))\s*$",
     re.IGNORECASE,
 )
 _NXC_NON_CRED_PREFIXES = frozenset({"http", "https", "ftp", "smb", "ldap", "ldaps"})
@@ -1489,7 +1505,8 @@ def _nxc_parse_cred_body(body: str) -> tuple[str, str, bool] | None:
     is_pwned = "(pwn3d!)" in body.lower()
     cleaned = body.strip()
     while True:
-        updated = _NXC_TRAILING_TAG_RE.sub("", cleaned)
+        updated = _NXC_SSH_SUFFIX_RE.sub("", cleaned)
+        updated = _NXC_TRAILING_TAG_RE.sub("", updated)
         if updated == cleaned:
             break
         cleaned = updated.strip()
@@ -1606,7 +1623,10 @@ def parse_netexec(
         if name_tag and domain_tag:
             hostname = (
                 name_tag
-                if name_tag.lower().endswith("." + domain_tag.lower())
+                if (
+                    name_tag.lower() == domain_tag.lower()
+                    or name_tag.lower().endswith("." + domain_tag.lower())
+                )
                 else f"{name_tag}.{domain_tag}"
             )
         elif name_tag:

@@ -1078,3 +1078,121 @@ def test_r32_unregistered_tools_zero_impact(tmp_path):
         ):
             assert maybe_parse(cmd, "200 OK /admin\n", audit=log) is None
     assert log_path.read_text(encoding="utf-8").strip() == ""
+
+
+def test_ffuf_jsonl_with_ansi_erase_line_and_ffufhash():
+    """R32-A 兼容回归:ffuf 2.1.0-dev `-json` 每行前带 ANSI `\\x1b[2K` 清除序列。"""
+    raw = (
+        "\n       v2.1.0-dev\n"
+        " :: URL              : http://192.0.2.10:3000/FUZZ\n"
+        "\n\x1b[2K:: Progress: [2/2] :: Job [1/1] ::\n"
+        '\x1b[2K{"input":{"FFUFHASH":"ZGU5OTIx","FUZZ":"cm9ib3RzLnR4dA=="},'
+        '"position":1,"status":200,"length":28,"words":3,"lines":2,'
+        '"redirectlocation":"","url":"http://192.0.2.10:3000/robots.txt"}\n'
+        "\x1b[2K:: Progress: [2/2] :: Job [1/1] ::\n"
+        '\x1b[2K{"input":{"FFUFHASH":"ZGU5OTI1","FUZZ":"YXNzZXRz"},'
+        '"position":2,"status":301,"length":156,"words":6,"lines":11,'
+        '"redirectlocation":"/assets/","url":"http://192.0.2.10:3000/assets"}\n'
+    )
+    cmd = "ffuf -u http://192.0.2.10:3000/FUZZ -w wordlist.txt -json"
+    result = maybe_parse(cmd, raw, output_path="outputs/ffuf-jsonl.log")
+    assert result is not None and result.tool == "ffuf"
+    assert len(result.summary.encode("utf-8")) <= SUMMARY_LIMIT_BYTES
+    assert "2 条路径" in result.summary
+    assert "/robots.txt(200)" in result.summary
+    assert "/assets(301)" in result.summary
+    endpoints = [f for f in result.facts if f["kind"] == "endpoint"]
+    assert [(e["path"], e["status"]) for e in endpoints] == [
+        ("/robots.txt", 200),
+        ("/assets", 301),
+    ]
+    assert endpoints[1]["redirect"] == "/assets/"
+
+    # 无 url 字段且 input 含 FFUFHASH 在前时,回退优先取 FUZZ 而非哈希值
+    no_url = (
+        '\x1b[2K{"input":{"FFUFHASH":"deadbeef","FUZZ":"admin"},"status":200}\n'
+    )
+    fallback_res = maybe_parse(cmd, no_url, output_path="outputs/ffuf-fallback.log")
+    assert fallback_res is not None
+    fallback_eps = [f for f in fallback_res.facts if f["kind"] == "endpoint"]
+    assert fallback_eps[0]["path"] == "/admin"
+
+
+def test_netexec_v14_ssh_shell_suffix_adjacent_tags_and_standalone_hostname():
+    """R32-A 兼容回归:nxc 1.4.0 SSH 状态尾缀、相邻括号标签及单机同名 hostname。"""
+    raw = (
+        "\x1b[1;34mSMB\x1b[0m         192.0.2.20   445    LABHOST01     "
+        "\x1b[1;34m[*]\x1b[0m Unix (name:LABHOST01) (domain:LABHOST01) "
+        "(\x1b[1;31msigning:False\x1b[0m) (\x1b[1;33mSMBv1:True\x1b[0m)\n"
+        "\x1b[1;34mSMB\x1b[0m         192.0.2.20   445    LABHOST01     "
+        "\x1b[1;32m[+]\x1b[0m LABHOST01\\svc_guest:TESTONLY-Guest1 "
+        "(Guest)(Pwn3d!)\n"
+        "\x1b[1;34mSSH\x1b[0m         192.0.2.20   22     192.0.2.20    "
+        "\x1b[1;34m[*]\x1b[0m SSH-2.0-OpenSSH_9.9\n"
+        "\x1b[1;34mSSH\x1b[0m         192.0.2.20   22     192.0.2.20    "
+        "\x1b[1;32m[+]\x1b[0m alice:TESTONLY-Ssh1  "
+        "\x1b[1;33mLinux - Shell access!\x1b[0m\n"
+        "SSH         192.0.2.21   22     192.0.2.21    "
+        "[+] root:TESTONLY-Root2 (Pwn3d!) Linux - Shell access!\n"
+        "SSH         192.0.2.22   22     192.0.2.22    "
+        "[+] winadmin:TESTONLY-Win3 (Pwn3d!) with UAC - Windows - Shell access!\n"
+        "SSH         192.0.2.23   22     192.0.2.23    "
+        "[+] netops:TESTONLY-Net4  Network Devices\n"
+        "FTP         192.0.2.20   21     192.0.2.20    "
+        "[+] anonymous: - Anonymous Login!\n"
+    )
+    result = maybe_parse(
+        "nxc ssh 192.0.2.20-23 -u users.txt -p pass.txt",
+        raw,
+        output_path="outputs/nxc-v14.log",
+    )
+    assert result is not None and result.tool == "netexec"
+    assert len(result.summary.encode("utf-8")) <= SUMMARY_LIMIT_BYTES
+
+    for secret in (
+        "TESTONLY-Guest1",
+        "TESTONLY-Ssh1",
+        "TESTONLY-Root2",
+        "TESTONLY-Win3",
+        "TESTONLY-Net4",
+    ):
+        assert secret not in result.summary
+        assert all(
+            secret not in str(f.get("title", ""))
+            for f in result.facts
+            if f["kind"] == "vuln"
+        )
+
+    hosts = {f["ip"]: f for f in result.facts if f["kind"] == "host"}
+    # 单机 name==domain 时不得拼接为 LABHOST01.LABHOST01
+    assert hosts["192.0.2.20"]["hostname"] == "LABHOST01"
+
+    creds = {
+        (c["host"], c["username"]): c["secret"]
+        for c in result.facts
+        if c["kind"] == "cred"
+    }
+    assert creds == {
+        ("192.0.2.20", r"LABHOST01\svc_guest"): "TESTONLY-Guest1",
+        ("192.0.2.20", "alice"): "TESTONLY-Ssh1",
+        ("192.0.2.21", "root"): "TESTONLY-Root2",
+        ("192.0.2.22", "winadmin"): "TESTONLY-Win3",
+        ("192.0.2.23", "netops"): "TESTONLY-Net4",
+    }
+    assert all(
+        c["verification_status"] == "unverified"
+        and c["evidence_refs"] == ["outputs/nxc-v14.log"]
+        for c in result.facts
+        if c["kind"] == "cred"
+    )
+
+    vulns = [f for f in result.facts if f["kind"] == "vuln"]
+    titles = [v["title"] for v in vulns]
+    assert any("Pwn3d!): root" in t for t in titles)
+    assert any("Pwn3d!): winadmin" in t for t in titles)
+    assert any("Anonymous Login!" in t for t in titles)
+    assert all(
+        v["verification_status"] == "unverified"
+        and v["evidence_refs"] == ["outputs/nxc-v14.log"]
+        for v in vulns
+    )
