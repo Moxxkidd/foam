@@ -1704,3 +1704,8 @@ WP-13(整合)依赖全部
   - 真 Kali 实测 `OpenAICompatBackend` + `deepseek-flash`：`probe_connection()` 返回 `status="verified"`（`models=['deepseek-flash', 'deepseek-v4-pro']`）；首轮 `echo_smoke` 工具调用返回 `ReasoningDelta`（`saw_reasoning=True`、`65–75` 字符）+ 合法 `ToolCall('echo_smoke', {'text': 'ok'})` + `measured` usage（`in=341, out=61`）；次轮回传 `assistant(tool_calls)` + `tool` 结果收 `smoke-ok`（`in=420, out=5`），多轮工具调用原生兼容零报错；
   - 已同步更新 [backend-support-matrix.md](backend-support-matrix.md) 将 DeepSeek `deepseek-flash` 升级为 `0.4.0` live 通过（其余 4 组后端 Kimi K3 / Claude / GLM / OpenRouter 在 `0.4.0` 继续如实标为未验证）。
 - **验证与同步**：本机全量 `.venv/bin/ruff check .` = `All checks passed!`、`git diff --check` 无输出、`.venv/bin/python -m pytest -q` = **`1207 passed, 48 skipped in 377.34s`**；推送后同步更新 Kali `~/foam-dev` 与用户态 `pipx` 安装（不改动已发布的 `v0.4.0` tag / Release）。根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。
+
+## 当前状态（2026-12-29，R21 单轮 live smoke 复核通过）
+
+- 真 Kali 在 `d56717e` 上直接运行 [R21 冒烟脚本](../tests/test_backends_live.py) 的 `run_backend_smoke()`，`deepseek-flash` 返回 `live_passed`。本次只收到 `echo_smoke` 调用及实测 usage，未收到正文或思考增量。完整字段见 [R21 补测记录](items/R21.md#r21-deepseek-flash)，与上面的两轮实测分开归档。
+- [支持矩阵](backend-support-matrix.md)仅确认 `deepseek-flash` 通过。Kimi 鉴权失败，Claude、GLM、OpenRouter 与 `deepseek-v4-pro` 未测。后续补测按模型单独记录，保留[发布时的结论](releases/v0.4.0.md)。
