@@ -318,6 +318,18 @@ class BudgetLedger:
             "limits": self._limits.as_dict(),
         }
 
+    def remaining_wall_time_seconds(self) -> float | None:
+        """返回距墙钟上限的剩余秒数；无上限返回 None，未知墙钟返回 0.0。"""
+        limit = self._limits.wall_time_seconds
+        if limit is None:
+            return None
+        if self._wall_time_unknown:
+            return 0.0
+        wall = self._wall_time_seconds
+        if self._started_mono is not None:
+            wall += max(0.0, self._monotonic() - self._started_mono)
+        return max(0.0, float(limit) - wall)
+
     def exhaustion(self, *, context_tokens: int | None = None) -> dict[str, Any] | None:
         snapshot = self.snapshot(context_tokens=context_tokens)
         if (

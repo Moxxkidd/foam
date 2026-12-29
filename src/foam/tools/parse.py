@@ -65,8 +65,11 @@ KIND_PARSE_FALLBACK = "parse_fallback"
 #: summary 字节预算(规格:≤500 字节)。
 SUMMARY_LIMIT_BYTES = 500
 
-#: 常见提权/环境包装命令:识别工具名时跳过(裸包装,不带选项)。
-_WRAPPER_COMMANDS = frozenset({"sudo", "doas", "env"})
+#: 常见提权/环境/计时包装命令:识别工具名时跳过。
+_WRAPPER_COMMANDS = frozenset({"sudo", "doas", "env", "timeout", "stdbuf"})
+#: 前置无害环境准备命令(仅跳过段首,不跨管道/业务命令):常见如 `cd <dir> && nmap ...`。
+_SETUP_COMMANDS = frozenset({"cd", "mkdir", "export", "unset", "umask", "true", ":"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 #: 解析器读取额外落盘产物(-o/-je)的单文件字节上界(与 loop 预算对齐,防 OOM)。
 _PARSE_FILE_BUDGET_BYTES = 1_048_576
@@ -112,18 +115,125 @@ def cap_summary(text: str, limit: int = SUMMARY_LIMIT_BYTES) -> str:
     return truncated.rstrip() + "…"
 
 
-def _tool_name(command: str) -> str | None:
-    """取命令行首个有效 token 的 basename;裸 sudo/doas/env 包装跳过一层。"""
+def _strip_wrappers(tokens: list[str]) -> list[str]:
+    """剥离命令段开头的环境变量赋值与 sudo/doas/env/timeout/stdbuf 包装。"""
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        base = tok.rsplit("/", 1)[-1]
+        if base in ("sudo", "doas"):
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                opt = tokens[idx]
+                idx += 1
+                if opt in ("-u", "-g", "-C", "-p", "-h", "-r", "-t") and idx < n:
+                    idx += 1
+            continue
+        if base == "env":
+            idx += 1
+            while idx < n and (
+                tokens[idx].startswith("-") or _ENV_ASSIGN_RE.match(tokens[idx])
+            ):
+                opt = tokens[idx]
+                idx += 1
+                if opt in ("-u", "-C", "-S") and idx < n:
+                    idx += 1
+            continue
+        if base == "timeout":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                opt = tokens[idx]
+                idx += 1
+                if opt in ("-k", "-s", "--kill-after", "--signal") and idx < n:
+                    idx += 1
+            if idx < n:
+                idx += 1  # 跳过 duration 参数
+            continue
+        if base == "stdbuf":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                opt = tokens[idx]
+                idx += 1
+                if opt in ("-i", "-o", "-e") and idx < n:
+                    idx += 1
+            continue
+        break
+    return tokens[idx:]
+
+
+def _extract_primary_command(command: str) -> tuple[str | None, list[str], Path | None]:
+    """提取命令行首个真实执行工具名、其命令段 token 列表及前置 cd 目录。
+
+    仅跳过段首无害前置准备命令(``cd``/``mkdir``/``export`` 等由 ``&&``/``;``
+    串联)及环境变量赋值/包装命令;遇管道 ``|`` 即止于上游工具段,避免误把
+    ``tail``/``grep`` 或其参数当作主工具。
+    """
+    if not command or not command.strip():
+        return None, [], None
     try:
-        tokens = shlex.split(command)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
     except ValueError:
-        return None
+        return None, [], None
     if not tokens:
-        return None
-    name = tokens[0]
-    if name in _WRAPPER_COMMANDS and len(tokens) > 1:
-        name = tokens[1]
-    return name.rsplit("/", 1)[-1]
+        return None, [], None
+
+    # 按顺序分隔符 && / ; 切分顶层语句段;单段内遇 | / || / & 截断保留首命令
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    in_pipe_tail = False
+    for tok in tokens:
+        if tok in ("&&", ";"):
+            if cur:
+                segments.append(cur)
+                cur = []
+            in_pipe_tail = False
+            continue
+        if tok in ("|", "||", "&"):
+            in_pipe_tail = True
+            continue
+        if not in_pipe_tail:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+
+    base_dir: Path | None = None
+    for seg in segments:
+        stripped = _strip_wrappers(seg)
+        if not stripped:
+            continue
+        head = stripped[0].rsplit("/", 1)[-1]
+        if head in _SETUP_COMMANDS:
+            if head == "cd" and len(stripped) >= 2:
+                cd_arg = stripped[1]
+                if cd_arg and not cd_arg.startswith("-"):
+                    cand = Path(cd_arg)
+                    if cand.is_absolute():
+                        base_dir = cand
+                    elif base_dir is not None:
+                        base_dir = base_dir / cand
+                    else:
+                        base_dir = cand
+            continue
+        return head, stripped, base_dir
+    return None, [], base_dir
+
+
+def _tool_name(command: str) -> str | None:
+    """取命令行首个有效业务命令 token 的 basename;跳过前置 cd/mkdir 与包装层。"""
+    tool, _, _ = _extract_primary_command(command)
+    return tool
+
+
+def _command_base_dir(command: str) -> Path | None:
+    """若命令行以 `cd <dir> && ...` 开头,返回前置目录供相对 -o/-oX 产物定位。"""
+    _, _, base_dir = _extract_primary_command(command)
+    return base_dir
 
 
 def maybe_parse(
@@ -291,11 +401,15 @@ def _strip_ansi(text: str) -> str:
 
 
 def _cmd_option_value(command: str, flags: tuple[str, ...]) -> str | None:
-    """从命令行取指定选项值(支持 `-f val` / `-f=val` / `--flag val`)。"""
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return None
+    """从主命令段取指定选项值(支持 `-f val` / `-f=val` / `--flag val`)。"""
+    _, primary_tokens, _ = _extract_primary_command(command)
+    if primary_tokens:
+        tokens = primary_tokens
+    else:
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            return None
     for idx, token in enumerate(tokens):
         for flag in flags:
             if token == flag and idx + 1 < len(tokens):
@@ -305,19 +419,27 @@ def _cmd_option_value(command: str, flags: tuple[str, ...]) -> str | None:
     return None
 
 
-def _read_bounded_file(path_str: str | None) -> str | None:
-    """有界读取工具自产 JSON/JSONL 文件(≤1MiB 常规文件);异常静默返 None。"""
+def _read_bounded_file(
+    path_str: str | None, *, base_dir: Path | None = None
+) -> str | None:
+    """有界读取工具自产输出文件(≤1MiB 常规文件);异常静默返 None。"""
     if not path_str:
         return None
-    try:
-        path = Path(path_str)
-        if not path.is_file():
-            return None
-        if path.stat().st_size > _PARSE_FILE_BUDGET_BYTES:
-            return None
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
+    raw_path = Path(path_str)
+    candidates: list[Path] = []
+    if not raw_path.is_absolute() and base_dir is not None:
+        candidates.append(base_dir / raw_path)
+    candidates.append(raw_path)
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            if path.stat().st_size > _PARSE_FILE_BUDGET_BYTES:
+                return None
+            return path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    return None
 
 
 def _split_host_port_target(target: str) -> tuple[str | None, int | None, str | None]:
@@ -385,7 +507,7 @@ def _nmap_summary(hosts: list[dict], ports: list[dict]) -> str:
 def parse_nmap(
     command: str, output_text: str, output_path: str | None = None
 ) -> ParsedOutput | None:
-    """nmap:-oX XML 优先;容忍 grepable(-oG)与默认文本表格。"""
+    """nmap:-oX XML 优先;容忍 grepable(-oG)与表格;stdout 截断时回退读 -oX/-oG/-oN。"""
     text = output_text.lstrip()
     result = None
     if text.startswith(("<?xml", "<nmaprun")):
@@ -395,6 +517,27 @@ def parse_nmap(
             result = None  # 截断/损坏的 XML:落回文本路径再试一次
     if result is None:
         result = _parse_nmap_grepable(output_text) or _parse_nmap_table(output_text)
+    if result is None:
+        base_dir = _command_base_dir(command)
+        xml_file = _cmd_option_value(command, ("-oX",))
+        xml_raw = _read_bounded_file(xml_file, base_dir=base_dir)
+        if xml_raw and xml_raw.lstrip().startswith(("<?xml", "<nmaprun")):
+            try:
+                result = _parse_nmap_xml(xml_raw.lstrip())
+            except ElementTree.ParseError:
+                result = None
+        if result is None:
+            grep_raw = _read_bounded_file(
+                _cmd_option_value(command, ("-oG",)), base_dir=base_dir
+            )
+            if grep_raw:
+                result = _parse_nmap_grepable(grep_raw)
+        if result is None:
+            norm_raw = _read_bounded_file(
+                _cmd_option_value(command, ("-oN",)), base_dir=base_dir
+            )
+            if norm_raw:
+                result = _parse_nmap_table(norm_raw)
     return result
 
 
@@ -748,23 +891,36 @@ _GOBUSTER_INTERESTING = ("200", "301", "302", "401", "403")
 def parse_gobuster(
     command: str, output_text: str, output_path: str | None = None
 ) -> ParsedOutput | None:
-    """gobuster 目录爆破:逐行 (Status: NNN);facts 为 endpoint(索引暂不收)。"""
-    facts: list[dict[str, Any]] = []
-    by_status: dict[str, int] = {}
-    highlights: list[str] = []
-    for line in output_text.splitlines():
-        match = _GOBUSTER_RE.match(line.strip())
-        if not match:
-            continue
-        status = match.group("status")
-        path = match.group("path")
-        fact: dict[str, Any] = {"kind": "endpoint", "path": path, "status": int(status)}
-        if match.group("redirect"):
-            fact["redirect"] = match.group("redirect")
-        facts.append(fact)
-        by_status[status] = by_status.get(status, 0) + 1
-        if status in _GOBUSTER_INTERESTING and status != "403":
-            highlights.append(f"{path}({status})")
+    """gobuster 目录爆破:逐行 (Status: NNN);stdout 未命中时回退读 -o 产物。"""
+    def _scan(text: str) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
+        facts_local: list[dict[str, Any]] = []
+        by_status_local: dict[str, int] = {}
+        highlights_local: list[str] = []
+        for line in text.splitlines():
+            match = _GOBUSTER_RE.match(line.strip())
+            if not match:
+                continue
+            status = match.group("status")
+            path = match.group("path")
+            fact: dict[str, Any] = {
+                "kind": "endpoint",
+                "path": path,
+                "status": int(status),
+            }
+            if match.group("redirect"):
+                fact["redirect"] = match.group("redirect")
+            facts_local.append(fact)
+            by_status_local[status] = by_status_local.get(status, 0) + 1
+            if status in _GOBUSTER_INTERESTING and status != "403":
+                highlights_local.append(f"{path}({status})")
+        return facts_local, by_status_local, highlights_local
+
+    facts, by_status, highlights = _scan(output_text)
+    if not facts:
+        out_file = _cmd_option_value(command, ("-o", "--output"))
+        file_raw = _read_bounded_file(out_file, base_dir=_command_base_dir(command))
+        if file_raw:
+            facts, by_status, highlights = _scan(file_raw)
     if not facts:
         return None
     dist = " ".join(f"{s}×{n}" for s, n in sorted(by_status.items()))
@@ -1121,7 +1277,7 @@ def parse_ffuf(
     entries = _ffuf_parse_json_entries(output_text)
     if not entries:
         out_file = _cmd_option_value(command, ("-o", "--output"))
-        file_raw = _read_bounded_file(out_file)
+        file_raw = _read_bounded_file(out_file, base_dir=_command_base_dir(command))
         if file_raw is not None:
             entries = _ffuf_parse_json_entries(file_raw)
     if not entries:
@@ -1331,7 +1487,7 @@ def parse_nuclei(
     hits = _nuclei_parse_jsonl(output_text)
     if not hits:
         je_file = _cmd_option_value(command, ("-je", "-jsonl-export", "--jsonl-export"))
-        file_raw = _read_bounded_file(je_file)
+        file_raw = _read_bounded_file(je_file, base_dir=_command_base_dir(command))
         if file_raw is not None:
             hits = _nuclei_parse_jsonl(file_raw)
     if not hits:

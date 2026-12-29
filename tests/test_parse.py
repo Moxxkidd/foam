@@ -1196,3 +1196,80 @@ def test_netexec_v14_ssh_shell_suffix_adjacent_tags_and_standalone_hostname():
         and v["evidence_refs"] == ["outputs/nxc-v14.log"]
         for v in vulns
     )
+
+
+def test_cd_prefix_and_nmap_ox_fallback_with_pipe_tail(tmp_path):
+    """实弹回归：cd <dir> && 与管道截断下，仍识别 nmap 并回退读取 -oX 产物。"""
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir()
+    (out_dir / "nmap-full.xml").write_text(
+        fixture_text("nmap_xml.xml"), encoding="utf-8"
+    )
+    truncated_stdout = (
+        "Service detection performed.\n"
+        "Nmap done: 1 IP address (1 host up) scanned in 2.05 seconds\n"
+    )
+    cmd = (
+        f"cd {tmp_path} && mkdir -p outputs && "
+        "nmap -sV -Pn 192.0.2.10 -oN outputs/nmap-full.txt "
+        "-oX outputs/nmap-full.xml 2>&1 | tail -5"
+    )
+    result = maybe_parse(cmd, truncated_stdout, output_path="outputs/cmd.log")
+    assert result is not None and result.tool == "nmap"
+    assert len(result.summary.encode("utf-8")) <= SUMMARY_LIMIT_BYTES
+    assert any(f["kind"] == "host" for f in result.facts)
+    assert any(f["kind"] == "port" for f in result.facts)
+
+    # timeout / 环境变量赋值包装前缀同样能命中 nmap
+    wrapped = maybe_parse(
+        f"cd {tmp_path} && LANG=C timeout 60 nmap -sV 192.0.2.10",
+        fixture_text("nmap_table.txt"),
+    )
+    assert wrapped is not None and wrapped.tool == "nmap"
+
+
+def test_cd_prefix_ffuf_gobuster_relative_output_and_unregistered_unaffected(tmp_path):
+    """实弹回归：cd <dir> && 后 ffuf/gobuster 相对 -o 产物可解析，未注册工具零介入。"""
+    from foam.tools.parse import KIND_PARSE_FALLBACK
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir()
+    (out_dir / "ffuf.json").write_text(
+        fixture_text("ffuf_json.json"), encoding="utf-8"
+    )
+    (out_dir / "gobuster.txt").write_text(
+        "/admin (Status: 200) [Size: 1200]\n/api (Status: 301) [--> /api/]\n",
+        encoding="utf-8",
+    )
+
+    ffuf_res = maybe_parse(
+        f"cd {tmp_path} && ffuf -u http://192.0.2.10:8080/FUZZ "
+        "-of json -o outputs/ffuf.json 2>&1 | tail -5",
+        "banner only\n",
+    )
+    assert ffuf_res is not None and ffuf_res.tool == "ffuf"
+    assert "4 条路径" in ffuf_res.summary
+
+    gb_res = maybe_parse(
+        f"cd {tmp_path} && gobuster dir -u http://192.0.2.10:8080/ "
+        "-o outputs/gobuster.txt 2>&1 | tail -3",
+        "=== found\n",
+    )
+    assert gb_res is not None and gb_res.tool == "gobuster"
+    assert "/admin(200)" in gb_res.summary
+
+    # 未注册工具（即使参数含 nmap 文件名）仍走通用路径，零 parse_fallback
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    try:
+        for cmd in (
+            f"cd {tmp_path} && grep open outputs/nmap-full.xml",
+            f"cd {tmp_path} && curl -s http://192.0.2.10/",
+            f"cd {tmp_path} && feroxbuster -u http://192.0.2.10/",
+        ):
+            assert maybe_parse(cmd, "anything", audit=audit) is None
+    finally:
+        audit.close()
+    recs = [
+        json.loads(line)
+        for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert not any(r["kind"] == KIND_PARSE_FALLBACK for r in recs)

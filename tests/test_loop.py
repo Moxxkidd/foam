@@ -4782,3 +4782,104 @@ async def test_r30b_loop_replace_scope_passes_host_bindings_and_audits_changes(
     assert hb[0]["bindings"][0]["hostname"] == "api.example.com"
     assert hb[1]["bindings"] == []
     assert verify(tmp_path / "audit.jsonl")
+
+
+async def test_wall_time_budget_interrupts_inflight_tool_reaps_and_verifies(tmp_path):
+    """实弹回归：--max-wall-time 到期须中断在途 run_command、收割子进程并落终态。"""
+    import time as _time
+
+    from foam.agent.budget import BudgetLimits
+    from foam.agent.loop import KIND_RUN_FINISHED
+    from foam.evidence import verify_engagement, write_manifest
+    from foam.state.files import Engagement
+    from foam.tools.state import StateTool
+
+    engagement = Engagement.create(
+        tmp_path / "engagements", "wall-time 中断在途工具", engagement_id="wt-inflight"
+    )
+    audit = AuditLog(engagement.paths.audit_jsonl)
+    bash = BashTool(engagement.paths.outputs)
+    state = StateTool(engagement)
+    budget = BudgetLedger(BudgetLimits(wall_time_seconds=0.4))
+    backend = FakeBackend(
+        [
+            [
+                ToolCall("tc-hang", "run_command", {"command": "sleep 6"}),
+                Usage(10, 5),
+            ],
+            [TextDelta("不应到达此处"), Usage(10, 5)],
+        ]
+    )
+    loop = AgentLoop(
+        backend=backend,
+        bash=bash,
+        scope=None,
+        audit=audit,
+        workdir=engagement.paths.root,
+        system_prompt="TESTONLY",
+        index=state.index,
+        budget=budget,
+    )
+    t0 = _time.monotonic()
+    try:
+        result = await loop.run("wall-time 中断在途工具")
+    finally:
+        await bash.aclose()
+        state.close()
+        audit.close()
+        engagement.close()
+    elapsed = _time.monotonic() - t0
+
+    assert elapsed < 4.0, f"墙钟上限未中断在途命令: elapsed={elapsed:.2f}s"
+    assert result.status == "stopped"
+    assert result.stop_reason == "wall_time"
+    assert result.cleanup is not None
+    assert result.cleanup["cleanup_status"] == "ok"
+    assert result.cleanup["remaining_resources"] == []
+
+    audit_text = engagement.paths.audit_jsonl.read_text(encoding="utf-8")
+    recs = [json.loads(line) for line in audit_text.splitlines()]
+    assert any(r["kind"] == "job_exit" for r in recs)
+    fin = [r for r in recs if r["kind"] == KIND_RUN_FINISHED]
+    assert len(fin) == 1
+    assert fin[0]["payload"]["status"] == "stopped"
+    assert fin[0]["payload"]["stop_reason"] == "wall_time"
+
+    assert write_manifest(engagement.paths.root) is not None
+    verdict = verify_engagement(engagement.paths.root)
+    assert verdict.overall == "pass", verdict
+
+
+async def test_wall_time_budget_expand_reschedules_inflight_watchdog(tmp_path):
+    """实弹回归：运行中通过 expand_budget 调大 wall_time 应重排在途看门狗不误杀。"""
+    from foam.agent.budget import BudgetLimits
+
+    budget = BudgetLedger(BudgetLimits(wall_time_seconds=0.35))
+    env = make_loop(
+        tmp_path,
+        [
+            [
+                ToolCall(
+                    "tc-short", "run_command", {"command": "sleep 0.6 && echo OK"}
+                ),
+                Usage(10, 5),
+            ],
+            [TextDelta("扩容后完成"), Usage(10, 5)],
+        ],
+        loop_kw={"budget": budget},
+    )
+
+    async def _expand_soon() -> None:
+        await asyncio.sleep(0.1)
+        env.loop.expand_budget("wall_time", 5.0)
+
+    expander = asyncio.create_task(_expand_soon())
+    try:
+        result = await env.loop.run("扩容 wall_time 看门狗")
+        await expander
+    finally:
+        await env.bash.aclose()
+        env.audit.close()
+
+    assert result.status == "finished"
+    assert "扩容后完成" in result.summary

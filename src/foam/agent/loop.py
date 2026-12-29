@@ -847,6 +847,8 @@ class AgentLoop:
         self._finish_grace_seconds = DEFAULT_FINISH_GRACE_SECONDS
         self._finish_deadline_handle: asyncio.TimerHandle | None = None
         self._finish_timed_out = False
+        self._wall_time_deadline_handle: asyncio.TimerHandle | None = None
+        self._wall_time_stop: dict[str, Any] | None = None
         self._closing_entered = False
         self._terminal_written = False
         self._terminal_result: RunResult | None = None
@@ -952,6 +954,8 @@ class AgentLoop:
             return None
         self._max_context_tokens = self._budget.limits.context_tokens
         self._write_budget_limit_changes()
+        if change["dimension"] == "wall_time_seconds":
+            self._reschedule_wall_time_timer()
         return change
 
     def _write_budget_limit_changes(self) -> None:
@@ -971,6 +975,7 @@ class AgentLoop:
         ):
             return
         self._cancel_finish_timer()
+        self._cancel_wall_time_timer()
         self._kill_requested = True
         self._kill_reason = reason
         self._wake.set()  # 唤醒 pause 等待,让边界看到 kill
@@ -1001,6 +1006,7 @@ class AgentLoop:
         ):
             return False
         self._finish_requested = True
+        self._cancel_wall_time_timer()
         self._finish_reason = reason.strip()
         self._finish_grace_seconds = float(grace_seconds)
         self._dispatch_stopped = True
@@ -1043,6 +1049,62 @@ class AgentLoop:
         if self._kill_requested or self._terminal_written:
             return
         self._finish_timed_out = True
+        task = self._run_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _cancel_wall_time_timer(self) -> None:
+        handle = self._wall_time_deadline_handle
+        self._wall_time_deadline_handle = None
+        if handle is not None:
+            handle.cancel()
+
+    def _reschedule_wall_time_timer(self) -> None:
+        """按剩余墙钟预算安排/重排在途超时看门狗，防止单条命令突破 wall_time。"""
+        self._cancel_wall_time_timer()
+        if (
+            self._terminal_written
+            or self._closing_entered
+            or self._kill_requested
+            or self._finish_requested
+        ):
+            return
+        task = self._run_task
+        if task is None or task.done():
+            return
+        remaining = self._budget.remaining_wall_time_seconds()
+        if remaining is None:
+            return
+        try:
+            ev_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if remaining <= 0:
+            self._wall_time_deadline_handle = ev_loop.call_soon(
+                self._on_wall_time_expired
+            )
+        else:
+            self._wall_time_deadline_handle = ev_loop.call_later(
+                remaining, self._on_wall_time_expired
+            )
+
+    def _on_wall_time_expired(self) -> None:
+        self._wall_time_deadline_handle = None
+        if (
+            self._kill_requested
+            or self._finish_requested
+            or self._terminal_written
+            or self._closing_entered
+        ):
+            return
+        stop = self._budget.exhaustion()
+        if stop is None or stop.get("dimension") != "wall_time":
+            # 兼容注入伪单调时钟或刚经 expand_budget 扩容的上限：不误杀
+            self._reschedule_wall_time_timer()
+            return
+        self._wall_time_stop = stop
+        self._dispatch_stopped = True
+        self._wake.set()
         task = self._run_task
         if task is not None and not task.done():
             task.cancel()
@@ -1239,6 +1301,7 @@ class AgentLoop:
             },
         )
         self._budget.start_run()
+        self._reschedule_wall_time_timer()
         try:
             result = await self._main()
         except asyncio.CancelledError:
@@ -1254,6 +1317,8 @@ class AgentLoop:
                     else None
                 )
                 result = self._build_finished_result(error=timeout_note)
+            elif self._wall_time_stop is not None:
+                result = self._finalize_stopped(self._wall_time_stop)
             else:
                 # 外部取消(R03):先走统一终态面，再如实重抛。
                 result = RunResult(
@@ -1291,6 +1356,7 @@ class AgentLoop:
         钉死 job_exit* < run_finished;未消费完的事件登记 pending(AC06)。
         """
         self._cancel_finish_timer()
+        self._cancel_wall_time_timer()
         if self._terminal_written and self._terminal_result is not None:
             return self._terminal_result
         self._closing_entered = True
