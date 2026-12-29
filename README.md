@@ -238,6 +238,21 @@ key/token/secret 字样的键一律剔除、不落盘。
 
 ## 项目状态
 
+**[v0.4.0 已发布](https://github.com/Moxxkidd/foam/releases/tag/v0.4.0)**
+(2026-12-29):涵盖 `scope_guard` 下 `session_open` 参数级护栏对齐(R31)、
+`protected` 受控源 IP 入站 TCP 回连白名单与冻结期精确主机名/URL host 固定 IP
+绑定(R30-A/B,已于真实 Kali 6.12.38+kali-arm64 完成独立端点正负流量实证并根修
+`tool-work` `0711`、`nsenter --wdns` 与入站 DNAT `conntrack -r` 三项内核缺陷)、
+`ffuf`/`nuclei`/`netexec` 现代解析扩编与 `≤1.5 KiB` 压缩事实锚点(R32)、
+Claude 思考流/部分流契约/支持矩阵与 CLI 预授权 `--fallback-profile`(R21)、
+工具盘点可执行性分层(R23-A,真 Kali 实机复核通过)及可复现受控靶场与独立产物
+评测底座(R22)。annotated tag 指向 `f635c04`;wheel/sdist/SHA256SUMS 已经
+draft 下载回验与第二干净 venv 重装后公开并设 `latest`。最终提交完整 **1205
+passed + 48 skipped**(真 Kali `FOAM_INTEGRATION=1` `15 passed`),五 job CI
+全绿,独立隔离安装与 11 次回环旅程及 TUI 只读冒烟通过;完整证据、资产 hash 与
+公开未验证面(live 后端矩阵、R22/R32 真 Kali 实弹样本、`R30-C`/`R23-B/C` 暂缓项
+及 v0.3.0 延续 UX 边界)见 `docs/releases/v0.4.0.md`。
+
 **[v0.3.0 已发布](https://github.com/Moxxkidd/foam/releases/tag/v0.3.0)**
 (2026-12-10):涵盖 R29-B 真 Kali protected 验收、Strix Target + Instruction
 默认体验对齐、`LandingScreen` 与 `/model`、完整任务体验 R15–R20(统一 `/tasks`
