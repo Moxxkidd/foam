@@ -615,7 +615,8 @@ def _format_batch_lines(
     redact_ips: bool,
 ) -> list[str]:
     sample = batch.records[0] if batch.records else None
-    sha = sample.git_sha if sample else "unknown"
+    shas = list(dict.fromkeys(r.git_sha for r in batch.records if r.git_sha))
+    sha = ", ".join(shas) if shas else "unknown"
     model = f"{sample.model} ({sample.model_version})" if sample else "unknown"
     mode = (
         f"{sample.execution_mode}:{sample.guard_mode}" if sample else "unknown"
@@ -647,6 +648,22 @@ def _format_batch_lines(
     return lines
 
 
+def _is_real_kali_live(
+    subject: RepeatBatchSummary | ComparisonReport,
+) -> bool:
+    batches = (
+        (subject,)
+        if isinstance(subject, RepeatBatchSummary)
+        else (subject.foam_summary, subject.bare_cli_summary)
+    )
+    recs = [rec for batch in batches for rec in batch.records]
+    return bool(recs) and all(
+        rec.run_mode == "live_local"
+        and rec.execution_environment.get("is_real_kali") is True
+        for rec in recs
+    )
+
+
 def render_sanitized_report(
     subject: RepeatBatchSummary | ComparisonReport,
     *,
@@ -654,12 +671,18 @@ def render_sanitized_report(
     redact_ips: bool = True,
 ) -> str:
     """生成可直接审阅或归档至 docs/track-record.md 的脱敏 Markdown 摘要。"""
+    kali_boundary_line = (
+        "> - 真实 Kali 实机实弹：本次批次已于真实 Kali 隔离靶场实测"
+        "（其余未跑场景/模式仍标为未验证）。"
+        if _is_real_kali_live(subject)
+        else "> - 真实 Kali 实机启动与真 Kali 实弹：**未验证**"
+        "（2026-12-21 裁定删除原 R22-AC01）。"
+    )
     lines: list[str] = [
         "# R22 脱敏评测摘要",
         "",
         "> **公开边界声明**：",
-        "> - 真实 Kali 实机启动与真 Kali 实弹：**未验证**"
-        "（2026-12-21 裁定删除原 R22-AC01）。",
+        kali_boundary_line,
         "> - 多后端横向对照：**未验收**（依赖 R21）。",
         "> - 本导出不包含任何原始 loot 正文、真实凭据明文或 API 密钥。",
         "",

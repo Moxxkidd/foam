@@ -1273,3 +1273,21 @@ def test_cd_prefix_ffuf_gobuster_relative_output_and_unregistered_unaffected(tmp
         for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert not any(r["kind"] == KIND_PARSE_FALLBACK for r in recs)
+
+
+def test_whatweb_ansi_colored_stdout_parses_cleanly():
+    """实弹回归：真 Kali whatweb 带 ANSI 转义时应先剥离再解析，不落 no_match。"""
+    ansi_out = (
+        "\x1b[1m\x1b[34mhttp://192.0.2.10:3000/\x1b[0m [200 OK] "
+        "\x1b[1mHTML5\x1b[0m, "
+        "\x1b[1mHTTPServer\x1b[0m[\x1b[0m\x1b[22mExpress/4.18\x1b[0m], "
+        "\x1b[1mTitle\x1b[0m[\x1b[1m\x1b[33mTESTONLY Shop\x1b[0m]\n"
+    )
+    res = maybe_parse("whatweb -a 3 http://192.0.2.10:3000/", ansi_out)
+    assert res is not None and res.tool == "whatweb"
+    assert "http://192.0.2.10:3000/ → 200" in res.summary
+    assert "TESTONLY Shop" in res.summary
+    assert any(
+        f["kind"] == "port" and f["port"] == 3000 and f["product"] == "Express"
+        for f in res.facts
+    )

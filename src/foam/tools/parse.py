@@ -1105,7 +1105,7 @@ def parse_whatweb(
     """whatweb:单行汇总格式(URL [status] 插件[值]...);技术栈进 port facts。"""
     facts: list[dict[str, Any]] = []
     summaries: list[str] = []
-    for line in output_text.splitlines():
+    for line in _strip_ansi(output_text).splitlines():
         line_match = _WHATWEB_LINE_RE.match(line.strip())
         if not line_match:
             continue

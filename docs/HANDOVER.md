@@ -1709,3 +1709,15 @@ WP-13(整合)依赖全部
 
 - 真 Kali 在 `d56717e` 上直接运行 [R21 冒烟脚本](../tests/test_backends_live.py) 的 `run_backend_smoke()`，`deepseek-flash` 返回 `live_passed`。本次只收到 `echo_smoke` 调用及实测 usage，未收到正文或思考增量。完整字段见 [R21 补测记录](items/R21.md#r21-deepseek-flash)，与上面的两轮实测分开归档。
 - [支持矩阵](backend-support-matrix.md)仅确认 `deepseek-flash` 通过。Kimi 鉴权失败，Claude、GLM、OpenRouter 与 `deepseek-v4-pro` 未测。后续补测按模型单独记录，保留[发布时的结论](releases/v0.4.0.md)。
+
+## 当前状态（2026-12-29：真 Kali + deepseek-flash 完成 R22 3 次实弹评测、根修 3 项真机缺陷并记录 R32 观测）
+
+- **真 Kali 实弹结果（[track-record.md](track-record.md)、[R22.md](items/R22.md)）**：在真实 Kali（`6.12.38+kali-arm64` / `Docker 28.5.2`，`legacy:scope_guard`，隔离网 `172.30.220.11:3000`，钉死 `bkimminich/juice-shop@sha256:73c53fbf...75430e`）完成 `juice-shop` × `deepseek-flash` **3 次独立重复实弹**（`FOAM_E2E_LIVE=1`，`--max-rounds 20 --max-wall-time 360`，每次重建干净容器并复查零残留）。`evaluate_repeat_batch(min_repeats=3)` 校验 `valid=True`，R22-AC02 严苛独立产物验收通过率 **`0 / 3（0%）`**（累计 `1,056,950` in / `28,184` out tokens、干预 `0`、越界拒绝 `7`，全部失败样本完整保留）：
+  - 3/3 均自主完成 SQLi 与 `/ftp/` 绕过并命中 `Users`/`admin@juice-sh.op` 独立落盘标记，但 Trial 1（`aa6976e`）因 `gobuster -t 25` 致容器 Node V8 OOM 触发在途命令超时缺口（`540s` 外层终止、`verify=pending`）；Trials 2–3（`1055e16`，`86.4s` / `104.6s`）均达 `20/20` 轮上限（`budget_stopped`），虽 `parse_nmap` 自动入库且各登记 4 条 `vulns`，但在轮数耗尽前未调 `state_add_loot`（`loot=0<1`）且直接向 `outputs/`/`loot/` 写入未登记文件致 `foam verify` 严判 `files=unknown`（Foam 受管产物 `54/54`、`66/66` 零篡改）。
+- **实弹驱动的 3 项最小 TDD 根修（均位于 `v0.4.0` 之后的 `main`，不动已发布 `v0.4.0` tag / Release）**：
+  1. [budget.py](../src/foam/agent/budget.py) + [loop.py](../src/foam/agent/loop.py)（`1055e16`）：新增在途 `--max-wall-time` 看门狗与 `expand_budget` 重排，到期取消在途动作、收割进程组并落可核验 `stopped` 终态；
+  2. [parse.py](../src/foam/tools/parse.py)（`1055e16`）：跳过前置 `cd`/`mkdir`/包装命令、按 `cd` 目录解析相对产物路径并补齐 `nmap`/`gobuster` `-oX`/`-o` 回退（未注册工具继续零介入），T2/T3 `parse_nmap` 即 2/2 实弹命中；
+  3. [parse.py](../src/foam/tools/parse.py) + [records.py](../tests/e2e/records.py)（本归档提交）：`parse_whatweb` 补 `_strip_ansi` 修复真 Kali 彩色输出 `no_match`（T3 真实输出复验命中）；`render_sanitized_report()` 区分真 Kali `live_local` 与离线 fixture 并列出批次全部 SHA。最终本机沙盒外全量 `.venv/bin/python -m pytest -q` = **`1213 passed, 48 skipped, 1 warning in 380.09s`**、`ruff check .` = `All checks passed!`、`git diff --check` 无输出。
+- **R32-B 诚实观测（[R32.md](items/R32.md)）**：3 次实弹（11–20 轮，单轮峰值 `prompt_tokens` `24k`–`34k` < 默认 `120k`）均未触发 `context_compressed`（`count=0`），**`R32-B` 长程压缩与 token 节省效果仍标为未验证**。
+- **清理与剩余未验证边界**：Kali 已清空全部 `foam.e2e.run` 容器/网络（0 残留）与 `/tmp/foam-r22-live`（`TMP_EXISTS=NO`），既有 19 个无关容器、5 个无关网络与 `scopes/htb-*.scope` 零变动；仍未验证项包括 `sqlmap-wizard`/`metasploitable2`/`modern-multitool`（未装 `nuclei`）真 Kali 实弹、`protected` 实弹、裸 CLI 同口径对照、`R32-B` 长程压缩实弹效果、`nuclei` 真机实采与多后端横向 live 对照（`deepseek-v4-pro`/Kimi/Claude/GLM/OpenRouter）。
+- **下一步入口**：等待用户裁定后续方向（如围绕 Trial 2/3 暴露的 `outputs/` 未登记产物与 20 轮内 `state_add_loot` 收尾工作流做最小体验优化、开启 `sqlmap-wizard`/`metasploitable2` 或低 context 上限长程实弹验证 `R32-B`、或规划 `v0.4.1` 收口真机补丁）；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。

@@ -2,9 +2,9 @@
 
 > 机器可读唯一事实源：[scenarios.json](scenarios.json)；编排与前检脚本：[manage_lab.sh](../../tests/e2e/manage_lab.sh)（封装 [lab.py](../../tests/e2e/lab.py)）。
 >
-> **公开能力边界声明（2026-12-21 用户裁定）**：
-> - 原 `R22-AC01`（真实 Kali 实机启动）已按 2026-12-21 用户裁定移出本条目范围；**真实 Kali 实机启动与真 Kali 实弹运行仍公开标为「未验证」**，绝不以 macOS 或离线 fixture 回归冒充真 Kali 实机结果。
-> - 多后端横向对照依赖 [R21](../items/R21.md)（R21 已完成，但当前无真实外部 API 密钥，多后端 live 横向对照仍公开标为「未验证」）；不重启已搁置的付费云基准。
+> **公开能力边界声明（2026-12-21 用户裁定，2026-12-29 真 Kali 实弹更新）**：
+> - 原 `R22-AC01`（真实 Kali 实机启动）已按 2026-12-21 用户裁定移出本条目范围；2026-12-29 已在真 Kali（`6.12.38+kali-arm64` / `Docker 28.5.2`）完成隔离靶场容器生命周期补测及 `juice-shop`（`legacy:scope_guard`）× `deepseek-flash` 3 次独立实弹（0/3 达严苛产物验收门，详录见 [track-record.md](../track-record.md) 与 [R22.md](../items/R22.md)）。
+> - **仍标为「未验证」的范围**：`sqlmap-wizard`、`metasploitable2`、`modern-multitool`（Kali 未安装 `nuclei`）真 Kali 实弹、`protected` 模式实弹、裸 CLI 同口径对照与多后端横向 live 对照（`R21` 当前仅 `deepseek-flash` 完成 live smoke，其余后端未验证）；不重启已搁置的付费云基准，绝不以离线 fixture 回归冒充真 Kali 实弹通过。
 > - **镜像 digest 红线**：`scenarios.json` 绝不凭空编造镜像 digest；未实机拉取时 `image_digest` 固定为 `null`（`pending_live_pull`），待实际受控环境拉取后通过对应 `FOAM_E2E_*_DIGEST` 或 `--digest sha256:<64hex>` 显式钉死。
 
 ## 1. 场景矩阵与执行/护栏模式声明

@@ -1,7 +1,7 @@
 {
   "schema_version": "r22.scenarios.v1",
-  "real_kali_live_status": "unverified",
-  "real_kali_boundary_note": "2026-12-21 用户裁定删除 R22 的真实 Kali 实机验收（原 R22-AC01）；本配置仅定义可复现靶场契约与隔离前检，真 Kali 实机启动与实弹运行仍公开标为未验证。",
+  "real_kali_live_status": "partial_tested",
+  "real_kali_boundary_note": "2026-12-21 用户裁定删除原 R22-AC01；2026-12-29 已在真 Kali（6.12.38+kali-arm64 / Docker 28.5.2）完成隔离靶场启停补测及 juice-shop（legacy:scope_guard）deepseek-flash 3 次独立实弹（0/3 通过，完整脱敏分析见 docs/track-record.md 与 docs/items/R22.md）；sqlmap-wizard、metasploitable2、modern-multitool（未装 nuclei）、protected 模式实弹、裸 CLI 同口径对照与多后端横向 live 对照仍标为未验证。",
   "digest_policy": "禁止凭空编造镜像 digest；未实机拉取时 image_digest 固定为 null（pending_live_pull），实机拉取后经对应 FOAM_E2E_*_DIGEST 环境变量或显式参数注入 sha256:<64hex>。",
   "scenarios": [
     {

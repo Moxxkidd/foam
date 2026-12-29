@@ -458,3 +458,61 @@ def test_bare_cli_comparison_enforces_target_model_budget_and_env_parity():
         )
         assert res.valid is False, f"{label} 漂移未被拦截"
         assert any(label in err for err in res.parity_errors), res.parity_errors
+
+
+def test_render_sanitized_report_distinguishes_real_kali_live_and_lists_all_shas():
+    """真 Kali live_local 批次应区分已实测与未验证场景，并列出批次内全部 git_sha。"""
+    kali_env = {
+        "platform": "Linux-6.12.38+kali-arm64",
+        "python": "3.13.7",
+        "is_real_kali": True,
+        "kali_live_status": "verified",
+    }
+    trials = [
+        EvalRunRecord.from_dict(
+            {
+                **_make_record(
+                    arm="foam",
+                    trial_index=1,
+                    status="failed",
+                    scenario_id="juice-shop",
+                    env=kali_env,
+                    run_mode="live_local",
+                ).to_dict(),
+                "git_sha": "aa6976e",
+            }
+        ),
+        EvalRunRecord.from_dict(
+            {
+                **_make_record(
+                    arm="foam",
+                    trial_index=2,
+                    status="failed",
+                    scenario_id="juice-shop",
+                    env=kali_env,
+                    run_mode="live_local",
+                ).to_dict(),
+                "git_sha": "1055e16",
+            }
+        ),
+        EvalRunRecord.from_dict(
+            {
+                **_make_record(
+                    arm="foam",
+                    trial_index=3,
+                    status="passed",
+                    scenario_id="juice-shop",
+                    env=kali_env,
+                    run_mode="live_local",
+                ).to_dict(),
+                "git_sha": "1055e16",
+            }
+        ),
+    ]
+    batch = evaluate_repeat_batch(trials, scenario_id="juice-shop", min_repeats=3)
+    assert batch.valid is True
+    md = render_sanitized_report(batch)
+    assert "真实 Kali 隔离靶场实测" in md
+    assert "未验证" in md
+    assert "aa6976e, 1055e16" in md
+    assert "离线合成 fixture" not in md
