@@ -8,15 +8,15 @@
 - **已发布基线**：`origin/main` 已正式发布 **`v0.4.1`**（annotated tag `v0.4.1` → `0f899f6`，GitHub Release `latest`），包含 `v0.4.0` 后 6 项真 Kali 修复（`43a6f71`）、[R33](items/R33.md)（`9933b37`，真 Kali 2 场 `juice-shop` 复验 `foam verify` 2/2 `pass`、`r33-live-2` 补齐 9 件 `loot`）与 `test_status_projection.py` CI 竞态修复。
 - **发布门禁（`0f899f6`）**：本机 `.venv/bin/python -m pytest -q` = `1232 passed, 48 skipped`、`.venv/bin/ruff check .` 与 `git diff --check` 全绿；GitHub Actions CI run `52712646235`（attempt 2）5/5 job 全绿。
 - **已发布不可变 tag**：`v0.1.0`、`v0.2.0`、`v0.3.0`、`v0.4.0`、`v0.4.1`（GitHub Release `latest`）——**永不修改已发布 tag**。
-- **开发进度**：[R39](items/R39.md)（`4a9fc37`）、[R34](items/R34.md)（`R34-A` `a1b1b5f` / `R34-B` `68fcf1d`）与 `R35-A`（`0283760`）已入 `origin/main`；最新 `68fcf1d` 全量门禁 `1314 passed, 48 skipped, 1 warning`、`ruff check .` 与 `git diff --check` 全绿（R39 真实 Linux 桌面/SSH Kali 主题跟随尚未实测）。
+- **开发进度**：Wave 1 全部合入 `origin/main`——[R39](items/R39.md)（`4a9fc37`）、[R34](items/R34.md)（`R34-A` `a1b1b5f` / `R34-B` `68fcf1d`）与 [R35](items/R35.md)（`R35-A` `0283760` / `R35-B` `9ff15f4`，真 Kali 实盘 `core_top25 22/25`、`impacket-*` 与 `bloodhound-python` 6/6 `executable_present`、默认地图 `1793–1798 B` `level=3`）；最新 `9ff15f4` 全量门禁 `1319 passed, 48 skipped, 1 warning`、`ruff check .` 与 `git diff --check` 全绿（R39 真实 Linux 桌面/SSH Kali 主题跟随尚未实测）。
 
 ## 活跃版本与轮次排期
 
 总蓝图：[docs/roadmap/2026-12-30-v0.5.0-architecture.md](roadmap/2026-12-30-v0.5.0-architecture.md)
 
 1. **Wave 0 · [v0.4.1](releases/v0.4.1.md)**：已完成并正式发布（`0f899f6` / `v0.4.1`）。
-2. **Wave 1 · [v0.5.0](releases/v0.5.0.md)**：[R34](items/R34.md)（SQLite v5 + `foam.event.v1` 4 级事件总线）与 [R39](items/R39.md)（明暗双主题底座）均已完成，可供下游 Wave 2 复用；[R35](items/R35.md)（`R35-A` 已落，待 `R35-B` 目标意图解析与结项门收尾）。
-3. **Wave 2 · [v0.5.0](releases/v0.5.0.md)**：[R36](items/R36.md)（单进程异步子代理池 + 双向共同看板；**不设并发上限与子配额**、全局总预算硬兜底 + 429 退避 + 分级控制）、[R37](items/R37.md)（纯 Python HTTP 证据代理 + 可选 Playwright 无头浏览/截图 + 确定性 PoC 复验器）、[R38](items/R38.md)（TUI 渐进式多视图，为 `v0.6.0` GUI 零重写复用事件流）。
+2. **Wave 1 · [v0.5.0](releases/v0.5.0.md)**：**已完成**——[R34](items/R34.md)（SQLite v5 + `foam.event.v1` 4 级事件总线）、[R35](items/R35.md)（Top 25 分层工具目录 + 目标意图解析与结项门）与 [R39](items/R39.md)（明暗双主题底座）均已入 `origin/main`，可供 Wave 2 直接复用。
+3. **Wave 2 · [v0.5.0](releases/v0.5.0.md)**（**当前下一步入口**）：[R36](items/R36.md)（单进程异步子代理池 + 双向共同看板；**不设并发上限与子配额**、全局总预算硬兜底 + 429 退避 + 分级控制）、[R37](items/R37.md)（纯 Python HTTP 证据代理 + 可选 Playwright 无头浏览/截图 + 确定性 PoC 复验器）、[R38](items/R38.md)（TUI 渐进式多视图，为 `v0.6.0` GUI 零重写复用事件流）。
 4. **Wave 3 · [v0.5.0](releases/v0.5.0.md)**：[R24](items/R24.md)（同源只读单文件静态 HTML + 增强 Markdown 专业报告）与全量/真 Kali 发布验收。
 
 R38 新视图沿用 [theme.py](../src/foam/tui/theme.py) 和 [styles.tcss](../src/foam/tui/styles.tcss) 的语义色。Rich 文本用 `palette()` 或 `themed_text()`，热切时重绘已有内容，保留文字标记。频繁挂卸的组件在卸载时退订 `theme_changed_signal`。
