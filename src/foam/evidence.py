@@ -318,6 +318,20 @@ def _collect_artifacts(
                 "recorded" if registered else "none",
             )
 
+    if conn is not None and _table_columns(conn, "evidence_attachments"):
+        for row in _query_dicts(
+            conn,
+            "SELECT id, path, sha256 FROM evidence_attachments ORDER BY path, id",
+        ):
+            registered = row.get("sha256")
+            add(
+                row.get("path"),
+                registered,
+                "evidence_attachments",
+                f"attachment/{row.get('id')}",
+                "recorded" if registered else "none",
+            )
+
     # session 转录:无登记 hash(已知缺口)——manifest 时点快照,如实标注
     sessions_dir = root / "outputs" / "sessions"
     if sessions_dir.is_dir():
@@ -910,6 +924,21 @@ def _verify_files(
             registered = row.get("sha256") if loot_has_hash else None
             add(row.get("path"), registered, "loot", f"loot/{row.get('id')}", False)
 
+    # R34-A(schema v5):统一证据附件表接入 files 篡改核验(旧 v1–v4 库无该表时静默跳过,
+    # 不拖累旧库已有 pass 判定)。
+    if conn is not None and _table_columns(conn, "evidence_attachments"):
+        for row in _query_dicts(
+            conn,
+            "SELECT id, path, sha256 FROM evidence_attachments ORDER BY path, id",
+        ):
+            add(
+                row.get("path"),
+                row.get("sha256"),
+                "evidence_attachments",
+                f"attachment/{row.get('id')}",
+                False,
+            )
+
     # manifest 里记录的产物(时点快照;**同一 path 只保留 generated_at
     # 最新一份**——转录类「合法增长」(resume 后续写)会产生新 manifest,
     # 旧快照不构成冲突;B1 评审实测:不取最新会把合法增长谎报成篡改。
@@ -1009,11 +1038,11 @@ def _verify_files(
         if has_hash_claim:
             checked += 1
 
-    # 盘上存在但无任何记录的文件(outputs//loot/ 扫描)——unknown,不判罚。
-    # R33:scratch/ 为非审计临时工作区,不参与 outputs//loot/ 未登记告警;
-    # outputs/ 与 loot/ 保持零放宽(未登记仍 unknown,篡改仍 fail)。
+    # 盘上存在但无任何记录的文件(outputs/、loot/ 及受管 evidence/attachments/ 扫描)——
+    # unknown,不判罚。R33:scratch/ 为非审计临时工作区,不参与未登记告警;
+    # outputs/、loot/ 与 evidence/attachments/ 零放宽(未登记 unknown,篡改 fail)。
     unrecorded: list[str] = []
-    for sub in ("outputs", "loot"):
+    for sub in ("outputs", "loot", "evidence/attachments"):
         base = root / sub
         if not base.is_dir():
             continue

@@ -225,6 +225,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "复现步骤(可缺省,不臆造)。",
                 },
+                "severity": {
+                    "type": "string",
+                    "enum": ["critical", "high", "medium", "low", "info", "unknown"],
+                    "description": "严重度;缺省为 unknown。",
+                },
+                "remediation": {
+                    "type": "string",
+                    "description": "修复建议(可缺省)。",
+                },
+                "poc_spec_json": {
+                    "type": ["string", "object"],
+                    "description": "确定性独立 PoC 复验描述 JSON(可缺省)。",
+                },
             },
             "required": ["host", "kind", "title"],
             "additionalProperties": False,
@@ -590,6 +603,9 @@ class StateTool:
         verification_status: str | None = None,
         observed_at: str | None = None,
         reproduction: str | None = None,
+        severity: str | None = None,
+        remediation: str | None = None,
+        poc_spec_json: str | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         kind, title = str(kind).strip(), str(title).strip()
         host = str(host).strip()
@@ -610,6 +626,9 @@ class StateTool:
             verification_status=verification_status,
             observed_at=observed_at,
             reproduction=reproduction,
+            severity=severity,
+            remediation=remediation,
+            poc_spec_json=poc_spec_json,
         )
         return {
             "added": True,

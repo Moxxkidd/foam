@@ -341,6 +341,9 @@ def apply_facts(index: Index, facts: list[dict[str, Any]]) -> dict[str, int]:
                     verification_status=fact.get("verification_status"),
                     observed_at=fact.get("observed_at"),
                     reproduction=fact.get("reproduction"),
+                    severity=fact.get("severity"),
+                    remediation=fact.get("remediation"),
+                    poc_spec_json=fact.get("poc_spec_json"),
                 )
                 stats["vulns"] += 1
             elif kind == "loot":

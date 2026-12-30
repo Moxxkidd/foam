@@ -354,32 +354,59 @@ def _fit_fact_section(
     return cap_summary(prefix + items[0], limit=budget)
 
 
+_VULN_SEVERITY_RANK: dict[str, int] = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+    "info": 4,
+    "unknown": 5,
+}
+
+
+def _scrub_known_secrets(text: str, secrets: list[str]) -> str:
+    """用已知 creds 明文列表对渲染结果二次清洗,确保锚点零明文口令泄露。"""
+    cleaned = text
+    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
+        if secret in cleaned:
+            cleaned = cleaned.replace(secret, mask_secret(secret))
+    return cleaned
+
+
 def render_fact_anchor(
     index: Index, *, max_bytes: int = FACT_ANCHOR_MAX_BYTES
 ) -> str | None:
-    """从 index.sqlite 渲染有界(严格 ≤ max_bytes UTF-8)结构化事实锚点(R32-B)。
+    """从 index.sqlite 渲染有界(严格 ≤ max_bytes UTF-8)结构化事实锚点(R32-B/R34-A)。
 
-    - 仅覆盖 hosts/ports、vulns、已掩码 creds、loot 四类持久事实;
+    - 覆盖 hosts/ports、vulns、已掩码 creds、loot 及轻量化内网拓扑(intranet_entities/
+      entity_relations)五类持久事实;
     - 空索引返回 None(不浪费上下文预算);
-    - 口令经 ``mask_secret`` 即时掩码,绝不向模型消息流暴露任何明文;
-    - 四类按权重分配字节并回流结余,防止单一长表饿死其余类别。
+    - 口令经 ``mask_secret`` 即时掩码并对全文做已知口令二次清洗,绝不暴露明文;
+    - 各类按权重分配字节并回流结余,防止单一长表饿死其余类别。
     """
     max_bytes = max(max_bytes, 4)
     counts = index.counts()
+    ent_count = int(counts.get("intranet_entities", 0))
+    rel_count = int(counts.get("entity_relations", 0))
     if (
         counts["hosts"]
         + counts["ports"]
         + counts["vulns"]
         + counts["creds"]
         + counts["loot"]
+        + ent_count
+        + rel_count
     ) == 0:
         return None
 
+    topo_stat = (
+        f" topo={ent_count}/{rel_count}" if (ent_count or rel_count) else ""
+    )
     header = (
         f"{FACT_ANCHOR_HEADER}\n"
         f"统计: hosts={counts['hosts']} ports={counts['ports']} "
         f"vulns={counts['vulns']} creds={counts['creds']} "
-        f"loot={counts['loot']} (完整记录用 state_query 查询)"
+        f"loot={counts['loot']}{topo_stat} (完整记录用 state_query 查询)"
     )
     header_bytes = len(header.encode("utf-8"))
     if header_bytes + 16 >= max_bytes:
@@ -390,6 +417,12 @@ def render_fact_anchor(
     vulns_rows = index.query("vulns", limit=200)["rows"]
     creds_rows = index.query("creds", limit=200)["rows"]
     loot_rows = index.query("loot", limit=100)["rows"]
+    known_secrets = [str(row["secret"]) for row in creds_rows if row.get("secret")]
+    topo = (
+        index.list_intranet_topology(limit=100)
+        if (ent_count or rel_count) and hasattr(index, "list_intranet_topology")
+        else {"entities": [], "relations": []}
+    )
 
     sections: list[dict[str, Any]] = []
 
@@ -430,24 +463,30 @@ def render_fact_anchor(
             }
         )
 
-    # 2. 已登记漏洞线索(按核验状态与置信/严重度优先排序)
+    # 2. 已登记漏洞线索(按核验状态、严重度与置信度优先排序)
     if vulns_rows:
         ordered_vulns = sorted(
             enumerate(vulns_rows),
             key=lambda pair: (
                 0 if pair[1].get("verification_status") == "verified" else 1,
+                _VULN_SEVERITY_RANK.get(
+                    str(pair[1].get("severity") or "unknown").lower(), 5
+                ),
                 _VULN_CONFIDENCE_RANK.get(
                     str(pair[1].get("confidence") or "").lower(), 5
                 ),
                 pair[0],
             ),
         )
-        vuln_items = [
-            f"{row['ip']}[{row['kind']}/"
-            f"{row.get('verification_status') or 'unknown'}] "
-            f"{cap_summary(str(row['title']), 96)}"
-            for _, row in ordered_vulns
-        ]
+        vuln_items: list[str] = []
+        for _, row in ordered_vulns:
+            sev = str(row.get("severity") or "unknown").lower()
+            sev_tag = f"/{sev}" if sev and sev != "unknown" else ""
+            vuln_items.append(
+                f"{row['ip']}[{row['kind']}{sev_tag}/"
+                f"{row.get('verification_status') or 'unknown'}] "
+                f"{cap_summary(str(row['title']), 96)}"
+            )
         sections.append(
             {
                 "key": "vulns",
@@ -492,6 +531,43 @@ def render_fact_anchor(
                 "items": loot_items,
                 "total": counts["loot"],
                 "unit": "项",
+                "weight": 15,
+            }
+        )
+
+    # 5. 轻量化内网拓扑(R34-A:仅输出结构化实体与关系标签,不输出原始 metadata_json,
+    # 并经 _scrub_known_secrets 二次清洗守住零口令明文红线)
+    topo_items: list[str] = []
+    linked_ids: set[int] = set()
+    for rel in topo.get("relations") or ():
+        linked_ids.add(int(rel["source_entity_id"]))
+        linked_ids.add(int(rel["target_entity_id"]))
+        src_name = _scrub_known_secrets(str(rel["source_name"]), known_secrets)
+        dst_name = _scrub_known_secrets(str(rel["target_name"]), known_secrets)
+        src_ip = f"({rel['source_host_ip']})" if rel.get("source_host_ip") else ""
+        dst_ip = f"({rel['target_host_ip']})" if rel.get("target_host_ip") else ""
+        topo_items.append(
+            cap_summary(
+                f"{src_name}{src_ip} -[{rel['relation_type']}]-> {dst_name}{dst_ip}",
+                80,
+            )
+        )
+    for ent in topo.get("entities") or ():
+        if int(ent["id"]) in linked_ids:
+            continue
+        ent_name = _scrub_known_secrets(str(ent["name"]), known_secrets)
+        ip_suffix = f"@{ent['host_ip']}" if ent.get("host_ip") else ""
+        topo_items.append(
+            cap_summary(f"{ent['entity_kind']}:{ent_name}{ip_suffix}", 64)
+        )
+    if topo_items:
+        sections.append(
+            {
+                "key": "intranet_topology",
+                "prefix": "- 内网拓扑: ",
+                "items": topo_items,
+                "total": max(len(topo_items), ent_count + rel_count),
+                "unit": "条",
                 "weight": 15,
             }
         )
@@ -551,7 +627,7 @@ def render_fact_anchor(
             ),
         ]
 
-    rendered = "\n".join(lines)
+    rendered = _scrub_known_secrets("\n".join(lines), known_secrets)
     if len(rendered.encode("utf-8")) > max_bytes:
         rendered = cap_summary(rendered, limit=max_bytes)
     return rendered

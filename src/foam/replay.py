@@ -50,9 +50,21 @@ from foam.guard.audit import (
     compute_hash,
     explain,
 )
-from foam.state.files import Engagement
-from foam.state.index import MAX_QUERY_LIMIT, Index
+from foam.state.files import EngagementPaths
+from foam.state.index import MAX_QUERY_LIMIT
+from foam.state.index import Index as _RealIndex
 from foam.tools.state import mask_secret
+
+Index = _RealIndex
+
+
+def _open_report_index(db_path: Path) -> Any:
+    """严格只读打开索引库(面对旧 v1–v4 库绝不写迁移/备份/chmod),同时兼容测试桩。"""
+    if Index is _RealIndex or (
+        isinstance(Index, type) and issubclass(Index, _RealIndex)
+    ):
+        return Index(db_path, read_only=True)
+    return Index(db_path)
 
 #: 时间线里命令/文本的展示截断长度。
 _CLIP = 120
@@ -318,10 +330,14 @@ def format_record(record: dict[str, Any]) -> str:
         record_id = payload.get("record_id") or "?"
         old_s = payload.get("old_status") or "unknown"
         new_s = payload.get("new_status") or "verified"
-        operator = payload.get("operator") or "operator"
+        source = str(payload.get("source") or "operator")
+        operator = payload.get("operator") or source
         note = str(payload.get("note") or "").strip()
         suffix = f" · {note}" if note else ""
-        return head + f"操作员核验:{record_id} {old_s}→{new_s} by {operator}{suffix}"
+        label = (
+            "PoC复验器核验" if source == "harness_poc_verifier" else "操作员核验"
+        )
+        return head + f"{label}:{record_id} {old_s}→{new_s} by {operator}{suffix}"
     if kind == KIND_CALLBACK_PORTS_AUTHORIZED:
         action = str(payload.get("action") or "authorized")
         action_label = {
@@ -615,25 +631,27 @@ def build_report(
     ——凭证节标题/标识切换为分享口径,secret 经 mask_secret 全掩;其余
     章节逐字节不变。
 
-    读侧语义:报告不写 engagement 内容文件;打开 v2 旧库时经 Index 触发
-    schema v3 迁移(含 pre-v3 备份落盘)属迁移机制的既定延续(R08.md §8)。
+    读侧语义(R34-A 强化):全程只读打开 engagement 目录与 ``mode=ro`` 索引库,
+    面对旧 v1–v4 库绝不触发写迁移、备份落盘或 chmod。
     """
     root = Path(root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"engagement 目录不存在:{root}")
     generated_at = generated_at or datetime.now(UTC).isoformat(timespec="seconds")
-    engagement = Engagement.open(root)
+    paths = EngagementPaths(root)
     meta: dict[str, Any] = {}
-    if engagement.paths.metadata.is_file():
+    if paths.metadata.is_file():
         try:
-            meta = engagement.metadata()
-        except json.JSONDecodeError:
+            meta = json.loads(paths.metadata.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
             meta = {}
 
     records: list[dict[str, Any]] = []
     audit_problems: list[str] = []
-    if engagement.paths.audit_jsonl.is_file():
-        audit_problems = chain_errors(engagement.paths.audit_jsonl)
+    if paths.audit_jsonl.is_file():
+        audit_problems = chain_errors(paths.audit_jsonl)
         if not audit_problems:
-            records = read_records(engagement.paths.audit_jsonl)
+            records = read_records(paths.audit_jsonl)
     stats = audit_stats(records)
 
     lines: list[str] = [
@@ -643,7 +661,7 @@ def build_report(
         f"- engagement 目录:{root}",
         f"- 状态:{meta.get('status', '(无 engagement.json)')}",
     ]
-    if not engagement.paths.audit_jsonl.is_file():
+    if not paths.audit_jsonl.is_file():
         lines.append("- 审计链:**缺失**(audit.jsonl 不存在)")
     elif audit_problems:
         first = audit_problems[0]
@@ -714,9 +732,9 @@ def build_report(
     # ---- 索引库各节(缺库降级) ----
     index_rows: dict[str, list[dict[str, Any]]] = {}
     index_totals: dict[str, int] = {}
-    index_missing = not engagement.paths.index_db.is_file()
+    index_missing = not paths.index_db.is_file()
     if not index_missing:
-        with Index(engagement.paths.index_db) as index:
+        with _open_report_index(paths.index_db) as index:
             # R04-AC04:全部六表在同一读快照内分页遍历——正文与统计同源,
             # 快照期间并发写者被 SQLITE_BUSY 明确拒绝(见 Index.snapshot)。
             with index.snapshot():

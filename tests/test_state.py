@@ -1181,12 +1181,13 @@ def test_schema_v2_job_events_table_created(tmp_path):
     R08 注记:版本钉随 SCHEMA_VERSION 演进(v2→v3 证据模型补列),
     本例语义不变——新库一次成型、job_events 列面冻结。
     R09 注记:版本钉 v3→v4(loot.sha256 登记时快照),语义仍不变。
+    R34 注记:版本钉 v4→v5(看板/附件/内网拓扑/vulns 扩展),语义仍不变。
     """
     from foam.state.index import SCHEMA_VERSION
 
     with Index(tmp_path / "index.sqlite") as index:
-        assert SCHEMA_VERSION == 4
-        assert _meta_version(index._conn) == "4"
+        assert SCHEMA_VERSION == 5
+        assert _meta_version(index._conn) == "5"
         # job_events 已建表(列面冻结:event_id 主键 + audit_seq 可空)
         cols = {
             row[1] for row in index._conn.execute("PRAGMA table_info(job_events)")
@@ -1218,7 +1219,7 @@ def test_schema_v1_db_upgraded_on_open(tmp_path):
     conn.close()
 
     with Index(db) as index:
-        assert _meta_version(index._conn) == "4"  # 版本已升(R09:v1 直升 v4)
+        assert _meta_version(index._conn) == "5"  # 版本已升(R34:v1 直升 v5)
         index._conn.execute("SELECT COUNT(*) FROM job_events").fetchone()  # 表已建
         rows = index.query("hosts")["rows"]  # 旧数据原样可读
         assert [r["ip"] for r in rows] == ["192.0.2.10"]
@@ -1251,7 +1252,7 @@ def test_v1_program_reads_v2_db_unaffected(tmp_path):
         "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')"
     )
     conn.commit()
-    assert _meta_version(conn) == "4"  # 不回退新版本号(R09:v4 同理)
+    assert _meta_version(conn) == "5"  # 不回退新版本号(R34:v5 同理)
     rows = conn.execute("SELECT ip, hostname FROM hosts").fetchall()
     assert [(r["ip"], r["hostname"]) for r in rows] == [("192.0.2.10", "new-host")]
     conn.execute(
@@ -1487,12 +1488,13 @@ def test_schema_v3_fresh_db(tmp_path):
     meta=当前版本,无迁移备份。
 
     R09 注记:版本钉 v3→v4(loot.sha256),本例语义不变——一次成型。
+    R34 注记:版本钉 v4→v5,语义仍不变——一次成型且无迁移备份。
     """
     from foam.state.index import SCHEMA_VERSION
 
     with Index(tmp_path / "index.sqlite") as index:
-        assert SCHEMA_VERSION == 4
-        assert _meta_version(index._conn) == "4"
+        assert SCHEMA_VERSION == 5
+        assert _meta_version(index._conn) == "5"
         vuln_cols = {
             row[1] for row in index._conn.execute("PRAGMA table_info(vulns)")
         }
@@ -1528,7 +1530,7 @@ def test_schema_v2_db_upgraded_on_open(tmp_path):
     _make_v2_db(db)
 
     with Index(db) as index:
-        assert _meta_version(index._conn) == "4"  # 版本已升(R09:v2 直升 v4)
+        assert _meta_version(index._conn) == "5"  # 版本已升(R34:v2 直升 v5)
         row = index.query("vulns")["rows"][0]  # 旧事实原样可读
         assert row["title"] == "旧库匿名 FTP 可写"
         assert row["evidence_path"] == "outputs/legacy.log"
@@ -1613,7 +1615,7 @@ def test_schema_v3_migration_failure_rolls_back_and_recovers(tmp_path, monkeypat
 
     monkeypatch.undo()  # 故障排除:重开自动重试
     with Index(db) as index:
-        assert _meta_version(index._conn) == "4"  # R09:v2 直升 v4
+        assert _meta_version(index._conn) == "5"  # R34:v2 直升 v5
         row = index.query("vulns")["rows"][0]
         assert row["title"] == "旧库匿名 FTP 可写"
         assert row["verification_status"] == "unknown"
@@ -1642,7 +1644,7 @@ def test_v2_program_writes_v3_db_unaffected(tmp_path):
         "'outputs/old.log', 'low', '2026-10-01T00:00:00+00:00')"
     )
     conn.commit()
-    assert _meta_version(conn) == "4"  # 不回退新版本号(R09:v4 同理)
+    assert _meta_version(conn) == "5"  # 不回退新版本号(R34:v5 同理)
     row = conn.execute("SELECT * FROM vulns").fetchone()
     assert row["verification_status"] == "unknown"  # 旧程序记录:无从判断
     assert row["source"] is None and row["evidence_refs"] is None
@@ -1987,7 +1989,7 @@ def test_pre_v3_backup_truncated_aborts_migration(tmp_path):
 
     backup.unlink()  # 清掉坏备份:重开自动重建并迁移成功
     with Index(db) as index:
-        assert _meta_version(index._conn) == "4"  # R09:v2 直升 v4
+        assert _meta_version(index._conn) == "5"  # R34:v2 直升 v5
         assert index.query("vulns")["rows"][0]["title"] == "旧库匿名 FTP 可写"
 
 
@@ -2001,7 +2003,7 @@ def test_pre_v3_backup_repinned_and_revalidated(tmp_path):
     os.chmod(backup, 0o644)
     bak_bytes = backup.read_bytes()
     with Index(db) as index:
-        assert _meta_version(index._conn) == "4"  # R09:v2 直升 v4
+        assert _meta_version(index._conn) == "5"  # R34:v2 直升 v5
     assert stat.S_IMODE(backup.stat().st_mode) == 0o600  # 早退路径补钉
     assert backup.read_bytes() == bak_bytes  # 不覆盖既有备份
 
@@ -2242,12 +2244,15 @@ def _make_v3_db(db_path: Path) -> None:
 
 
 def test_schema_v4_fresh_db(tmp_path):
-    """新库直接建 schema v4:loot 增 sha256 列,meta=4,无迁移备份。"""
+    """新库直接建最新 schema:loot 增 sha256 列,meta=当前版本,无迁移备份。
+
+    R34 注记:版本钉 v4→v5,新库一次成型无历史迁移备份。
+    """
     from foam.state.index import SCHEMA_VERSION
 
     with Index(tmp_path / "index.sqlite") as index:
-        assert SCHEMA_VERSION == 4
-        assert _meta_version(index._conn) == "4"
+        assert SCHEMA_VERSION == 5
+        assert _meta_version(index._conn) == "5"
         loot_cols = {
             row[1] for row in index._conn.execute("PRAGMA table_info(loot)")
         }
@@ -2265,7 +2270,7 @@ def test_schema_v3_db_upgraded_on_open(tmp_path):
     _make_v3_db(db)
 
     with Index(db) as index:
-        assert _meta_version(index._conn) == "4"  # 版本已升
+        assert _meta_version(index._conn) == "5"  # 版本已升(R34:v3 直升 v5)
         row = index.query("loot")["rows"][0]  # 旧行原样可读,hash 为 NULL
         assert row["path"] == "loot/legacy-dump.txt"
         assert row["sha256"] is None
@@ -2324,7 +2329,7 @@ def test_schema_v4_migration_failure_rolls_back_and_recovers(tmp_path, monkeypat
 
     monkeypatch.undo()  # 故障排除:重开自动重试
     with Index(db) as index:
-        assert _meta_version(index._conn) == "4"
+        assert _meta_version(index._conn) == "5"
         row = index.query("loot")["rows"][0]
         assert row["path"] == "loot/legacy-dump.txt"
         assert row["sha256"] is None
@@ -2349,7 +2354,7 @@ def test_v3_program_writes_v4_db_unaffected(tmp_path):
         "'2026-10-01T00:00:00+00:00')"
     )
     conn.commit()
-    assert _meta_version(conn) == "4"  # 不回退新版本号
+    assert _meta_version(conn) == "5"  # 不回退新版本号
     row = conn.execute("SELECT * FROM loot WHERE path = 'loot/old.bin'").fetchone()
     assert row["sha256"] is None  # 旧程序登记:无快照
     conn.close()

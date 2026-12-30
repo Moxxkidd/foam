@@ -91,10 +91,13 @@ class FindingSummary:
     severity: str = "unknown"
     confidence: str = "unknown"
     verification_status: str = "unknown"
+    verified_source: str = ""
     source: str = "unknown"
     observed_at: str = ""
     evidence_refs: tuple[str, ...] = ()
     reproduction: str = ""
+    remediation: str = ""
+    poc_spec_json: str = ""
     masked_secret: str = ""
     username: str = ""
     sensitive: bool = True
@@ -168,7 +171,18 @@ class FindingDetail:
 
 
 def _ro_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    if table not in {"hosts", "ports", "creds", "vulns", "loot", "notes"}:
+    if table not in {
+        "hosts",
+        "ports",
+        "creds",
+        "vulns",
+        "loot",
+        "notes",
+        "task_board",
+        "evidence_attachments",
+        "intranet_entities",
+        "entity_relations",
+    }:
         return set()
     try:
         return {
@@ -252,9 +266,15 @@ def _build_where_clause(
             clauses.append("1 = 0")
 
     severity = flt.severity.strip().lower()
-    if severity and severity != "unknown":
-        # schema 目前无 severity 列,统一标为 unknown,绝不臆造。
-        clauses.append("1 = 0")
+    if severity:
+        if category == "vulns" and "severity" in cols:
+            clauses.append(
+                "LOWER(COALESCE(NULLIF(TRIM(t.severity), ''), 'unknown')) = ?"
+            )
+            params.append(severity)
+        elif severity != "unknown":
+            # 旧 v1–v4 库或非 vulns 类别无 severity 列,统一标为 unknown,绝不臆造。
+            clauses.append("1 = 0")
 
     vstatus = flt.verification_status.strip().lower()
     if vstatus:
@@ -364,6 +384,12 @@ def _select_and_order(category: str, cols: set[str]) -> tuple[str, str, str]:
             ),
             "t.observed_at" if "observed_at" in cols else "t.first_seen AS observed_at",
             "t.reproduction" if "reproduction" in cols else "NULL AS reproduction",
+            "t.severity" if "severity" in cols else "'unknown' AS severity",
+            "t.remediation" if "remediation" in cols else "NULL AS remediation",
+            "t.poc_spec_json" if "poc_spec_json" in cols else "NULL AS poc_spec_json",
+            "t.verified_source"
+            if "verified_source" in cols
+            else "NULL AS verified_source",
         ]
         return (
             ", ".join(parts),
@@ -414,6 +440,10 @@ def _row_to_summary(category: str, row: sqlite3.Row) -> FindingSummary:
     if category == "vulns":
         refs = _decode_refs(data.get("evidence_refs"), data.get("evidence_path"))
         vstatus = str(data.get("verification_status") or "unknown").lower()
+        verified_source = str(data.get("verified_source") or "").strip()
+        severity = str(data.get("severity") or "").strip().lower() or "unknown"
+        remediation = str(data.get("remediation") or "")
+        poc_spec_json = str(data.get("poc_spec_json") or "")
         source = str(data.get("source") or "").strip() or "unknown"
         confidence = str(data.get("confidence") or "").strip() or "unknown"
         host = str(data.get("host_ip") or "")
@@ -423,14 +453,17 @@ def _row_to_summary(category: str, row: sqlite3.Row) -> FindingSummary:
             "host": host,
             "kind": data.get("kind"),
             "title": data.get("title"),
-            "severity": "unknown",
+            "severity": severity,
             "confidence": confidence,
             "verification_status": vstatus,
+            "verified_source": verified_source or None,
             "source": source,
             "observed_at": data.get("observed_at") or data.get("first_seen") or "",
             "evidence_path": data.get("evidence_path") or (refs[0] if refs else None),
             "evidence_refs": list(refs),
             "reproduction": data.get("reproduction") or "",
+            "remediation": remediation,
+            "poc_spec_json": poc_spec_json or None,
         }
         return FindingSummary(
             record_id=f"vuln:{db_id}",
@@ -439,13 +472,16 @@ def _row_to_summary(category: str, row: sqlite3.Row) -> FindingSummary:
             host=host,
             title=str(data.get("title") or ""),
             kind=str(data.get("kind") or ""),
-            severity="unknown",
+            severity=severity,
             confidence=confidence,
             verification_status=vstatus,
+            verified_source=verified_source,
             source=source,
             observed_at=str(data.get("observed_at") or data.get("first_seen") or ""),
             evidence_refs=refs,
             reproduction=str(data.get("reproduction") or ""),
+            remediation=remediation,
+            poc_spec_json=poc_spec_json,
             raw=raw,
         )
 
@@ -756,6 +792,16 @@ def load_audit_context_ro(
             if loot_cols and "sha256" in loot_cols:
                 for row in conn.execute(
                     "SELECT path, sha256 FROM loot WHERE sha256 IS NOT NULL"
+                ).fetchall():
+                    rel = _norm_rel(eng_root, row["path"])
+                    sha = str(row["sha256"] or "").strip()
+                    if rel and sha:
+                        expected_hashes[rel] = sha
+            att_cols = _ro_table_columns(conn, "evidence_attachments")
+            if att_cols and {"path", "sha256"} <= att_cols:
+                for row in conn.execute(
+                    "SELECT path, sha256 FROM evidence_attachments "
+                    "WHERE sha256 IS NOT NULL"
                 ).fetchall():
                     rel = _norm_rel(eng_root, row["path"])
                     sha = str(row["sha256"] or "").strip()

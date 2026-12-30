@@ -26,16 +26,21 @@ tools/state.py 的 LLM 工具都走这层统一的 upsert/查询接口。
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import mimetypes
 import os
 import shutil
 import sqlite3
-from collections.abc import Iterator
+import stat
+import uuid
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from foam.tools.bash import JobExitEvent
@@ -48,11 +53,15 @@ logger = logging.getLogger(__name__)
 #: 缺列后 ALTER 补齐(迁移前备份 index.sqlite.pre-v3.bak,失败回滚可重试)。
 #: v4(R09):loot 增 sha256 登记时快照列(可空,旧行 NULL=unknown)——
 #: 经 _MIGRATION_V4_COLUMNS 同机制迁移(备份 index.sqlite.pre-v4.bak)。
+#: v5(R34):新增 task_board / evidence_attachments / intranet_entities /
+#: entity_relations 四表,并在 vulns 增 severity / remediation /
+#: poc_spec_json / verified_source 四列(迁移前备份 index.sqlite.pre-v5.bak,
+#: 建表与补列在同一显式事务内提交或整事务回滚)。
 #: meta 版本号只升不降;旧程序显式列名 INSERT 对新库不受影响(新列可空
 #: 或有常量默认)。
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
-_DDL = """
+_DDL_PRE_V5 = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -140,6 +149,138 @@ CREATE TABLE IF NOT EXISTS job_events (
 );
 """
 
+#: R34(schema v5):新增表逐条 DDL 语句,确保 v4→v5 迁移在单一显式事务内与
+#: vulns ALTER ADD COLUMN 原子提交或整体回滚(不经 executescript 提前提交)。
+_V5_TABLE_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS task_board (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        asset_ref TEXT,
+        priority INTEGER NOT NULL DEFAULT 50,
+        status TEXT NOT NULL DEFAULT 'todo'
+            CHECK (status IN ('todo', 'in_progress', 'blocked', 'done', 'failed')),
+        owner_agent_id TEXT,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        finding_refs_json TEXT NOT NULL DEFAULT '[]',
+        evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+        note TEXT,
+        created_by TEXT NOT NULL DEFAULT 'main',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_task_board_status_prio "
+        "ON task_board(status, priority, created_at)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_task_board_owner "
+        "ON task_board(owner_agent_id)"
+    ),
+    """
+    CREATE TABLE IF NOT EXISTS evidence_attachments (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL
+            CHECK (kind IN (
+                'screenshot_headless',
+                'screenshot_gui',
+                'http_exchange',
+                'poc_replay',
+                'artifact'
+            )),
+        path TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        finding_kind TEXT,
+        finding_id INTEGER,
+        agent_id TEXT NOT NULL DEFAULT 'main',
+        captured_at TEXT NOT NULL,
+        redacted INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_evidence_attachments_path "
+        "ON evidence_attachments(path)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_evidence_attachments_finding "
+        "ON evidence_attachments(finding_kind, finding_id)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_evidence_attachments_kind "
+        "ON evidence_attachments(kind)"
+    ),
+    """
+    CREATE TABLE IF NOT EXISTS intranet_entities (
+        id INTEGER PRIMARY KEY,
+        entity_kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        host_ip TEXT NOT NULL DEFAULT '',
+        domain TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        source TEXT,
+        first_seen TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        UNIQUE (entity_kind, name, host_ip, domain)
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_intranet_entities_kind "
+        "ON intranet_entities(entity_kind)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_intranet_entities_host "
+        "ON intranet_entities(host_ip)"
+    ),
+    """
+    CREATE TABLE IF NOT EXISTS entity_relations (
+        id INTEGER PRIMARY KEY,
+        source_entity_id INTEGER NOT NULL
+            REFERENCES intranet_entities(id) ON DELETE CASCADE,
+        target_entity_id INTEGER NOT NULL
+            REFERENCES intranet_entities(id) ON DELETE CASCADE,
+        relation_type TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        source TEXT,
+        first_seen TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        UNIQUE (source_entity_id, target_entity_id, relation_type)
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_entity_relations_src "
+        "ON entity_relations(source_entity_id)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_entity_relations_dst "
+        "ON entity_relations(target_entity_id)"
+    ),
+)
+
+_V5_TABLES: tuple[str, ...] = (
+    "task_board",
+    "evidence_attachments",
+    "intranet_entities",
+    "entity_relations",
+)
+
+_DDL = (
+    _DDL_PRE_V5.replace(
+        "    reproduction TEXT,\n    UNIQUE (host_id, kind, title)",
+        "    reproduction TEXT,\n"
+        "    severity TEXT NOT NULL DEFAULT 'unknown',\n"
+        "    remediation TEXT,\n"
+        "    poc_spec_json TEXT,\n"
+        "    verified_source TEXT,\n"
+        "    UNIQUE (host_id, kind, title)",
+        1,
+    )
+    + "\n"
+    + ";\n".join(stmt.strip() for stmt in _V5_TABLE_STATEMENTS)
+    + ";\n"
+)
+
 #: R08(schema v3):vulns/creds 证据模型补列。SQLite 限制:ALTER 新增
 #: NOT NULL 列必须有常量默认——旧行由此迁移为 'unknown'(旧记录无从
 #: 判断,不臆造,决策 2)。新库走 _DDL 一次成型,探测不到缺列不触发迁移。
@@ -170,21 +311,130 @@ _MIGRATION_V4_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
 #: v4 迁移前的一次性备份文件名后缀(同 v3 语义:存在不覆盖)。
 PRE_V4_BACKUP_SUFFIX = ".pre-v4.bak"
 
+#: R34(schema v5):vulns 增严重度/修复建议/PoC 复验描述/权威核验来源四列。
+_MIGRATION_V5_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "vulns": (
+        ("severity", "TEXT NOT NULL DEFAULT 'unknown'"),
+        ("remediation", "TEXT"),
+        ("poc_spec_json", "TEXT"),
+        ("verified_source", "TEXT"),
+    ),
+}
+
+#: v5 迁移前的一次性备份文件名后缀(存在不覆盖,保留纯净 v4 状态)。
+PRE_V5_BACKUP_SUFFIX = ".pre-v5.bak"
+
 #: R08 决策 2:验证状态枚举冻结。unknown=旧记录无从判断(迁移默认);
 #: unverified=已登记未独立验证(解析器/手工登记默认);verified 保留给
 #: 独立验证流程——登记路径(add_vuln/add_cred/state_add_*/apply_facts)
-#: 一律拒绝 verified,模型自述不升级;当前无生产置位入口。
+#: 一律拒绝 verified,模型自述不升级;仅经 verify_finding 的受控授权来源
+#: (operator / harness_poc_verifier)允许升级。
 VERIFICATION_STATES = frozenset({"unknown", "unverified", "verified"})
+
+#: R34:vulns 严重度枚举冻结(缺失与旧库默认 unknown,绝不臆造)。
+VULN_SEVERITIES = frozenset({"critical", "high", "medium", "low", "info", "unknown"})
+
+#: R34:硬反自证门允许将发现升级为 verified 的唯二授权来源。
+VERIFIED_SOURCES = frozenset({"operator", "harness_poc_verifier"})
+
+#: R34:task_board 共同任务看板状态与合法状态机迁移表(普通代理遵循;
+#: operator_override=True 允许操作员跨状态直接调整)。
+TASK_BOARD_STATUSES = frozenset({"todo", "in_progress", "blocked", "done", "failed"})
+TASK_BOARD_TRANSITIONS: dict[str, frozenset[str]] = {
+    "todo": frozenset({"in_progress", "blocked"}),
+    "in_progress": frozenset({"done", "failed", "blocked", "todo"}),
+    "blocked": frozenset({"todo", "in_progress", "failed"}),
+    "failed": frozenset({"todo"}),
+    "done": frozenset(),
+}
+DEFAULT_TASK_PRIORITY = 50  # 数值越小优先级越高(0=P0, 10=P1, 50=常规, 100=低)
+
+#: R34:evidence_attachments 统一附件类别(涵盖 v0.5.0 无头截图/HTTP/PoC
+#: 及 v0.6.0 GUI 截图槽位)。
+EVIDENCE_ATTACHMENT_KINDS = frozenset(
+    {
+        "screenshot_headless",
+        "screenshot_gui",
+        "http_exchange",
+        "poc_replay",
+        "artifact",
+    }
+)
+
+#: R34:推荐内网实体类别与关系类型(非硬锁,便于按场景演进)。
+INTRANET_ENTITY_KINDS = frozenset(
+    {
+        "host",
+        "smb_share",
+        "domain",
+        "ou",
+        "spn",
+        "ad_object",
+        "user",
+        "group",
+        "cred_scope",
+        "pivot",
+        "service",
+        "subnet",
+    }
+)
+ENTITY_RELATION_TYPES = frozenset(
+    {
+        "has_share",
+        "member_of",
+        "valid_on",
+        "can_access",
+        "pivot_to",
+        "delegates_to",
+        "trusts",
+        "hosts_service",
+    }
+)
 
 #: query() 通用接口允许的 kind 及各自可过滤字段(白名单)。
 QUERY_KINDS: dict[str, dict[str, Any]] = {
     "hosts": {"filters": {"ip", "hostname"}},
     "ports": {"filters": {"port", "proto", "service", "host_ip"}},
     "creds": {"filters": {"host_ip", "username", "source"}},
-    "vulns": {"filters": {"host_ip", "kind", "confidence"}},
+    "vulns": {
+        "filters": {
+            "host_ip",
+            "kind",
+            "confidence",
+            "severity",
+            "verification_status",
+            "verified_source",
+        }
+    },
     "loot": {"filters": {"kind"}},
     "notes": {"filters": set()},
+    "task_board": {
+        "filters": {
+            "status",
+            "owner_agent_id",
+            "asset_ref",
+            "priority",
+            "created_by",
+        }
+    },
+    "evidence_attachments": {
+        "filters": {
+            "kind",
+            "finding_kind",
+            "finding_id",
+            "agent_id",
+            "redacted",
+        }
+    },
+    "intranet_entities": {
+        "filters": {"entity_kind", "host_ip", "domain", "name"}
+    },
+    "entity_relations": {
+        "filters": {"source_entity_id", "target_entity_id", "relation_type"}
+    },
 }
+
+_UNSET: Any = object()
 
 DEFAULT_QUERY_LIMIT = 50
 MAX_QUERY_LIMIT = 500
@@ -255,23 +505,138 @@ def _merge_verification_status(existing: str | None, new: str | None) -> str | N
     return new if new is not None else existing
 
 
-class Index:
-    """一个 engagement 一个实例:持有 index.sqlite 连接。"""
+def _normalize_severity(value: str | None) -> str | None:
+    """规范化漏洞严重度:None 保留;非空须属于 VULN_SEVERITIES。"""
+    if value is None:
+        return None
+    norm = str(value).strip().lower()
+    if norm not in VULN_SEVERITIES:
+        raise ValueError(
+            f"无效 severity={value!r};可选:{sorted(VULN_SEVERITIES)}"
+        )
+    return norm
 
-    def __init__(self, db_path: str | Path, *, timeout: float = 5.0):
+
+def _merge_severity(existing: str | None, new: str | None) -> str:
+    """冲突合并:显式非 unknown 覆盖;None 保留既有;不以 unknown 降级既有明确严重度。"""
+    current = (existing or "unknown").strip().lower() or "unknown"
+    if new is None:
+        return current
+    if new == "unknown" and current != "unknown":
+        return current
+    return new
+
+
+def _normalize_poc_spec_json(poc_spec_json: str | dict[str, Any] | None) -> str | None:
+    """规范化确定性 PoC 复验描述 JSON(可空;非法 JSON 拒绝)。"""
+    if poc_spec_json is None:
+        return None
+    if isinstance(poc_spec_json, str):
+        text = poc_spec_json.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"poc_spec_json 不是合法 JSON:{exc}") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("poc_spec_json 顶层须为 JSON 对象")
+        return json.dumps(parsed, ensure_ascii=False, sort_keys=True)
+    if isinstance(poc_spec_json, dict):
+        return json.dumps(poc_spec_json, ensure_ascii=False, sort_keys=True)
+    raise ValueError("poc_spec_json 须为 JSON 字符串或 dict 对象")
+
+
+def _normalize_str_list(values: Sequence[str] | None, *, field_name: str) -> list[str]:
+    """规范化字符串列表(去空白、保序去重,拒绝空元素)。"""
+    if not values:
+        return []
+    if isinstance(values, (str, bytes)):
+        raise ValueError(f"{field_name} 须为字符串列表")
+    out: list[str] = []
+    for item in values:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{field_name} 元素须为非空字符串")
+        cleaned = item.strip()
+        if cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def _decode_json_str_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(x) for x in parsed if isinstance(x, str) and x]
+
+
+def _decode_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def _check_verified_source(source: str | None) -> str:
+    """硬反自证门:仅允许 operator 或 harness_poc_verifier 将发现置为 verified。"""
+    norm = str(source or "").strip()
+    if norm not in VERIFIED_SOURCES:
+        raise ValueError(
+            f"非法核验来源 source={source!r};仅允许:{sorted(VERIFIED_SOURCES)}"
+        )
+    return norm
+
+
+class Index:
+    """一个 engagement 一个实例:持有 index.sqlite 连接。
+
+    ``read_only=True`` 使用 SQLite ``mode=ro`` URI 只读连接:严禁创建目录、
+    执行 DDL、触发迁移、写入备份或 ``chmod``;供 ``build_report`` 等只读
+    查询面面对旧 v1–v4 库保持严格零写入。
+    """
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        timeout: float = 5.0,
+        read_only: bool = False,
+    ):
         self.db_path = Path(db_path)
+        self._read_only = bool(read_only)
+        self._tx_depth = 0  # R06:显式事务深度;>0 时 upsert 不各自 commit
+        if self._read_only:
+            self._conn = sqlite3.connect(
+                f"file:{quote(str(self.db_path))}?mode=ro",
+                uri=True,
+                timeout=timeout,
+            )
+            self._conn.row_factory = sqlite3.Row
+            return
+
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.db_path, timeout=timeout)
-        self._tx_depth = 0  # R06:显式事务深度;>0 时 upsert 不各自 commit
         try:
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA foreign_keys = ON")
-            self._conn.executescript(_DDL)
+            is_fresh = not self._table_exists("meta")
+            if is_fresh:
+                # 新库一次成型至最新 v5 schema,不产生任何历史迁移备份。
+                self._conn.executescript(_DDL)
+            else:
+                # 既有库只补齐 v1–v4 基础表(幂等),绝不把 v5 新表提前建在
+                # 备份与显式迁移事务之外,保证故障注入回滚后旧库纯净无残留。
+                self._conn.executescript(_DDL_PRE_V5)
             # R08(schema v3)/R09(schema v4):缺列探测 → 迁移前一次性备份 →
-            # 单事务逐列 ALTER(executescript 会隐式提交先行事务,不能把它包
-            # 进去;ALTER 序列本身用 _transaction 包裹)。失败回滚保留可读
-            # 旧库,下次打开自动重试(AC06)。逐版本依序迁移:探测不到缺列
-            # 的版本静默跳过(不备份不动)。
+            # 单事务逐列 ALTER。失败回滚保留可读旧库,下次打开自动重试。
             for columns_map, backup_suffix in (
                 (_MIGRATION_V3_COLUMNS, PRE_V3_BACKUP_SUFFIX),
                 (_MIGRATION_V4_COLUMNS, PRE_V4_BACKUP_SUFFIX),
@@ -281,13 +646,23 @@ class Index:
                     self._backup_pre_migration(backup_suffix)
                     with self._transaction():
                         self._apply_columns(missing)
+            # R34(schema v5):缺表或 vulns 缺列 → 迁移前一次性备份 pre-v5.bak
+            # → 单事务内同时建 4 张新表与 ALTER vulns 4 列,任一步失败整事务回滚。
+            missing_v5_cols = self._missing_columns(_MIGRATION_V5_COLUMNS)
+            missing_v5_tables = self._missing_tables(_V5_TABLES)
+            if missing_v5_cols or missing_v5_tables:
+                self._backup_pre_migration(PRE_V5_BACKUP_SUFFIX)
+                with self._transaction():
+                    for stmt in _V5_TABLE_STATEMENTS:
+                        self._conn.execute(stmt)
+                    if missing_v5_cols:
+                        self._apply_columns(missing_v5_cols)
             self._conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
                 ("schema_version", str(SCHEMA_VERSION)),
             )
-            # 版本号只升不降(R06 沿用);UPDATE 在迁移提交之后——列已补齐、
-            # 版本未升的半成品状态(如 meta commit 被拒)重开自愈:
-            # 缺列探测为空则跳过迁移,版本号在这里补升。
+            # 版本号只升不降(R06 沿用);UPDATE 在迁移提交之后——列与表已补齐、
+            # 版本未升的半成品状态(如 meta commit 被拒)重开自愈。
             self._conn.execute(
                 "UPDATE meta SET value = ? WHERE key = 'schema_version' "
                 "AND CAST(value AS INTEGER) < ?",
@@ -309,7 +684,31 @@ class Index:
             self._conn.close()
             raise
 
-    # ---------- R08/R09:schema 迁移(决策 3,v3/v4 同机制) ----------
+    # ---------- R08/R09/R34:schema 迁移(v3/v4/v5 同机制) ----------
+
+    def _table_exists(self, table: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        return row is not None
+
+    def _table_columns(self, table: str) -> set[str]:
+        if not self._table_exists(table):
+            return set()
+        return {
+            row[1]
+            for row in self._conn.execute(
+                f"PRAGMA table_info({table})"  # noqa: S608  # 表名来自模块白名单
+            )
+        }
+
+    def _missing_tables(self, tables: Sequence[str]) -> list[str]:
+        return [t for t in tables if not self._table_exists(t)]
+
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise sqlite3.OperationalError("只读 Index 禁止写操作")
 
     def _missing_columns(
         self, columns_map: dict[str, tuple[tuple[str, str], ...]]
@@ -466,6 +865,7 @@ class Index:
         """
         from foam.tools.parse import apply_facts  # 延迟导入:避免 tools↔state 环
 
+        self._require_writable()
         refs = self._job_event_refs(event)
         with self._transaction():
             cursor = self._conn.execute(
@@ -537,6 +937,7 @@ class Index:
         已存在任意状态行时不动(返回 False);登记成功返回 True。
         busy/已关闭如实上抛,由调用方记入报告。
         """
+        self._require_writable()
         with self._transaction():
             cursor = self._conn.execute(
                 """
@@ -566,6 +967,7 @@ class Index:
         回写失败(崩溃/已关)时 audit_seq 保持 NULL——恢复重放补一条
         同 event_id 的可辨识重复审计(规格 §7 允许,不谎称恰好一次)。
         """
+        self._require_writable()
         self._conn.execute(
             "UPDATE job_events SET audit_seq = ? WHERE event_id = ?",
             (audit_seq, event_id),
@@ -583,6 +985,7 @@ class Index:
 
     def upsert_host(self, ip: str, hostname: str | None = None) -> int:
         """按 ip 去重;传入新 hostname 时覆盖旧的(以最新观测为准)。返回 host_id。"""
+        self._require_writable()
         now = _utc_now_iso()
         self._conn.execute(
             """
@@ -617,6 +1020,7 @@ class Index:
         version: str | None = None,
     ) -> int:
         """按 (host, port, proto) 去重;非空新值覆盖旧的 service/product/version。"""
+        self._require_writable()
         host_id = self._host_id(host)
         self._conn.execute(
             """
@@ -656,6 +1060,7 @@ class Index:
         verified 保持);新行默认 verification_status='unverified'、
         observed_at=当前 UTC。登记路径拒绝 verified(决策 2)。
         """
+        self._require_writable()
         _check_verification_status(verification_status)
         host_id = self._host_id(host)
         refs = _normalize_refs(evidence_refs)
@@ -715,17 +1120,29 @@ class Index:
         verification_status: str | None = None,
         observed_at: str | None = None,
         reproduction: str | None = None,
+        severity: str | None = None,
+        remediation: str | None = None,
+        poc_spec_json: str | dict[str, Any] | None = None,
     ) -> tuple[int, bool]:
         """按 (host, kind, title) 去重登记;返回 ``(vuln_id, created)``。
 
         R08(决策 1/2/6):evidence_refs 为新证据模型列(JSON 数组);给了
         refs 而没给 legacy evidence_path 时回填首个 ref(报告旧渲染兼容)。
         重复登记合并:refs 并集追加不丢(单事务 read-modify-write),
-        confidence/source/observed_at/reproduction 显式新值覆盖、None
-        保留;verification_status 不可经本路径降级。登记路径拒绝
-        verified(决策 2)。
+        confidence/source/observed_at/reproduction/remediation/poc_spec_json
+        显式新值覆盖、None 保留;severity 显式非 unknown 覆盖;
+        verification_status 不可经本路径降级且 verified_source 永久只读。
+        登记路径永久拒绝 verified(硬反自证门)。
         """
+        self._require_writable()
         _check_verification_status(verification_status)
+        norm_severity = _normalize_severity(severity)
+        norm_poc = _normalize_poc_spec_json(poc_spec_json)
+        norm_remediation = (
+            remediation.strip()
+            if isinstance(remediation, str) and remediation.strip()
+            else None
+        )
         host_id = self._host_id(host)
         refs = _normalize_refs(evidence_refs)
         if refs and evidence_path is None:
@@ -741,18 +1158,21 @@ class Index:
                     INSERT INTO vulns(host_id, kind, title, evidence_path,
                                       confidence, first_seen, source,
                                       evidence_refs, verification_status,
-                                      observed_at, reproduction)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      observed_at, reproduction, severity,
+                                      remediation, poc_spec_json, verified_source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                     """,
                     (
                         host_id, kind, title, evidence_path, confidence,
                         _utc_now_iso(), source, _dump_refs(refs),
                         verification_status or "unverified",
                         observed_at or _utc_now_iso(), reproduction,
+                        norm_severity or "unknown", norm_remediation, norm_poc,
                     ),
                 )
                 return int(cursor.lastrowid), True
             merged = _merge_refs(row["evidence_refs"], refs)
+            merged_sev = _merge_severity(row["severity"], norm_severity)
             self._conn.execute(
                 """
                 UPDATE vulns SET
@@ -762,7 +1182,10 @@ class Index:
                     evidence_refs = COALESCE(?, vulns.evidence_refs),
                     verification_status = ?,
                     observed_at = COALESCE(?, vulns.observed_at),
-                    reproduction = COALESCE(?, vulns.reproduction)
+                    reproduction = COALESCE(?, vulns.reproduction),
+                    severity = ?,
+                    remediation = COALESCE(?, vulns.remediation),
+                    poc_spec_json = COALESCE(?, vulns.poc_spec_json)
                 WHERE id = ?
                 """,
                 (
@@ -770,7 +1193,8 @@ class Index:
                     _merge_verification_status(
                         row["verification_status"], verification_status
                     ),
-                    observed_at, reproduction, row["id"],
+                    observed_at, reproduction, merged_sev,
+                    norm_remediation, norm_poc, row["id"],
                 ),
             )
             return int(row["id"]), False
@@ -781,13 +1205,15 @@ class Index:
         record_id: int,
         *,
         status: str = "verified",
+        source: str = "operator",
     ) -> dict[str, Any]:
-        """受控操作员核验入口(R17):仅供持单写者锁会话的显式 /verify-finding 调用。
+        """受控权威核验入口(R17/R34):仅允许 ``operator`` 或 ``harness_poc_verifier``。
 
-        模型登记路径(add_vuln/add_cred/state_add_*)仍严格拒绝 verified;本方法仅
-        更新 ``vulns`` 或 ``creds`` 既有行的 ``verification_status``,绝不返回凭证
-        明文。
+        模型与解析器登记路径(add_vuln/add_cred/state_add_*/apply_facts)仍永久拒绝
+        verified;本方法仅更新 ``vulns`` 或 ``creds`` 既有行的 ``verification_status``
+        (及 ``vulns.verified_source``),绝不返回凭证明文。
         """
+        self._require_writable()
         kind_map = {"vuln": "vuln", "vulns": "vuln", "cred": "cred", "creds": "cred"}
         norm_kind = kind_map.get(kind.strip().lower(), "")
         if not norm_kind:
@@ -796,6 +1222,9 @@ class Index:
             raise ValueError(
                 f"无效核验状态 {status!r};可选:{sorted(VERIFICATION_STATES)}"
             )
+        verified_source: str | None = None
+        if status == "verified":
+            verified_source = _check_verified_source(source)
         table = "vulns" if norm_kind == "vuln" else "creds"
         with self._write_tx():
             if table == "vulns":
@@ -815,11 +1244,17 @@ class Index:
             if row is None:
                 raise KeyError(f"未找到 {norm_kind}:{record_id}")
             old_status = str(row["verification_status"] or "unknown")
-            # table 来自上方固定映射 ("vulns" | "creds")
-            self._conn.execute(
-                f"UPDATE {table} SET verification_status = ? WHERE id = ?",  # noqa: S608
-                (status, record_id),
-            )
+            if table == "vulns":
+                self._conn.execute(
+                    "UPDATE vulns SET verification_status = ?, "
+                    "verified_source = ? WHERE id = ?",
+                    (status, verified_source, record_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE creds SET verification_status = ? WHERE id = ?",
+                    (status, record_id),
+                )
             summary = (
                 f"{row['kind']}:{row['title']}"
                 if norm_kind == "vuln"
@@ -833,6 +1268,7 @@ class Index:
                 "summary": summary,
                 "old_status": old_status,
                 "new_status": status,
+                "verified_source": verified_source,
             }
 
     def add_loot(
@@ -852,6 +1288,7 @@ class Index:
         登记时点的事实);旧行 sha256 为 NULL(v3 前登记,无快照)时允许
         填入首个真实快照——NULL 不是快照,不算覆盖。
         """
+        self._require_writable()
         self._conn.execute(
             """
             INSERT INTO loot(path, kind, note, size_bytes, ts, sha256)
@@ -872,12 +1309,816 @@ class Index:
 
     def add_note(self, text: str, ts: str | None = None) -> int:
         """追加一条自由笔记(不去重,每次调用一行)。"""
+        self._require_writable()
         cursor = self._conn.execute(
             "INSERT INTO notes(ts, text) VALUES (?, ?)",
             (ts or _utc_now_iso(), text),
         )
         self._maybe_commit()
         return int(cursor.lastrowid)
+
+    # ---------- R34-A:共同任务看板(task_board) ----------
+
+    @staticmethod
+    def _task_card_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        data["depends_on"] = _decode_json_str_list(data.get("depends_on_json"))
+        data["finding_refs"] = _decode_json_str_list(data.get("finding_refs_json"))
+        data["evidence_refs"] = _decode_json_str_list(data.get("evidence_refs_json"))
+        return data
+
+    def _unmet_deps(self, depends_on: Sequence[str]) -> list[str]:
+        if not depends_on:
+            return []
+        placeholders = ", ".join("?" for _ in depends_on)
+        rows = self._conn.execute(
+            f"SELECT id, status FROM task_board WHERE id IN ({placeholders})",  # noqa: S608
+            tuple(depends_on),
+        ).fetchall()
+        status_by_id = {str(r["id"]): str(r["status"]) for r in rows}
+        return [dep for dep in depends_on if status_by_id.get(dep) != "done"]
+
+    def _has_dependency_cycle(self, task_id: str, new_deps: Sequence[str]) -> bool:
+        if task_id in new_deps:
+            return True
+        if not new_deps:
+            return False
+        graph: dict[str, list[str]] = {}
+        for row in self._conn.execute(
+            "SELECT id, depends_on_json FROM task_board"
+        ).fetchall():
+            graph[str(row["id"])] = _decode_json_str_list(row["depends_on_json"])
+        graph[task_id] = list(new_deps)
+        visited: set[str] = set()
+        stack = list(new_deps)
+        while stack:
+            node = stack.pop()
+            if node == task_id:
+                return True
+            if node in visited:
+                continue
+            visited.add(node)
+            stack.extend(graph.get(node, ()))
+        return False
+
+    def create_task_card(
+        self,
+        title: str,
+        *,
+        task_id: str | None = None,
+        asset_ref: str | None = None,
+        priority: int = DEFAULT_TASK_PRIORITY,
+        status: str = "todo",
+        owner_agent_id: str | None = None,
+        depends_on: Sequence[str] | None = None,
+        finding_refs: Sequence[str] | None = None,
+        evidence_refs: Sequence[str] | None = None,
+        note: str | None = None,
+        created_by: str = "main",
+    ) -> dict[str, Any]:
+        """创建一条共同看板任务卡(默认 status='todo', priority=50 越小越优先)。"""
+        self._require_writable()
+        clean_title = str(title or "").strip()
+        if not clean_title:
+            raise ValueError("任务卡 title 不能为空")
+        clean_id = (
+            str(task_id).strip()
+            if task_id is not None
+            else f"task-{uuid.uuid4().hex[:12]}"
+        )
+        if not clean_id:
+            raise ValueError("任务卡 task_id 不能为空")
+        clean_status = str(status or "todo").strip().lower()
+        if clean_status not in TASK_BOARD_STATUSES:
+            raise ValueError(
+                f"无效任务状态 {status!r};可选:{sorted(TASK_BOARD_STATUSES)}"
+            )
+        clean_creator = str(created_by or "main").strip()
+        if not clean_creator:
+            raise ValueError("created_by 不能为空")
+        clean_priority = int(priority)
+        clean_asset = (
+            str(asset_ref).strip()
+            if isinstance(asset_ref, str) and asset_ref.strip()
+            else None
+        )
+        clean_owner = (
+            str(owner_agent_id).strip()
+            if isinstance(owner_agent_id, str) and owner_agent_id.strip()
+            else None
+        )
+        clean_note = (
+            str(note).strip() if isinstance(note, str) and note.strip() else None
+        )
+        deps = _normalize_str_list(depends_on, field_name="depends_on")
+        f_refs = _normalize_str_list(finding_refs, field_name="finding_refs")
+        e_refs = _normalize_str_list(evidence_refs, field_name="evidence_refs")
+        now = _utc_now_iso()
+        with self._write_tx():
+            if self._has_dependency_cycle(clean_id, deps):
+                raise ValueError(f"任务卡 {clean_id} 存在自依赖或循环依赖环")
+            if clean_status == "in_progress":
+                unmet = self._unmet_deps(deps)
+                if unmet:
+                    raise ValueError(
+                        f"任务卡 {clean_id} 存在未完成依赖:{unmet}"
+                    )
+            self._conn.execute(
+                """
+                INSERT INTO task_board(
+                    id, title, asset_ref, priority, status, owner_agent_id,
+                    depends_on_json, finding_refs_json, evidence_refs_json,
+                    note, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_id,
+                    clean_title,
+                    clean_asset,
+                    clean_priority,
+                    clean_status,
+                    clean_owner,
+                    json.dumps(deps, ensure_ascii=False),
+                    json.dumps(f_refs, ensure_ascii=False),
+                    json.dumps(e_refs, ensure_ascii=False),
+                    clean_note,
+                    clean_creator,
+                    now,
+                    now,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM task_board WHERE id = ?", (clean_id,)
+            ).fetchone()
+            return self._task_card_row_to_dict(row)
+
+    def get_task_card(self, task_id: str) -> dict[str, Any] | None:
+        """按 id 读取单张任务卡(旧库无 task_board 表时只读降级返回 None)。"""
+        if self._read_only and not self._table_exists("task_board"):
+            return None
+        row = self._conn.execute(
+            "SELECT * FROM task_board WHERE id = ?", (task_id,)
+        ).fetchone()
+        return self._task_card_row_to_dict(row) if row is not None else None
+
+    def unmet_task_dependencies(self, task_id: str) -> list[str]:
+        """返回任务卡尚未进入 done 状态的依赖 ID 列表。"""
+        card = self.get_task_card(task_id)
+        if card is None:
+            raise KeyError(f"未找到任务卡:{task_id}")
+        return self._unmet_deps(card["depends_on"])
+
+    def list_task_cards(
+        self,
+        *,
+        status: str | None = None,
+        owner_agent_id: str | None = None,
+        asset_ref: str | None = None,
+        ready_only: bool = False,
+        limit: int = DEFAULT_QUERY_LIMIT,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """按 priority ASC, created_at ASC 列出任务卡;ready_only=True 仅返就绪 todo。"""
+        if self._read_only and not self._table_exists("task_board"):
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        effective_status = "todo" if ready_only else status
+        if effective_status is not None:
+            clauses.append("status = ?")
+            params.append(effective_status)
+        if owner_agent_id is not None:
+            clauses.append("owner_agent_id = ?")
+            params.append(owner_agent_id)
+        if asset_ref is not None:
+            clauses.append("asset_ref = ?")
+            params.append(asset_ref)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        lim = max(1, min(int(limit), MAX_QUERY_LIMIT))
+        off = max(0, int(offset))
+        if not ready_only:
+            rows = self._conn.execute(
+                f"SELECT * FROM task_board {where} "  # noqa: S608
+                "ORDER BY priority ASC, created_at ASC, id ASC LIMIT ? OFFSET ?",
+                (*params, lim, off),
+            ).fetchall()
+            return [self._task_card_row_to_dict(r) for r in rows]
+
+        rows = self._conn.execute(
+            f"SELECT * FROM task_board {where} "  # noqa: S608
+            "ORDER BY priority ASC, created_at ASC, id ASC",
+            params,
+        ).fetchall()
+        ready: list[dict[str, Any]] = []
+        for row in rows:
+            card = self._task_card_row_to_dict(row)
+            if not self._unmet_deps(card["depends_on"]):
+                ready.append(card)
+        return ready[off : off + lim]
+
+    def claim_task_card(
+        self,
+        agent_id: str,
+        *,
+        task_id: str | None = None,
+        asset_ref: str | None = None,
+    ) -> dict[str, Any] | None:
+        """并发原子认领:BEGIN IMMEDIATE + 条件 UPDATE 保同一 todo 仅唯一胜出。
+
+        - 指定 ``task_id`` 时尝试认领该卡;若非 todo 或存在未完成依赖返回 None。
+        - 未指定 ``task_id`` 时按 ``priority ASC, created_at ASC`` 挑选首张依赖全部
+          done 的 todo 卡(可按 asset_ref 过滤)并原子认领。
+        """
+        self._require_writable()
+        clean_agent = str(agent_id or "").strip()
+        if not clean_agent:
+            raise ValueError("认领任务卡必须提供非空 agent_id")
+        now = _utc_now_iso()
+        with self._write_tx():
+            if task_id is not None:
+                row = self._conn.execute(
+                    "SELECT * FROM task_board WHERE id = ?", (task_id,)
+                ).fetchone()
+                if row is None or row["status"] != "todo":
+                    return None
+                deps = _decode_json_str_list(row["depends_on_json"])
+                if self._unmet_deps(deps):
+                    return None
+                cursor = self._conn.execute(
+                    "UPDATE task_board SET status = 'in_progress', "
+                    "owner_agent_id = ?, updated_at = ? "
+                    "WHERE id = ? AND status = 'todo'",
+                    (clean_agent, now, task_id),
+                )
+                if cursor.rowcount != 1:
+                    return None
+                claimed = self._conn.execute(
+                    "SELECT * FROM task_board WHERE id = ?", (task_id,)
+                ).fetchone()
+                return self._task_card_row_to_dict(claimed)
+
+            clauses = ["status = 'todo'"]
+            params: list[Any] = []
+            if asset_ref is not None:
+                clauses.append("asset_ref = ?")
+                params.append(asset_ref)
+            where = "WHERE " + " AND ".join(clauses)
+            candidates = self._conn.execute(
+                f"SELECT * FROM task_board {where} "  # noqa: S608
+                "ORDER BY priority ASC, created_at ASC, id ASC",
+                params,
+            ).fetchall()
+            for row in candidates:
+                deps = _decode_json_str_list(row["depends_on_json"])
+                if self._unmet_deps(deps):
+                    continue
+                cursor = self._conn.execute(
+                    "UPDATE task_board SET status = 'in_progress', "
+                    "owner_agent_id = ?, updated_at = ? "
+                    "WHERE id = ? AND status = 'todo'",
+                    (clean_agent, now, row["id"]),
+                )
+                if cursor.rowcount == 1:
+                    claimed = self._conn.execute(
+                        "SELECT * FROM task_board WHERE id = ?", (row["id"],)
+                    ).fetchone()
+                    return self._task_card_row_to_dict(claimed)
+            return None
+
+    def update_task_card(
+        self,
+        task_id: str,
+        *,
+        status: str | None = None,
+        title: str | None = None,
+        asset_ref: Any = _UNSET,
+        priority: int | None = None,
+        owner_agent_id: Any = _UNSET,
+        depends_on: Sequence[str] | None = None,
+        add_finding_refs: Sequence[str] | None = None,
+        finding_refs: Sequence[str] | None = None,
+        add_evidence_refs: Sequence[str] | None = None,
+        evidence_refs: Sequence[str] | None = None,
+        note: Any = _UNSET,
+        actor_agent_id: str | None = None,
+        operator_override: bool = False,
+    ) -> dict[str, Any]:
+        """更新看板任务卡:遵循状态机/依赖/持有权约束;operator_override 允许覆盖。"""
+        self._require_writable()
+        if status is not None:
+            norm_status = str(status).strip().lower()
+            if norm_status not in TASK_BOARD_STATUSES:
+                raise ValueError(
+                    f"无效任务状态 {status!r};可选:{sorted(TASK_BOARD_STATUSES)}"
+                )
+        else:
+            norm_status = None
+
+        with self._write_tx():
+            row = self._conn.execute(
+                "SELECT * FROM task_board WHERE id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"未找到任务卡:{task_id}")
+            cur_status = str(row["status"])
+            cur_owner = row["owner_agent_id"]
+
+            if not operator_override:
+                if (
+                    actor_agent_id is not None
+                    and cur_status == "in_progress"
+                    and cur_owner
+                    and cur_owner != actor_agent_id
+                ):
+                    raise ValueError(
+                        f"任务卡 {task_id} 当前由 {cur_owner} 持有,"
+                        f"拒绝 {actor_agent_id} 越权修改"
+                    )
+                if (
+                    owner_agent_id is not _UNSET
+                    and cur_status == "in_progress"
+                    and cur_owner
+                    and owner_agent_id != cur_owner
+                    and not (
+                        owner_agent_id is None
+                        and (actor_agent_id is None or actor_agent_id == cur_owner)
+                    )
+                ):
+                    raise ValueError(
+                        f"任务卡 {task_id} 当前由 {cur_owner} 持有,"
+                        "重派需 operator_override=True"
+                    )
+                if norm_status is not None and norm_status != cur_status:
+                    allowed_next = TASK_BOARD_TRANSITIONS.get(cur_status, frozenset())
+                    if norm_status not in allowed_next:
+                        raise ValueError(
+                            f"非法任务状态迁移:{cur_status} -> {norm_status}"
+                        )
+
+            new_deps = (
+                _normalize_str_list(depends_on, field_name="depends_on")
+                if depends_on is not None
+                else _decode_json_str_list(row["depends_on_json"])
+            )
+            if depends_on is not None and self._has_dependency_cycle(task_id, new_deps):
+                raise ValueError(f"任务卡 {task_id} 存在循环依赖环")
+
+            next_status = norm_status if norm_status is not None else cur_status
+            if not operator_override and next_status == "in_progress":
+                unmet = self._unmet_deps(new_deps)
+                if unmet:
+                    raise ValueError(f"任务卡 {task_id} 存在未完成依赖:{unmet}")
+
+            if title is not None:
+                new_title = str(title).strip()
+                if not new_title:
+                    raise ValueError("任务卡 title 不能为空")
+            else:
+                new_title = str(row["title"])
+
+            if asset_ref is _UNSET:
+                new_asset = row["asset_ref"]
+            elif asset_ref is None:
+                new_asset = None
+            else:
+                new_asset = str(asset_ref).strip() or None
+
+            new_priority = (
+                int(priority) if priority is not None else int(row["priority"])
+            )
+
+            if owner_agent_id is _UNSET:
+                new_owner = cur_owner
+            elif owner_agent_id is None:
+                new_owner = None
+            else:
+                new_owner = str(owner_agent_id).strip() or None
+
+            if finding_refs is not None:
+                new_f_refs = _normalize_str_list(
+                    finding_refs, field_name="finding_refs"
+                )
+            else:
+                new_f_refs = _decode_json_str_list(row["finding_refs_json"])
+            if add_finding_refs:
+                for ref in _normalize_str_list(
+                    add_finding_refs, field_name="add_finding_refs"
+                ):
+                    if ref not in new_f_refs:
+                        new_f_refs.append(ref)
+
+            if evidence_refs is not None:
+                new_e_refs = _normalize_str_list(
+                    evidence_refs, field_name="evidence_refs"
+                )
+            else:
+                new_e_refs = _decode_json_str_list(row["evidence_refs_json"])
+            if add_evidence_refs:
+                for ref in _normalize_str_list(
+                    add_evidence_refs, field_name="add_evidence_refs"
+                ):
+                    if ref not in new_e_refs:
+                        new_e_refs.append(ref)
+
+            if note is _UNSET:
+                new_note = row["note"]
+            elif note is None:
+                new_note = None
+            else:
+                new_note = str(note).strip() or None
+
+            self._conn.execute(
+                """
+                UPDATE task_board SET
+                    title = ?,
+                    asset_ref = ?,
+                    priority = ?,
+                    status = ?,
+                    owner_agent_id = ?,
+                    depends_on_json = ?,
+                    finding_refs_json = ?,
+                    evidence_refs_json = ?,
+                    note = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_title,
+                    new_asset,
+                    new_priority,
+                    next_status,
+                    new_owner,
+                    json.dumps(new_deps, ensure_ascii=False),
+                    json.dumps(new_f_refs, ensure_ascii=False),
+                    json.dumps(new_e_refs, ensure_ascii=False),
+                    new_note,
+                    _utc_now_iso(),
+                    task_id,
+                ),
+            )
+            updated = self._conn.execute(
+                "SELECT * FROM task_board WHERE id = ?", (task_id,)
+            ).fetchone()
+            return self._task_card_row_to_dict(updated)
+
+    # ---------- R34-A:统一证据附件(evidence_attachments) ----------
+
+    @staticmethod
+    def _open_and_hash_attachment(
+        root: Path, raw_path: str | Path
+    ) -> tuple[str, str]:
+        """界内路径约束 + 单次打开流式 sha256(防 .. / 符号链接逃逸 / 替换)。"""
+        text = str(raw_path or "").strip()
+        if not text:
+            raise ValueError("证据附件路径不能为空")
+        p = Path(text)
+        if ".." in p.parts:
+            raise ValueError(f"证据附件路径禁止包含 '..':{text!r}")
+        root_res = root.resolve()
+        candidate = p if p.is_absolute() else (root_res / p)
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"证据附件路径无法解析:{text!r}({exc})") from None
+        if not resolved.is_relative_to(root_res) or resolved == root_res:
+            raise ValueError(f"证据附件路径越界(不在 engagement 目录内):{text!r}")
+        try:
+            fd = os.open(resolved, os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            raise ValueError(f"证据附件文件不存在:{text!r}") from None
+        except OSError as exc:
+            raise ValueError(f"证据附件文件不可打开:{text!r}({exc})") from None
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode):
+                raise ValueError(f"证据附件不是常规文件(拒绝目录/FIFO 等):{text!r}")
+            try:
+                current = os.stat(resolved)
+            except OSError as exc:
+                raise ValueError(
+                    f"证据附件在校验与打开之间消失或被替换:{text!r}({exc})"
+                ) from None
+            if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+                raise ValueError(f"证据附件在校验与打开之间被替换:{text!r}")
+            digest = hashlib.sha256()
+            while chunk := os.read(fd, 1 << 20):
+                digest.update(chunk)
+        finally:
+            os.close(fd)
+        return str(resolved.relative_to(root_res)), digest.hexdigest()
+
+    def add_evidence_attachment(
+        self,
+        *,
+        kind: str,
+        path: str | Path,
+        mime_type: str | None = None,
+        finding_kind: str | None = None,
+        finding_id: int | None = None,
+        agent_id: str = "main",
+        captured_at: str | None = None,
+        redacted: bool = False,
+        engagement_root: str | Path | None = None,
+        sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """登记受管证据附件:强制界内路径约束、单次打开计算 sha256 并防伪造。"""
+        self._require_writable()
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in EVIDENCE_ATTACHMENT_KINDS:
+            raise ValueError(
+                f"无效证据附件 kind={kind!r};可选:{sorted(EVIDENCE_ATTACHMENT_KINDS)}"
+            )
+        norm_agent = str(agent_id or "main").strip()
+        if not norm_agent:
+            raise ValueError("evidence_attachments.agent_id 不能为空")
+
+        norm_fkind: str | None = None
+        norm_fid: int | None = None
+        if finding_kind is not None or finding_id is not None:
+            fkind_map = {
+                "vuln": "vuln",
+                "vulns": "vuln",
+                "cred": "cred",
+                "creds": "cred",
+                "host": "host",
+                "hosts": "host",
+                "loot": "loot",
+                "task": "task",
+                "task_board": "task",
+            }
+            norm_fkind = fkind_map.get(str(finding_kind or "").strip().lower())
+            if norm_fkind is None:
+                raise ValueError(f"无效 finding_kind={finding_kind!r}")
+            if finding_id is None or int(finding_id) <= 0:
+                raise ValueError("提供 finding_kind 时须同时提供正整数 finding_id")
+            norm_fid = int(finding_id)
+
+        root = (
+            Path(engagement_root)
+            if engagement_root is not None
+            else self.db_path.parent
+        )
+        rel_path, actual_sha = self._open_and_hash_attachment(root, path)
+        if sha256 is not None and str(sha256).strip().lower() != actual_sha:
+            raise ValueError(
+                f"证据附件 sha256 与文件内容不符:传入 {sha256!r} != 实测 {actual_sha}"
+            )
+        guessed_mime = (
+            str(mime_type).strip()
+            if isinstance(mime_type, str) and mime_type.strip()
+            else (mimetypes.guess_type(rel_path)[0] or "application/octet-stream")
+        )
+        ts = captured_at or _utc_now_iso()
+        with self._write_tx():
+            existing = self._conn.execute(
+                "SELECT * FROM evidence_attachments "
+                "WHERE path = ? AND kind = ? "
+                "AND COALESCE(finding_kind, '') = ? "
+                "AND COALESCE(finding_id, -1) = ?",
+                (
+                    rel_path,
+                    norm_kind,
+                    norm_fkind or "",
+                    norm_fid if norm_fid is not None else -1,
+                ),
+            ).fetchone()
+            if existing is not None:
+                # 幂等去重且首次登记 sha256 快照不可覆盖(篡改由 foam verify 检出)
+                self._conn.execute(
+                    "UPDATE evidence_attachments SET mime_type = ?, "
+                    "redacted = ? WHERE id = ?",
+                    (guessed_mime, int(bool(redacted)), existing["id"]),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM evidence_attachments WHERE id = ?", (existing["id"],)
+                ).fetchone()
+                return dict(row)
+            cursor = self._conn.execute(
+                """
+                INSERT INTO evidence_attachments(
+                    kind, path, sha256, mime_type, finding_kind, finding_id,
+                    agent_id, captured_at, redacted
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    norm_kind,
+                    rel_path,
+                    actual_sha,
+                    guessed_mime,
+                    norm_fkind,
+                    norm_fid,
+                    norm_agent,
+                    ts,
+                    int(bool(redacted)),
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM evidence_attachments WHERE id = ?", (cursor.lastrowid,)
+            ).fetchone()
+            return dict(row)
+
+    def list_evidence_attachments(
+        self,
+        *,
+        kind: str | None = None,
+        finding_kind: str | None = None,
+        finding_id: int | None = None,
+        agent_id: str | None = None,
+        limit: int = DEFAULT_QUERY_LIMIT,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """列出证据附件(只读打开旧库缺表时返回空列表)。"""
+        if self._read_only and not self._table_exists("evidence_attachments"):
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if finding_kind is not None:
+            clauses.append("finding_kind = ?")
+            params.append(finding_kind)
+        if finding_id is not None:
+            clauses.append("finding_id = ?")
+            params.append(int(finding_id))
+        if agent_id is not None:
+            clauses.append("agent_id = ?")
+            params.append(agent_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        lim = max(1, min(int(limit), MAX_QUERY_LIMIT))
+        off = max(0, int(offset))
+        rows = self._conn.execute(
+            f"SELECT * FROM evidence_attachments {where} "  # noqa: S608
+            "ORDER BY captured_at DESC, id ASC LIMIT ? OFFSET ?",
+            (*params, lim, off),
+        ).fetchall()
+        return _rows_to_dicts(rows)
+
+    # ---------- R34-A:轻量化内网拓扑(intranet_entities / entity_relations) ----------
+
+    def upsert_intranet_entity(
+        self,
+        entity_kind: str,
+        name: str,
+        *,
+        host_ip: str | None = None,
+        domain: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        source: str | None = None,
+    ) -> int:
+        """按 (entity_kind, name, host_ip, domain) 去重登记内网实体(空值归一 '')。"""
+        self._require_writable()
+        clean_kind = str(entity_kind or "").strip().lower()
+        clean_name = str(name or "").strip()
+        if not clean_kind or not clean_name:
+            raise ValueError("intranet_entities 的 entity_kind 与 name 均不能为空")
+        clean_ip = str(host_ip or "").strip()
+        clean_domain = str(domain or "").strip()
+        meta_in = dict(metadata) if isinstance(metadata, dict) else {}
+        now = _utc_now_iso()
+        with self._write_tx():
+            row = self._conn.execute(
+                "SELECT id, metadata_json FROM intranet_entities "
+                "WHERE entity_kind = ? AND name = ? AND host_ip = ? AND domain = ?",
+                (clean_kind, clean_name, clean_ip, clean_domain),
+            ).fetchone()
+            if row is None:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO intranet_entities(
+                        entity_kind, name, host_ip, domain, metadata_json,
+                        source, first_seen, last_seen
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_kind,
+                        clean_name,
+                        clean_ip,
+                        clean_domain,
+                        json.dumps(meta_in, ensure_ascii=False, sort_keys=True),
+                        source,
+                        now,
+                        now,
+                    ),
+                )
+                return int(cursor.lastrowid)
+            merged_meta = _decode_json_dict(row["metadata_json"])
+            merged_meta.update(meta_in)
+            self._conn.execute(
+                """
+                UPDATE intranet_entities SET
+                    metadata_json = ?,
+                    source = COALESCE(?, intranet_entities.source),
+                    last_seen = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(merged_meta, ensure_ascii=False, sort_keys=True),
+                    source,
+                    now,
+                    row["id"],
+                ),
+            )
+            return int(row["id"])
+
+    def upsert_entity_relation(
+        self,
+        source_entity_id: int,
+        target_entity_id: int,
+        relation_type: str,
+        *,
+        metadata: dict[str, Any] | None = None,
+        source: str | None = None,
+    ) -> int:
+        """按 (source_entity_id, target_entity_id, relation_type) 去重登记关系。"""
+        self._require_writable()
+        clean_rel = str(relation_type or "").strip().lower()
+        if not clean_rel:
+            raise ValueError("entity_relations.relation_type 不能为空")
+        src_id = int(source_entity_id)
+        dst_id = int(target_entity_id)
+        meta_in = dict(metadata) if isinstance(metadata, dict) else {}
+        now = _utc_now_iso()
+        with self._write_tx():
+            row = self._conn.execute(
+                "SELECT id, metadata_json FROM entity_relations "
+                "WHERE source_entity_id = ? AND target_entity_id = ? "
+                "AND relation_type = ?",
+                (src_id, dst_id, clean_rel),
+            ).fetchone()
+            if row is None:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO entity_relations(
+                        source_entity_id, target_entity_id, relation_type,
+                        metadata_json, source, first_seen, last_seen
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        src_id,
+                        dst_id,
+                        clean_rel,
+                        json.dumps(meta_in, ensure_ascii=False, sort_keys=True),
+                        source,
+                        now,
+                        now,
+                    ),
+                )
+                return int(cursor.lastrowid)
+            merged_meta = _decode_json_dict(row["metadata_json"])
+            merged_meta.update(meta_in)
+            self._conn.execute(
+                """
+                UPDATE entity_relations SET
+                    metadata_json = ?,
+                    source = COALESCE(?, entity_relations.source),
+                    last_seen = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(merged_meta, ensure_ascii=False, sort_keys=True),
+                    source,
+                    now,
+                    row["id"],
+                ),
+            )
+            return int(row["id"])
+
+    def list_intranet_topology(self, *, limit: int = 100) -> dict[str, Any]:
+        """返回轻量化内网实体与已解析名称的关系清单(只读打开旧库缺表返回空集)。"""
+        if self._read_only and (
+            not self._table_exists("intranet_entities")
+            or not self._table_exists("entity_relations")
+        ):
+            return {"entities": [], "relations": []}
+        lim = max(1, min(int(limit), MAX_QUERY_LIMIT))
+        entities = _rows_to_dicts(
+            self._conn.execute(
+                "SELECT * FROM intranet_entities "
+                "ORDER BY entity_kind ASC, name ASC, id ASC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        )
+        relations = _rows_to_dicts(
+            self._conn.execute(
+                """
+                SELECT r.id, r.source_entity_id, r.target_entity_id,
+                       r.relation_type, r.metadata_json, r.source,
+                       r.first_seen, r.last_seen,
+                       s.entity_kind AS source_kind, s.name AS source_name,
+                       s.host_ip AS source_host_ip, s.domain AS source_domain,
+                       t.entity_kind AS target_kind, t.name AS target_name,
+                       t.host_ip AS target_host_ip, t.domain AS target_domain
+                FROM entity_relations r
+                JOIN intranet_entities s ON s.id = r.source_entity_id
+                JOIN intranet_entities t ON t.id = r.target_entity_id
+                ORDER BY r.relation_type ASC, r.id ASC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        )
+        return {"entities": entities, "relations": relations}
 
     # ---------- 关系查询 ----------
 
@@ -970,6 +2211,39 @@ class Index:
         limit = max(1, min(int(limit), MAX_QUERY_LIMIT))
         offset = max(0, int(offset))
 
+        # 只读打开旧 v1–v4 库时缺表/缺列按只读降级返回空集,绝不报错或触发写迁移。
+        if self._read_only and not self._table_exists(kind):
+            return {
+                "kind": kind,
+                "total": 0,
+                "count": 0,
+                "truncated": False,
+                "rows": [],
+            }
+        if self._read_only and filters:
+            table_cols = self._table_columns(kind)
+            for field_name, value in filters.items():
+                if field_name == "host_ip":
+                    continue
+                if field_name not in table_cols:
+                    if (
+                        field_name in {"severity", "verification_status"}
+                        and str(value).strip().lower() == "unknown"
+                    ):
+                        continue
+                    return {
+                        "kind": kind,
+                        "total": 0,
+                        "count": 0,
+                        "truncated": False,
+                        "rows": [],
+                    }
+            filters = {
+                k: v
+                for k, v in filters.items()
+                if k == "host_ip" or k in table_cols
+            }
+
         # noqa 说明:from_clause/where/order_by 全部来自本模块白名单常量与
         # 内部构造,外部值一律经参数化绑定,S608 为字符串构造的静态误报。
         where, params = self._build_where(kind, filters)
@@ -1021,6 +2295,10 @@ class Index:
             "vulns": "h.ip, t.kind, t.id",
             "loot": "t.ts DESC, t.id",
             "notes": "t.ts DESC, t.id",
+            "task_board": "t.priority ASC, t.created_at ASC, t.id ASC",
+            "evidence_attachments": "t.captured_at DESC, t.id ASC",
+            "intranet_entities": "t.entity_kind ASC, t.name ASC, t.id ASC",
+            "entity_relations": "t.relation_type ASC, t.id ASC",
         }[kind]
 
     # ---------- 汇总(ENGAGEMENT.md / 报告用) ----------
@@ -1053,10 +2331,24 @@ class Index:
             self._conn.isolation_level = prior
 
     def counts(self) -> dict[str, int]:
-        """各表行数,供 ENGAGEMENT.md 进展段与报告头部使用(表名均为上方白名单
-        常量,故 f-string 构造安全)。"""
+        """各表行数,供 ENGAGEMENT.md 进展段、事实锚点与报告头部使用(表名均为上方白名单
+        常量,故 f-string 构造安全)。只读打开旧库缺新表时按 0 降级。"""
         result = {}
-        for table in ("hosts", "ports", "creds", "vulns", "loot", "notes"):
+        for table in (
+            "hosts",
+            "ports",
+            "creds",
+            "vulns",
+            "loot",
+            "notes",
+            "task_board",
+            "evidence_attachments",
+            "intranet_entities",
+            "entity_relations",
+        ):
+            if self._read_only and not self._table_exists(table):
+                result[table] = 0
+                continue
             row = self._conn.execute(
                 f"SELECT COUNT(*) AS n FROM {table}"  # noqa: S608
             ).fetchone()
