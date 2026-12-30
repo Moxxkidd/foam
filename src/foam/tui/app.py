@@ -161,6 +161,8 @@ from foam.tasks import (
     validate_tui_workdir_args,
 )
 from foam.tools.bash import TOOL_SCHEMAS, BashTool
+from foam.tools.board import TOOL_SCHEMAS as BOARD_TOOL_SCHEMAS
+from foam.tools.board import BoardTool
 from foam.tools.execution import ToolExecutor
 from foam.tools.output import format_io_error
 from foam.tools.session import TOOL_SCHEMAS as SESSION_TOOL_SCHEMAS
@@ -409,10 +411,12 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
         bash = BashTool(engagement.paths.outputs, executor=executor)
         session = SessionTool(engagement.paths.outputs / "sessions", executor=executor)
         state = StateTool(engagement)
+        board = BoardTool(state.index, agent_id="main", audit=ctx.audit)
         registry = ToolRegistry()
         registry.register_module(TOOL_SCHEMAS, bash.dispatch)
         registry.register_module(SESSION_TOOL_SCHEMAS, session.dispatch)
         registry.register_module(STATE_TOOL_SCHEMAS, state.dispatch)
+        registry.register_module(BOARD_TOOL_SCHEMAS, board.dispatch)
         intent = parse_objective_intent(
             ctx.objective,
             targets=config.targets,

@@ -847,7 +847,11 @@ class EventBusLoopObserver(LoopObserver):
                     "shell_obtained",
                     {"session_id": safe_result.get("session_id")},
                 )
-            elif name in _BOARD_TOOL_EVENT_KINDS:
+            elif (
+                name in _BOARD_TOOL_EVENT_KINDS
+                and safe_result.get("event_seq") is None
+                and safe_result.get("claimed") is not False
+            ):
                 board_kind = _BOARD_TOOL_EVENT_KINDS[name]
                 if safe_result.get("status") == "done":
                     board_kind = "task_completed"

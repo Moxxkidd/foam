@@ -50,6 +50,7 @@ def test_tool_schemas_shape():
         "session_send",
         "session_read",
         "session_close",
+        "session_handoff",
         "session_list",
     }
     for schema in TOOL_SCHEMAS:

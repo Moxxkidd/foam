@@ -237,6 +237,8 @@ from foam.tasks import (
 )
 from foam.tools.bash import TOOL_SCHEMAS as BASH_TOOL_SCHEMAS
 from foam.tools.bash import BashTool
+from foam.tools.board import TOOL_SCHEMAS as BOARD_TOOL_SCHEMAS
+from foam.tools.board import BoardTool
 from foam.tools.execution import ToolExecutor
 from foam.tools.session import TOOL_SCHEMAS as SESSION_TOOL_SCHEMAS
 from foam.tools.session import SessionTool, mask_call_arguments
@@ -1472,10 +1474,12 @@ def _assemble_runtime(
     runtime.session = session
     state = StateTool(engagement)
     runtime.state = state
+    board = BoardTool(state.index, agent_id="main", audit=audit)
     registry = ToolRegistry()
     registry.register_module(BASH_TOOL_SCHEMAS, bash.dispatch)
     registry.register_module(SESSION_TOOL_SCHEMAS, session.dispatch)
     registry.register_module(STATE_TOOL_SCHEMAS, state.dispatch)
+    registry.register_module(BOARD_TOOL_SCHEMAS, board.dispatch)
     # WP-08 / R35-A / R35-B 接线:意图结构化解析 + 初始看板播种 + 场景加权 Top 25 地图
     objective_text = (
         getattr(args, "objective", "")

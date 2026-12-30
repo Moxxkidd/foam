@@ -30,6 +30,19 @@ class ExecutionPaused(RuntimeError):
 SCRATCH_DIR_ENV = "FOAM_SCRATCH_DIR"
 
 
+def _prepare_scratch_dir(
+    override: str | Path | None, default: Path | None
+) -> Path | None:
+    """同步解析并确保受控临时工作区存在且非符号链接(避免 async 体直接触碰 Path)。"""
+    target = Path(override).resolve() if override is not None else default
+    if target is None:
+        return None
+    if target.is_symlink():
+        raise ValueError(f"受控临时区路径不得为符号链接: {target}")
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 class ToolExecutor:
     """统一 legacy/protected spawn，不暴露特权管理命令给工具调用方。"""
 
@@ -115,9 +128,12 @@ class ToolExecutor:
         stderr: Any = None,
         preexec_fn: Any = None,
         term: str | None = None,
+        scratch_dir: str | Path | None = None,
     ) -> asyncio.subprocess.Process:
         if self._closed:
             raise ExecutionPaused("执行层已关闭，拒绝创建新工具进程")
+        if self.boundary is not None and scratch_dir is not None:
+            raise ValueError("protected 模式禁止注入宿主机 scratch_dir")
         kwargs: dict[str, Any] = {
             "stdin": stdin,
             "stdout": stdout,
@@ -129,18 +145,14 @@ class ToolExecutor:
             kwargs["preexec_fn"] = preexec_fn
         if self.boundary is None:
             spawn_argv = argv
-            if self.scratch_dir is not None:
-                if self.scratch_dir.is_symlink():
-                    raise ValueError(
-                        f"受控临时区路径不得为符号链接: {self.scratch_dir}"
-                    )
-                self.scratch_dir.mkdir(parents=True, exist_ok=True)
+            effective_scratch = _prepare_scratch_dir(scratch_dir, self.scratch_dir)
+            if effective_scratch is not None:
                 env = dict(os.environ)
-                env[SCRATCH_DIR_ENV] = str(self.scratch_dir)
+                env[SCRATCH_DIR_ENV] = str(effective_scratch)
                 if term is not None:
                     env["TERM"] = term
                 kwargs["env"] = env
-                kwargs["cwd"] = self.scratch_dir
+                kwargs["cwd"] = effective_scratch
             else:
                 kwargs["env"] = (
                     None if term is None else {**os.environ, "TERM": term}

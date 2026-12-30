@@ -99,13 +99,18 @@ from foam.guard.audit import (
     KIND_LLM_EXCHANGE_META,
     KIND_MODEL_CHANGED,
     KIND_OPERATOR_INTERJECT,
+    KIND_OWNERSHIP_DENIED,
     KIND_SESSION_OP,
     KIND_SESSION_PROMPT,
     AuditLog,
     llm_meta,
 )
 from foam.guard.scope import GuardDecision, Scope, check_command
-from foam.state.files import Engagement
+from foam.state.files import (
+    MAIN_AGENT_ID,
+    Engagement,
+    check_engagement_md_write,
+)
 from foam.state.index import Index
 from foam.tools.bash import TOOL_SCHEMAS, BashTool, JobExitEvent
 from foam.tools.output import read_page
@@ -166,9 +171,16 @@ _VULN_CONFIDENCE_RANK = {
     "info": 4,
 }
 
-#: R07:session_op 审计覆盖的会话工具名(WP-05 五工具)。
+#: R07/R36-A:session_op 审计覆盖的会话工具名(WP-05 五工具 + session_handoff)。
 SESSION_TOOL_NAMES = frozenset(
-    {"session_open", "session_send", "session_read", "session_close", "session_list"}
+    {
+        "session_open",
+        "session_send",
+        "session_read",
+        "session_close",
+        "session_handoff",
+        "session_list",
+    }
 )
 
 #: R07-B:session_prompt 审计里 prompt_text 的截断上限(字节,utf-8)。
@@ -916,14 +928,19 @@ class AgentLoop:
         self._retired_backends: list[LLMBackend] = []
         self._bash = bash
         self._scope = scope
-        self._audit = audit
+        self._agent_id = str(agent_id or MAIN_AGENT_ID).strip() or MAIN_AGENT_ID
+        self._root_audit = audit
+        self._audit = (
+            audit.for_agent(self._agent_id)
+            if hasattr(audit, "for_agent")
+            else audit
+        )
         self._workdir = Path(workdir)
         self._system_prompt = system_prompt
         if registry is None:
             registry = ToolRegistry()
             registry.register_module(TOOL_SCHEMAS, bash.dispatch)
         self._registry = registry
-        self._agent_id = str(agent_id or "main").strip() or "main"
         self._event_bus = event_bus
         if event_bus is not None:
             from foam.events import EventBusLoopObserver
@@ -934,9 +951,11 @@ class AgentLoop:
         else:
             self._observer = observer or LoopObserver()
         self._session = session
-        # R07-B:会话提示检测落链(audit 为构造必传,恒在场;session 缺省=
-        # 纯 bash 环境,不接线)。session.py 不 import audit,保持 WP-05 分层。
-        if self._session is not None:
+        # R07-B/R36-A:会话提示检测落链;多代理共享同一 SessionTool 时仅主代理
+        # (或尚未接线时)挂载回调,避免子代理覆盖主代理回调。
+        if self._session is not None and (
+            self._agent_id == MAIN_AGENT_ID or self._session.on_prompt is None
+        ):
             self._session.on_prompt = self._audit_session_prompt
         self._engagement = engagement
         self._index = index
@@ -1891,6 +1910,24 @@ class AgentLoop:
             command = call.arguments.get("command")
             if not isinstance(command, str) or not command.strip():
                 return {"error": "run_command 需要非空字符串参数 command。"}
+            if self._agent_id != MAIN_AGENT_ID:
+                ownership_denial = check_engagement_md_write(
+                    command,
+                    self._engagement_path(),
+                    cwd=getattr(self._executor, "scratch_dir", None),
+                )
+                if ownership_denial is not None:
+                    self._record_ownership_denied(
+                        resource=ENGAGEMENT_FILENAME,
+                        op="run_command",
+                        reason=ownership_denial,
+                        command=command,
+                    )
+                    return {
+                        "status": "denied_by_ownership_guard",
+                        "resource": ENGAGEMENT_FILENAME,
+                        "error": ownership_denial,
+                    }
             if self._scope is not None:
                 decision = check_command(command, self._scope, self._audit)
                 self._observer.on_guard(decision)
@@ -1987,6 +2024,41 @@ class AgentLoop:
             self._audit.append(KIND_EXEC_RESULT_META, payload)
         return result
 
+
+    def _record_ownership_denied(
+        self,
+        *,
+        resource: str,
+        op: str,
+        reason: str,
+        command: str | None = None,
+        session_id: str | None = None,
+        owner_agent_id: str | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "run_id": self._run_id,
+            "agent_id": self._agent_id,
+            "resource": resource,
+            "op": op,
+            "reason": reason,
+        }
+        if command is not None:
+            payload["command"] = command
+        if session_id is not None:
+            payload["session_id"] = session_id
+        if owner_agent_id is not None:
+            payload["owner_agent_id"] = owner_agent_id
+        self._audit.append(KIND_OWNERSHIP_DENIED, payload)
+        if self._event_bus is not None:
+            try:
+                self._event_bus.emit_milestone(
+                    "ownership_denied",
+                    payload,
+                    agent_id=self._agent_id,
+                )
+            except Exception:  # noqa: S110
+                pass
+
     # ---------- R07:会话操作审计 ----------
 
     async def _execute_session_tool(self, call: ToolCall) -> dict[str, Any]:
@@ -1997,6 +2069,7 @@ class AgentLoop:
           exec_denied);拒绝时触发 on_guard、单写 session_op(outcome="denied")
           并返回同构 denied_by_scope_guard 纠正载荷。严禁对 session_send 做
           参数级检查;默认 target_only(self._scope is None)零介入;
+        - R36-A:非主代理 session_open 启动命令同时受 ENGAGEMENT.md 写保护;
         - 正常返回:error dict → outcome="error",否则 "ok";
         - CancelledError:落 outcome="cancelled" 后原样重抛(append 为同步
           调用,取消安全;run 的取消走向不变);
@@ -2006,6 +2079,32 @@ class AgentLoop:
         """
         started = time.monotonic()
         scope = self._scope
+        if call.name == "session_open":
+            command = (call.arguments or {}).get("command")
+            if self._agent_id != MAIN_AGENT_ID and isinstance(command, str):
+                ownership_denial = check_engagement_md_write(
+                    command,
+                    self._engagement_path(),
+                    cwd=getattr(self._executor, "scratch_dir", None),
+                )
+                if ownership_denial is not None:
+                    self._record_ownership_denied(
+                        resource=ENGAGEMENT_FILENAME,
+                        op="session_open",
+                        reason=ownership_denial,
+                        command=command,
+                    )
+                    self._append_session_op(
+                        call,
+                        started,
+                        "denied",
+                        error="denied_by_ownership_guard",
+                    )
+                    return {
+                        "status": "denied_by_ownership_guard",
+                        "resource": ENGAGEMENT_FILENAME,
+                        "error": ownership_denial,
+                    }
         if call.name == "session_open" and scope is not None:
             command = (call.arguments or {}).get("command")
             if not isinstance(command, str) or not command.strip():
@@ -2038,6 +2137,14 @@ class AgentLoop:
             )
             raise
         outcome = "error" if "error" in result else "ok"
+        if result.get("error_kind") == "session_ownership_denied":
+            self._record_ownership_denied(
+                resource="pty_session",
+                op=call.name,
+                reason=str(result.get("error") or "session_ownership_denied"),
+                session_id=str(result.get("session_id") or ""),
+                owner_agent_id=str(result.get("owner_agent_id") or ""),
+            )
         self._append_session_op(call, started, outcome, result=result)
         return result
 
@@ -2091,6 +2198,13 @@ class AgentLoop:
             payload["events_drained"] = len(events) if isinstance(events, list) else 0
         elif op == "session_close":
             payload["status"] = result.get("status")
+        elif op == "session_handoff":
+            payload["from_agent_id"] = result.get("from_agent_id") or self._agent_id
+            payload["to_agent_id"] = (
+                result.get("to_agent_id") or args.get("target_agent_id")
+            )
+            if args.get("note"):
+                payload["note"] = str(args.get("note"))[:200]
         elif op == "session_list":
             payload["count"] = result.get("count")
         if error is not None:
@@ -2111,17 +2225,24 @@ class AgentLoop:
         """
         text = str(event.get("text") or "")
         clipped = text.encode("utf-8")[:PROMPT_TEXT_AUDIT_BYTES]
-        self._audit.append(
-            KIND_SESSION_PROMPT,
-            {
-                "run_id": self._run_id,
-                "session_id": session_id,
-                "pattern_kind": event.get("prompt_type"),
-                "transcript_offset": event.get("offset"),
-                "prompt_text": clipped.decode("utf-8", errors="ignore"),
-                "hint": event.get("hint"),
-            },
-        )
+        prompt_payload = {
+            "run_id": self._run_id,
+            "session_id": session_id,
+            "pattern_kind": event.get("prompt_type"),
+            "transcript_offset": event.get("offset"),
+            "prompt_text": clipped.decode("utf-8", errors="ignore"),
+            "hint": event.get("hint"),
+        }
+        owner = event.get("owner_agent_id")
+        if isinstance(owner, str) and owner.strip():
+            try:
+                self._audit.append(
+                    KIND_SESSION_PROMPT, prompt_payload, agent_id=owner
+                )
+            except TypeError:
+                self._audit.append(KIND_SESSION_PROMPT, prompt_payload)
+        else:
+            self._audit.append(KIND_SESSION_PROMPT, prompt_payload)
         self._emit_activity(
             "waiting_input",
             {
@@ -3012,6 +3133,9 @@ class AgentLoop:
         return self._workdir / ENGAGEMENT_FILENAME
 
     def _ensure_engagement_file(self) -> None:
+        # R36-A:仅主代理(main)允许创建或重建 ENGAGEMENT.md,子代理绝不触碰写盘。
+        if self._agent_id != MAIN_AGENT_ID:
+            return
         # 正常路径下初始文件由 Engagement.create(WP-06 布局)或本方法(无
         # engagement 的独立使用)保证;运行中被误删时统一按模板重建兜底。
         path = self._engagement_path()
@@ -3029,10 +3153,12 @@ class AgentLoop:
             try:
                 return self._engagement.read_progress()
             except FileNotFoundError:
-                pass  # 运行中被误删:落到下方模板重建(与占位路径一致)
+                pass  # 运行中被误删:主代理落到下方模板重建,子代理只读返回空串
         try:
             return self._engagement_path().read_text(encoding="utf-8")
         except FileNotFoundError:
+            if self._agent_id != MAIN_AGENT_ID:
+                return ""
             self._ensure_engagement_file()  # 被误删则按模板重建
             return self._engagement_path().read_text(encoding="utf-8")
 

@@ -65,6 +65,7 @@ import json
 import logging
 import os
 import re
+import shlex
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -91,8 +92,134 @@ DEFAULT_ENGAGEMENTS_DIR = Path("engagements")
 
 #: R33:默认临时工作区代理标识(主代理用 scratch/main/,兼容 R36 按 agent_id 扩展)。
 DEFAULT_SCRATCH_AGENT_ID = "main"
+#: R36-A:唯一拥有 ENGAGEMENT.md 写权限的主代理标识。
+MAIN_AGENT_ID = DEFAULT_SCRATCH_AGENT_ID
 #: 仅允许单段安全目录名(拒绝空串/点开头/路径分隔符与穿越)。
 _SCRATCH_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+#: R36-A:子代理仅读 ENGAGEMENT.md 时允许的无副作用查看命令白名单。
+_READONLY_ENGAGEMENT_CMDS = frozenset(
+    {
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "wc",
+        "ls",
+        "stat",
+        "file",
+        "sha256sum",
+        "md5sum",
+        "shasum",
+        "cksum",
+        "cut",
+        "sort",
+        "uniq",
+        "tr",
+        "nl",
+    }
+)
+_SHELL_WRITE_META_RE = re.compile(r"[><;`$\n]|&&|\|\|")
+
+
+def validate_agent_id(agent_id: str) -> str:
+    """校验并返回规范化后的单段安全 ``agent_id``。"""
+    if not isinstance(agent_id, str) or not _SCRATCH_AGENT_ID_RE.fullmatch(agent_id):
+        raise ValueError(
+            f"非法 agent_id: {agent_id!r}"
+            "(仅允许字母/数字开头的单段标识 [A-Za-z0-9._-])"
+        )
+    return agent_id
+
+
+def _is_pure_readonly_pipeline(command: str) -> bool:
+    """判断命令是否为不含重定向/子壳/分号的纯只读简单管道。"""
+    if _SHELL_WRITE_META_RE.search(command):
+        return False
+    segments = [seg.strip() for seg in command.split("|")]
+    if not segments or any(not seg for seg in segments):
+        return False
+    for seg in segments:
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            return False
+        if not tokens:
+            return False
+        cmd = Path(tokens[0]).name
+        if cmd not in _READONLY_ENGAGEMENT_CMDS:
+            return False
+    return True
+
+
+def check_engagement_md_write(
+    command: str,
+    engagement_md: str | Path,
+    *,
+    cwd: str | Path | None = None,
+) -> str | None:
+    """R36-A fail-closed 拦截非主代理经 shell 改写 ``ENGAGEMENT.md``。
+
+    仅允许明确无重定向/无副作用的只读查看管道;凡命令提及 ``ENGAGEMENT.md``
+    (大小写不敏感,兼容 macOS 大小写不敏感文件系统)或有参数解析指向目标文件
+    且非纯只读管道,一律返回中文拒绝理由;未触及目标文件返回 None。
+    """
+    target_path = Path(engagement_md).resolve()
+    target_name_lower = target_path.name.lower()
+    lowered = command.lower()
+    mentions_target = target_name_lower in lowered
+
+    if not mentions_target:
+        # 兜底检查:路径参数(含相对路径或符号链接)是否直接解析到 ENGAGEMENT.md
+        base_dir = Path(cwd).resolve() if cwd is not None else target_path.parent
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = command.split()
+        for raw in tokens:
+            tok = raw.strip()
+            if not tok or tok.startswith("-"):
+                continue
+            cleaned_tok = tok.lstrip("><012&|")
+            for candidate_str in (cleaned_tok, cleaned_tok.partition("=")[2]):
+                if not candidate_str:
+                    continue
+                if target_name_lower in candidate_str.lower():
+                    mentions_target = True
+                    break
+                try:
+                    cand = Path(candidate_str)
+                    if cand.is_absolute():
+                        resolved = cand.resolve()
+                    else:
+                        local_cand = base_dir / cand
+                        if not (
+                            "/" in candidate_str
+                            or local_cand.exists()
+                            or local_cand.is_symlink()
+                        ):
+                            continue
+                        resolved = local_cand.resolve()
+                except (OSError, RuntimeError):
+                    continue
+                if resolved == target_path:
+                    mentions_target = True
+                    break
+            if mentions_target:
+                break
+
+    if not mentions_target:
+        return None
+    if _is_pure_readonly_pipeline(command):
+        return None
+    return (
+        "拒绝越权修改 ENGAGEMENT.md:ENGAGEMENT.md 仅主代理(main)可写;"
+        "子代理请改用 board_create/board_update 共同看板工具与 "
+        "state_add_host/port/vuln/cred/note/loot 状态索引工具同步发现与进度。"
+    )
 
 #: scope 动态段 markers(WP-14a,边界契约 1:定义权在本模块;14d
 #: ``_ENGAGEMENT_TEMPLATE`` 的动态段占位与写入助手消费同一字面量)。
@@ -614,12 +741,26 @@ class Engagement:
         """ENGAGEMENT.md 全文(loop 每轮必载,进 system/context)。"""
         return self.paths.progress_md.read_text(encoding="utf-8")
 
+    @staticmethod
+    def _require_main_agent(agent_id: str, action: str) -> None:
+        if str(agent_id or "").strip() != MAIN_AGENT_ID:
+            raise PermissionError(
+                f"拒绝 {agent_id!r} 执行 {action}:ENGAGEMENT.md 仅主代理"
+                f"({MAIN_AGENT_ID})可写;子代理请改用看板(board_*)与索引(state_*)"
+            )
+
+    def write_progress(self, content: str, *, agent_id: str = MAIN_AGENT_ID) -> None:
+        """原子重写 ENGAGEMENT.md(R36-A:仅主代理可写)。"""
+        self._require_main_agent(agent_id, "write_progress")
+        _atomic_write_text(self.paths.progress_md, content)
+
     def update_progress(
         self,
         *,
         phase: str,
         current_objective: str,
         note: str | None = None,
+        agent_id: str = MAIN_AGENT_ID,
     ) -> str:
         """由 loop 在每轮结束调用:重写 ENGAGEMENT.md 的进展段。
 
@@ -631,6 +772,7 @@ class Engagement:
         tests/test_state.py 触达),行为保持不变;未来若接运行期调用方,
         必须同步改造为保留动态段。
         """
+        self._require_main_agent(agent_id, "update_progress")
         meta = self.metadata()
         counts = self.index.counts()
         counts_line = " / ".join(
@@ -719,7 +861,9 @@ class Engagement:
         ]
         return "\n".join(lines)
 
-    def update_scope_section(self, section: str) -> None:
+    def update_scope_section(
+        self, section: str, *, agent_id: str = MAIN_AGENT_ID
+    ) -> None:
         """动态段写入助手(WP-14a,定案 D12 **单形态**):markers 间内容整段
         替换,tmp+rename 原子写回,markers 外字节不变。
 
@@ -735,6 +879,7 @@ class Engagement:
           附加到文件末尾一次以恢复 markers——这是容错恢复,不构成第二写入
           形态;正常路径永远是 markers 间重写。
         """
+        self._require_main_agent(agent_id, "update_scope_section")
         path = self.paths.progress_md
         text = path.read_text(encoding="utf-8") if path.is_file() else ""
         body = section.strip("\n") + "\n"
@@ -797,20 +942,28 @@ class Engagement:
             new_text += "\n"
         _atomic_write_text(path, new_text)
 
-    def update_objective(self, objective: str) -> None:
+    def update_objective(
+        self, objective: str, *, agent_id: str = MAIN_AGENT_ID
+    ) -> None:
         """冻结时以最新文本覆盖 objective(WP-14a,定案 D8 落点)。
 
         engagement.json objective 覆盖 + ENGAGEMENT.md 目标行替换,tmp+rename。
         """
+        self._require_main_agent(agent_id, "update_objective")
         meta = self.metadata()
         meta["objective"] = objective
         self._write_metadata(meta)
         self._rewrite_objective_line(objective)
 
     def update_targets(
-        self, targets: Sequence[str], *, instruction: str | None = None
+        self,
+        targets: Sequence[str],
+        *,
+        instruction: str | None = None,
+        agent_id: str = MAIN_AGENT_ID,
     ) -> dict[str, Any]:
         """更新 Target + Instruction 元数据并原子同步 ENGAGEMENT.md 目标段。"""
+        self._require_main_agent(agent_id, "update_targets")
         cleaned = [t.strip() for t in targets if t and t.strip()]
         meta = self.metadata()
         meta["targets"] = cleaned
@@ -822,11 +975,14 @@ class Engagement:
         section = render_target_section(
             cleaned, instruction=str(meta.get("instruction") or "")
         )
-        self.update_target_section(section)
+        self.update_target_section(section, agent_id=agent_id)
         return meta
 
-    def update_target_section(self, section: str) -> None:
+    def update_target_section(
+        self, section: str, *, agent_id: str = MAIN_AGENT_ID
+    ) -> None:
         """更新 ENGAGEMENT.md 中的「目标与任务」动态段。"""
+        self._require_main_agent(agent_id, "update_target_section")
         path = self.paths.progress_md
         text = path.read_text(encoding="utf-8") if path.is_file() else ""
         body = section.strip("\n") + "\n"

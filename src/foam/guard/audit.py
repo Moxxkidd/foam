@@ -34,6 +34,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,11 @@ KIND_FINDING_VERIFIED = "finding_verified"
 KIND_CALLBACK_PORTS_AUTHORIZED = "callback_ports_authorized"
 # R30-B: protected 模式冻结期精确主机名/URL host → 固定 IP 确认/更新/清空事件。
 KIND_HOST_BINDINGS_CONFIRMED = "host_bindings_confirmed"
+# R36-A: 共享任务看板写操作与分区所有权拒绝事件。
+KIND_BOARD_OP = "board_op"
+KIND_OWNERSHIP_DENIED = "ownership_denied"
+# R36-B: 异步子代理生命周期事件(派生/暂停/恢复/插话/终止/退避)。
+KIND_SUBAGENT_LIFECYCLE = "subagent_lifecycle"
 
 KNOWN_KINDS = frozenset(
     {
@@ -93,10 +99,22 @@ KNOWN_KINDS = frozenset(
         KIND_FINDING_VERIFIED,
         KIND_CALLBACK_PORTS_AUTHORIZED,
         KIND_HOST_BINDINGS_CONFIRMED,
+        KIND_BOARD_OP,
+        KIND_OWNERSHIP_DENIED,
+        KIND_SUBAGENT_LIFECYCLE,
     }
 )
 
 _RECORD_FIELDS = ("seq", "ts", "kind", "payload", "prev_hash", "hash")
+
+
+def _normalize_agent_id(agent_id: str | None) -> str | None:
+    if agent_id is None:
+        return None
+    cleaned = str(agent_id).strip()
+    if not cleaned:
+        raise ValueError("审计 agent_id 不能为空字符串")
+    return cleaned
 
 
 def canonical(obj: Any) -> str:
@@ -104,15 +122,30 @@ def canonical(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def compute_hash(prev_hash: str, seq: int, ts: str, kind: str, payload: Any) -> str:
-    """按链式公式重算记录哈希(覆盖除 hash 外的全部字段)。"""
-    body = {
+def compute_hash(
+    prev_hash: str,
+    seq: int,
+    ts: str,
+    kind: str,
+    payload: Any,
+    *,
+    agent_id: str | None = None,
+) -> str:
+    """按链式公式重算记录哈希(覆盖除 hash 外的全部字段,含可选 agent_id)。
+
+    向后兼容:历史记录不含 ``agent_id`` 键时 ``agent_id=None``,哈希输入与
+    pre-R36 完全逐字节一致;携带 ``agent_id`` 的记录把 ``agent_id`` 纳入哈希,
+    篡改或剥离 ``agent_id`` 必断链。
+    """
+    body: dict[str, Any] = {
         "seq": seq,
         "ts": ts,
         "kind": kind,
         "payload": payload,
         "prev_hash": prev_hash,
     }
+    if agent_id is not None:
+        body["agent_id"] = agent_id
     return hashlib.sha256((prev_hash + canonical(body)).encode("utf-8")).hexdigest()
 
 
@@ -138,16 +171,60 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
+class AgentAuditLog:
+    """绑定固定 ``agent_id`` 的轻量审计写入视图(共享底层单一哈希链与锁)。
+
+    多代理并发时每个主/子代理各持一个绑定视图,所有写入自动带 ``agent_id``
+    并经底层 ``AuditLog`` 串行锁追加;``close()`` 为空操作(文件句柄所有权归
+    根 ``AuditLog``)。
+    """
+
+    def __init__(self, root: AuditLog, agent_id: str) -> None:
+        cleaned = _normalize_agent_id(agent_id)
+        if cleaned is None:
+            raise ValueError("AgentAuditLog 必须指定非空 agent_id")
+        self._root = root
+        self.agent_id = cleaned
+
+    @property
+    def path(self) -> Path:
+        return self._root.path
+
+    @property
+    def next_seq(self) -> int:
+        return self._root.next_seq
+
+    def for_agent(self, agent_id: str) -> AgentAuditLog:
+        return self._root.for_agent(agent_id)
+
+    def append(
+        self, kind: str, payload: dict, *, agent_id: str | None = None
+    ) -> dict:
+        target_agent = self.agent_id if agent_id is None else agent_id
+        return self._root.append(kind, payload, agent_id=target_agent)
+
+    def close(self) -> None:
+        # 视图不拥有底层文件句柄,仅根 AuditLog 负责关闭。
+        return None
+
+
 class AuditLog:
-    """append-only 审计链写入器。
+    """append-only 审计链写入器(R36-A:串行锁保护并发追加与可选 agent_id)。
 
     重开已有文件时扫描到末条记录,从其 seq/hash 继续;末行 JSON 损坏
     (半行写入或人为破坏)时抛 ``ValueError``,拒绝在可疑链上静默续写。
     """
 
-    def __init__(self, path: str | Path):
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        default_agent_id: str | None = None,
+    ):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._default_agent_id = _normalize_agent_id(default_agent_id)
+        self._lock = threading.Lock()
         self._seq, self._prev_hash = self._recover_tail()
         self._fh = open(self.path, "a", encoding="utf-8")  # noqa: SIM115
         # R08(规格 §1):审计链含命令明文与目标信息,权限钉 0600(幂等,
@@ -176,28 +253,51 @@ class AuditLog:
 
     @property
     def next_seq(self) -> int:
-        return self._seq + 1
+        with self._lock:
+            return self._seq + 1
 
-    def append(self, kind: str, payload: dict) -> dict:
-        """追加一条记录并立即 flush(不 fsync;崩溃至多丢末条缓冲)。返回该记录。"""
-        seq = self._seq + 1
-        ts = _utc_now_iso()
-        record = {
-            "seq": seq,
-            "ts": ts,
-            "kind": kind,
-            "payload": payload,
-            "prev_hash": self._prev_hash,
-        }
-        record["hash"] = compute_hash(self._prev_hash, seq, ts, kind, payload)
-        line = json.dumps(record, sort_keys=True, ensure_ascii=False)
-        self._fh.write(line + "\n")
-        self._fh.flush()
-        self._seq, self._prev_hash = seq, record["hash"]
-        return record
+    def for_agent(self, agent_id: str) -> AgentAuditLog:
+        """返回绑定指定 ``agent_id`` 的轻量审计视图(共享本链与串行锁)。"""
+        return AgentAuditLog(self, agent_id)
+
+    def append(
+        self, kind: str, payload: dict, *, agent_id: str | None = None
+    ) -> dict:
+        """串行锁保护下追加一条记录并立即 flush。返回该记录。"""
+        effective_agent = (
+            _normalize_agent_id(agent_id)
+            if agent_id is not None
+            else self._default_agent_id
+        )
+        with self._lock:
+            seq = self._seq + 1
+            ts = _utc_now_iso()
+            record: dict[str, Any] = {
+                "seq": seq,
+                "ts": ts,
+                "kind": kind,
+                "payload": payload,
+                "prev_hash": self._prev_hash,
+            }
+            if effective_agent is not None:
+                record["agent_id"] = effective_agent
+            record["hash"] = compute_hash(
+                self._prev_hash,
+                seq,
+                ts,
+                kind,
+                payload,
+                agent_id=effective_agent,
+            )
+            line = json.dumps(record, sort_keys=True, ensure_ascii=False)
+            self._fh.write(line + "\n")
+            self._fh.flush()
+            self._seq, self._prev_hash = seq, record["hash"]
+            return record
 
     def close(self) -> None:
-        self._fh.close()
+        with self._lock:
+            self._fh.close()
 
     def __enter__(self) -> AuditLog:
         return self
@@ -232,12 +332,20 @@ def _check_chain(path: str | Path) -> list[str]:
                 )
             if record["prev_hash"] != prev_hash:
                 errors.append(f"第 {lineno} 行:prev_hash 与前条 hash 不符(链断裂)")
+            record_agent: str | None = None
+            if "agent_id" in record:
+                raw_agent = record["agent_id"]
+                if not isinstance(raw_agent, str) or not raw_agent.strip():
+                    errors.append(f"第 {lineno} 行:agent_id 非法(须为非空字符串)")
+                else:
+                    record_agent = raw_agent
             recomputed = compute_hash(
                 record["prev_hash"],
                 record["seq"],
                 record["ts"],
                 record["kind"],
                 record["payload"],
+                agent_id=record_agent,
             )
             if recomputed != record["hash"]:
                 errors.append(f"第 {lineno} 行:hash 重算不符(记录被篡改)")

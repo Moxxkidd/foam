@@ -191,12 +191,20 @@ def find_chain_break(audit_path: str | Path) -> ChainBreak | None:
                 reasons.append(f"seq={seq},应为 {expected_seq}(缺条或乱序)")
             if record["prev_hash"] != prev_hash:
                 reasons.append("prev_hash 与前条 hash 不符(链断裂)")
+            record_agent: str | None = None
+            if "agent_id" in record:
+                raw_agent = record["agent_id"]
+                if not isinstance(raw_agent, str) or not raw_agent.strip():
+                    reasons.append("agent_id 非法(须为非空字符串)")
+                else:
+                    record_agent = raw_agent
             recomputed = compute_hash(
                 record["prev_hash"],
                 record["seq"],
                 record["ts"],
                 record["kind"],
                 record["payload"],
+                agent_id=record_agent,
             )
             if recomputed != record["hash"]:
                 reasons.append("hash 重算不符(记录被篡改)")
@@ -218,7 +226,13 @@ def format_record(record: dict[str, Any]) -> str:
     ts = record.get("ts", "?")
     kind = record.get("kind", "?")
     payload = record.get("payload") or {}
-    head = f"[seq {seq:>3}] {ts} "
+    agent_id = record.get("agent_id")
+    agent_tag = (
+        f"[{agent_id}] "
+        if isinstance(agent_id, str) and agent_id and agent_id != "main"
+        else ""
+    )
+    head = f"[seq {seq:>3}] {ts} {agent_tag}"
 
     if kind == KIND_SCOPE_LOADED:
         summary = {

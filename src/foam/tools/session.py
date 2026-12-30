@@ -339,10 +339,39 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "session_handoff",
+        "description": (
+            "将当前代理独占持有的 PTY 会话显式移交给另一个代理(target_agent_id)。"
+            "仅当前持有者可发起移交;移交后原持有者失去该会话读写/关闭权限,"
+            "由目标代理独占。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "要移交的会话 id。",
+                },
+                "target_agent_id": {
+                    "type": "string",
+                    "description": (
+                        "接收该会话独占权的目标 agent_id(如 main 或子代理 id)。"
+                    ),
+                },
+                "note": {
+                    "type": "string",
+                    "description": "可选移交说明(当前工作目录、用户权限、会话状态等)。",
+                },
+            },
+            "required": ["session_id", "target_agent_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "session_list",
         "description": (
-            "列出全部会话:状态(running/exited/closed)、pid、耗时、已落盘"
-            "字节数、待消费的提示事件数、输出路径。"
+            "列出全部会话:状态(running/exited/closed)、持有者 agent_id、pid、"
+            "耗时、已落盘字节数、待消费的提示事件数、输出路径。"
         ),
         "parameters": {
             "type": "object",
@@ -352,6 +381,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _normalize_session_agent_id(agent_id: str) -> str:
+    cleaned = str(agent_id or "").strip()
+    if not _AGENT_ID_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"非法 session agent_id: {agent_id!r}"
+            "(仅允许字母/数字开头的单段标识 [A-Za-z0-9._-])"
+        )
+    return cleaned
 
 
 @dataclass
@@ -366,6 +408,8 @@ class _Session:
     master_fd: int
     started_mono: float
     started_wall: float  # 墙钟时间戳(留给审计/报告消费)
+    owner_agent_id: str = "main"  # R36-A:绑定创建者 agent_id,默认独占
+    handoff_history: list[dict[str, Any]] = field(default_factory=list)
     status: str = "running"  # running / exited / closed
     closing: bool = False  # 我们主动 close 中(区分被杀 closed 与自然退出 exited)
     exit_code: int | None = None
@@ -379,6 +423,33 @@ class _Session:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     data_event: asyncio.Event = field(default_factory=asyncio.Event)
     reader_task: asyncio.Task[None] | None = None
+
+
+class AgentSessionView:
+    """绑定固定 ``agent_id`` 与可选 ``scratch_dir`` 的会话派发视图(R36-A)。
+
+    确保多代理共享同一 ``SessionTool`` 时,每次工具派发的 ``agent_id`` 仅来自
+    harness 信任上下文,LLM 无法经参数伪造他人身份抢占 PTY 会话。
+    """
+
+    def __init__(
+        self,
+        tool: SessionTool,
+        agent_id: str,
+        *,
+        scratch_dir: str | Path | None = None,
+    ) -> None:
+        self._tool = tool
+        self.agent_id = _normalize_session_agent_id(agent_id)
+        self._scratch_dir = Path(scratch_dir).resolve() if scratch_dir else None
+
+    async def dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return await self._tool.dispatch(
+            name,
+            arguments,
+            agent_id=self.agent_id,
+            scratch_dir=self._scratch_dir,
+        )
 
 
 class SessionTool:
@@ -415,20 +486,52 @@ class SessionTool:
 
     # ---------- WP-04 唯一入口 ----------
 
-    async def dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def for_agent(
+        self,
+        agent_id: str,
+        *,
+        scratch_dir: str | Path | None = None,
+    ) -> AgentSessionView:
+        """返回绑定受信任 ``agent_id`` 的派发视图(供主/子代理注册工具)。"""
+        return AgentSessionView(self, agent_id, scratch_dir=scratch_dir)
+
+    async def dispatch(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        agent_id: str = "main",
+        scratch_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
         handlers = {
             "session_open": self.session_open,
             "session_send": self.session_send,
             "session_read": self.session_read,
             "session_close": self.session_close,
+            "session_handoff": self.session_handoff,
             "session_list": self.session_list,
         }
         handler = handlers[name]  # 未知工具名属编程错误,直接 KeyError
-        return await handler(**arguments)
+        clean_args = dict(arguments)
+        # 严禁调用方经 LLM arguments 注入受信任身份/路径字段
+        clean_args.pop("agent_id", None)
+        clean_args.pop("scratch_dir", None)
+        if name == "session_open":
+            return await self.session_open(
+                **clean_args, agent_id=agent_id, scratch_dir=scratch_dir
+            )
+        return await handler(**clean_args, agent_id=agent_id)
 
     # ---------- 工具实现 ----------
 
-    async def session_open(self, command: str) -> dict[str, Any]:
+    async def session_open(
+        self,
+        command: str,
+        *,
+        agent_id: str = "main",
+        scratch_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        owner = _normalize_session_agent_id(agent_id)
         if self._closed:
             return {
                 "error": "会话层已关闭(run 已收尾),拒绝开新会话",
@@ -447,23 +550,40 @@ class SessionTool:
                             f"{len(active)} 个);先 session_close 释放再开。"
                         )
                     }
-                return await self._open_session(command, session_id, epoch)
+                return await self._open_session(
+                    command,
+                    session_id,
+                    epoch,
+                    owner_agent_id=owner,
+                    scratch_dir=scratch_dir,
+                )
         except ExecutionPaused as exc:
             return {"error": str(exc), "session_id": None, "status": "paused"}
 
     async def _open_session(
-        self, command: str, session_id: str, epoch: int | None
+        self,
+        command: str,
+        session_id: str,
+        epoch: int | None,
+        *,
+        owner_agent_id: str = "main",
+        scratch_dir: str | Path | None = None,
     ) -> dict[str, Any]:
         master, slave = pty.openpty()
         _set_winsize(slave, _PTY_ROWS, _PTY_COLS)
+        spawn_kwargs: dict[str, Any] = {
+            "stdin": slave,
+            "stdout": slave,
+            "stderr": slave,
+            "preexec_fn": _acquire_ctty,
+            "term": "xterm-256color",
+        }
+        if scratch_dir is not None and self.executor.boundary is None:
+            spawn_kwargs["scratch_dir"] = scratch_dir
         try:
             proc = await self.executor.spawn(
                 ["bash", "-c", command],
-                stdin=slave,
-                stdout=slave,
-                stderr=slave,
-                preexec_fn=_acquire_ctty,
-                term="xterm-256color",
+                **spawn_kwargs,
             )
         except Exception:
             os.close(master)
@@ -525,19 +645,22 @@ class SessionTool:
             master_fd=master,
             started_mono=time.monotonic(),
             started_wall=time.time(),
+            owner_agent_id=owner_agent_id,
             epoch=epoch,
         )
         self._sessions[session_id] = session
         session.reader_task = asyncio.create_task(self._reader_loop(session, reader))
         result = {
             "session_id": session_id,
+            "owner_agent_id": owner_agent_id,
             "status": "running",
             "pid": proc.pid,
             "output_path": str(recorder.combined_path),
             "sha256": None,
             "note": (
                 "用 session_send 写入(自动补行尾),session_read 读增量输出"
-                "(可带 wait_pattern 等待),session_close 关闭并释放配额。"
+                "(可带 wait_pattern 等待),session_handoff 显式移交给其他代理,"
+                "session_close 关闭并释放配额。"
             ),
         }
         if self.executor.boundary_id is not None:
@@ -554,10 +677,33 @@ class SessionTool:
             }
         return session, None
 
-    async def session_send(self, session_id: str, text: str) -> dict[str, Any]:
+    @staticmethod
+    def _check_owner(
+        session: _Session, agent_id: str, op: str
+    ) -> dict[str, Any] | None:
+        caller = _normalize_session_agent_id(agent_id)
+        if session.owner_agent_id == caller:
+            return None
+        return {
+            "error": (
+                f"拒绝越权执行 {op}:PTY 会话 {session.session_id} 当前由 "
+                f"{session.owner_agent_id} 独占,{caller} 无权操作"
+                "(需持有者先调用 session_handoff 显式移交)"
+            ),
+            "error_kind": "session_ownership_denied",
+            "session_id": session.session_id,
+            "owner_agent_id": session.owner_agent_id,
+            "caller_agent_id": caller,
+        }
+
+    async def session_send(
+        self, session_id: str, text: str, *, agent_id: str = "main"
+    ) -> dict[str, Any]:
         session, err = self._get(session_id)
         if err is not None:
             return err
+        if owner_err := self._check_owner(session, agent_id, "session_send"):
+            return owner_err
         if session.status != "running":
             return {
                 "error": f"会话已结束(status={session.status}),无法写入",
@@ -589,6 +735,7 @@ class SessionTool:
                 }
         return {
             "session_id": session_id,
+            "owner_agent_id": session.owner_agent_id,
             "status": session.status,
             "bytes_written": total,
         }
@@ -600,10 +747,13 @@ class SessionTool:
         wait_pattern: str | None = None,
         timeout_seconds: float | None = None,
         limit: int | None = None,
+        agent_id: str = "main",
     ) -> dict[str, Any]:
         session, err = self._get(session_id)
         if err is not None:
             return err
+        if owner_err := self._check_owner(session, agent_id, "session_read"):
+            return owner_err
         if limit is None:
             limit = self._read_budget
         if limit <= 0:
@@ -675,10 +825,14 @@ class SessionTool:
             "sha256": session.manifest.sha256 if session.manifest else None,
         }
 
-    async def session_close(self, session_id: str) -> dict[str, Any]:
+    async def session_close(
+        self, session_id: str, *, agent_id: str = "main"
+    ) -> dict[str, Any]:
         session, err = self._get(session_id)
         if err is not None:
             return err
+        if owner_err := self._check_owner(session, agent_id, "session_close"):
+            return owner_err
         if session.status == "running":
             session.closing = True
             _kill_process_group(session.proc)
@@ -700,7 +854,53 @@ class SessionTool:
         result["note"] = "会话已关闭,配额释放;原文输出保留在 output_path"
         return result
 
-    async def session_list(self) -> dict[str, Any]:
+    async def session_handoff(
+        self,
+        session_id: str,
+        target_agent_id: str,
+        *,
+        note: str = "",
+        agent_id: str = "main",
+    ) -> dict[str, Any]:
+        """将当前持有者独占的 PTY 会话显式移交给另一个代理(R36-A)。"""
+        session, err = self._get(session_id)
+        if err is not None:
+            return err
+        if owner_err := self._check_owner(session, agent_id, "session_handoff"):
+            return owner_err
+        if session.status == "closed":
+            return {
+                "error": f"会话 {session_id} 已关闭(status=closed),无法移交",
+                "session_id": session_id,
+                "status": session.status,
+            }
+        try:
+            target = _normalize_session_agent_id(target_agent_id)
+        except ValueError as exc:
+            return {"error": str(exc), "session_id": session_id}
+        previous = session.owner_agent_id
+        session.owner_agent_id = target
+        clean_note = str(note or "").strip()
+        session.handoff_history.append(
+            {
+                "from_agent_id": previous,
+                "to_agent_id": target,
+                "note": clean_note,
+                "ts": time.time(),
+            }
+        )
+        return {
+            "handed_off": True,
+            "session_id": session_id,
+            "from_agent_id": previous,
+            "to_agent_id": target,
+            "owner_agent_id": target,
+            "status": session.status,
+            "note": clean_note,
+        }
+
+    async def session_list(self, *, agent_id: str = "main") -> dict[str, Any]:
+        caller = _normalize_session_agent_id(agent_id)
         now = time.monotonic()
         entries = []
         for s in self._sessions.values():
@@ -710,6 +910,8 @@ class SessionTool:
             entries.append(
                 {
                     "session_id": s.session_id,
+                    "owner_agent_id": s.owner_agent_id,
+                    "owned_by_me": s.owner_agent_id == caller,
                     "command": command,
                     "status": s.status,
                     "pid": s.proc.pid,
@@ -721,6 +923,66 @@ class SessionTool:
                 }
             )
         return {"sessions": entries, "count": len(entries)}
+
+    async def close_agent_sessions(self, agent_id: str) -> dict[str, Any]:
+        """仅收割当前仍由指定 ``agent_id`` 持有的会话(已移交他人的会话不受影响)。"""
+        owner = _normalize_session_agent_id(agent_id)
+        targets = [
+            s
+            for s in self._sessions.values()
+            if s.owner_agent_id == owner and s.status != "closed"
+        ]
+        if not targets:
+            return {
+                "cleanup_status": "ok",
+                "remaining_resources": [],
+                "errors": [],
+                "closed_session_ids": [],
+            }
+        errors: list[str] = []
+        for session in targets:
+            if session.status == "running" and not session.done.is_set():
+                session.closing = True
+                try:
+                    _kill_process_group(session.proc)
+                except OSError as exc:
+                    errors.append(f"会话 {session.session_id}: 杀进程组异常: {exc!r}")
+        waits = [s.done.wait() for s in targets if not s.done.is_set()]
+        if waits:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*waits), timeout=CLOSE_REAP_TIMEOUT_SECONDS
+                )
+            except TimeoutError:
+                pass
+        remaining: list[dict[str, Any]] = []
+        closed_ids: list[str] = []
+        for session in targets:
+            if session.done.is_set():
+                if session.status == "running":
+                    session.status = "closed"
+                closed_ids.append(session.session_id)
+            else:
+                remaining.append(
+                    {
+                        "kind": "session",
+                        "session_id": session.session_id,
+                        "owner_agent_id": session.owner_agent_id,
+                        "command": session.command,
+                        "pid": session.proc.pid,
+                        "status": session.status,
+                    }
+                )
+            try:
+                session.transport.close()
+            except OSError:
+                pass
+        return {
+            "cleanup_status": "partial" if (remaining or errors) else "ok",
+            "remaining_resources": remaining,
+            "errors": errors,
+            "closed_session_ids": closed_ids,
+        }
 
     async def retire(self) -> dict[str, Any]:
         """收割当前代际；成功后作废旧 id，但不关闭共享 executor。"""
@@ -855,6 +1117,7 @@ class SessionTool:
             "text": matched.group(0).strip() if matched else "",
             "hint": pattern.hint,
             "offset": session.recorder.bytes_total,
+            "owner_agent_id": session.owner_agent_id,
         }
         session.events.append(event)
         # R07:检测时同步触发审计回调(生成一次触发一次;read 排空不重复)。
@@ -868,6 +1131,7 @@ class SessionTool:
         m = session.manifest
         result: dict[str, Any] = {
             "session_id": session.session_id,
+            "owner_agent_id": session.owner_agent_id,
             "status": session.status,
             "exit_code": session.exit_code,
             "output_path": str(session.recorder.combined_path),
