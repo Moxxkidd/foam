@@ -1415,7 +1415,9 @@ def test_v040_release_journey_target_only_fallback_doctor_and_workbench(
     )
     finished = [r["payload"] for r in records if r["kind"] == "run_finished"]
     assert len(finished) == 1
-    assert finished[0]["budget"]["measured_total_tokens"] == 46  # 4*6 + 10 + 5 + 7
+    # 4*6 + 10 + 5 + 7 + 2(R35-B 结项门检测到未完成看板卡有界拦截一次)
+    assert finished[0]["budget"]["measured_total_tokens"] == 48
+    assert finished[0]["goal_status"] == "partial"
 
     status_data = _status_json(workdir, capsys)
     assert status_data["guard_mode"] == "target_only"

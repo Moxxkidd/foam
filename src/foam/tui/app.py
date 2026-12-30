@@ -75,6 +75,10 @@ from textual.worker import Worker
 from foam import __app_name__, __version__
 from foam.agent.backends.base import ConfigError, LLMBackend
 from foam.agent.budget import BudgetLedger, BudgetLimits, format_budget
+from foam.agent.intent import (
+    parse_objective_intent,
+    seed_initial_task_board,
+)
 from foam.agent.loop import (
     DEFAULT_MAX_CONTEXT_TOKENS,
     FIRST_EVENT_TIMEOUT_SECONDS,
@@ -335,6 +339,7 @@ class TUIConfig:
     pinned_hosts: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     pending_host_confirm: bool = False
     theme: str | None = None
+    intent_confirmation_gate: bool = False
 
     @property
     def home_path(self) -> Path:
@@ -408,9 +413,17 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
         registry.register_module(TOOL_SCHEMAS, bash.dispatch)
         registry.register_module(SESSION_TOOL_SCHEMAS, session.dispatch)
         registry.register_module(STATE_TOOL_SCHEMAS, state.dispatch)
+        intent = parse_objective_intent(
+            ctx.objective,
+            targets=config.targets,
+            instruction=config.instruction,
+            guard_enabled=config.scope is not None,
+            execution_mode=config.execution_mode,
+        )
+        seed_initial_task_board(state.index, intent)
         prompt = build_system_prompt(
             workdir=engagement.paths.root,
-            tool_map_text=render_tool_map(scan_tools()),
+            tool_map_text=render_tool_map(scan_tools(), profile=intent.profile),
             execution_mode=config.execution_mode,
             guard_enabled=config.scope is not None,
             targets=config.targets,
@@ -418,6 +431,7 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             callback_ports=config.callback_ports,
             host_bindings=config.host_bindings,
             scratch_dir=scratch_dir,
+            intent_section=intent.render_prompt_section(),
         )
         heartbeat = HeartbeatWriter(
             engagement.paths.root, run_id="", entry="tui"
@@ -440,6 +454,7 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             max_rounds=config.max_rounds,
             wait_on_finish=config.wait_on_finish,
             budget=ctx.budget,
+            intent=intent,
         )
         heartbeat.run_id = loop._run_id
         heartbeat.start()
@@ -1212,6 +1227,7 @@ class MainScreen(Screen):
                 stop_reason=result.stop_reason or "",
                 error=result.error or "",
                 fatal=msg.fatal or "",
+                goal_status=result.goal_status,
             )
             self._sync_status_views(urgent=True)
             label = {
@@ -1236,6 +1252,7 @@ class MainScreen(Screen):
                     stop_reason=result.stop_reason or "",
                     error=result.error or "",
                     fatal=msg.fatal or "",
+                    goal_status=result.goal_status,
                     engagement_dir=engagement_dir,
                     index_counts=app._last_index_counts,
                     manifest_info=manifest_info,
@@ -1249,6 +1266,7 @@ class MainScreen(Screen):
                 stop_reason=result.stop_reason or "",
                 error=result.error or "",
                 fatal=msg.fatal or "",
+                goal_status=result.goal_status,
                 cleanup_report=msg.cleanup_report or result.cleanup,
                 manifest_info=manifest_info,
                 engagement_dir=engagement_dir,
@@ -1290,6 +1308,10 @@ class MainScreen(Screen):
         loop = self.tui.active_loop
         if command == "/help":
             self.narrative.add_notice("help", _HELP_TEXT)
+        elif command == "/confirm":
+            self.tui.confirm_pending_intent()
+        elif command == "/cancel":
+            self.tui.cancel_pending_intent()
         elif command == "/theme":
             self.tui.handle_theme_command(raw)
         elif command in ("/tasks", "/recent"):
@@ -1956,6 +1978,7 @@ class TuiApp(App[None]):
         # scope 来源谱系(D10 配套):NL 仪式冻结过 → 未启动时可再 /scope 重声明
         # (file 流未启动带参 /scope 一律拒并指引,见 _request_scope_change)。
         self._scope_frozen_via_nl = False
+        self._pending_intent_objective: str | None = None
         self._model_card: ModelPickerCard | None = None
         self._retired_backends: list[LLMBackend] = []
         self._cached_remote_models: tuple[str, ...] | None = None
@@ -2474,6 +2497,88 @@ class TuiApp(App[None]):
 
     # ---------- 输入分派(Q4) ----------
 
+    def confirm_pending_intent(self) -> None:
+        """确认并启动因歧义或高危意图暂挂的首条目标。"""
+        main = self._main
+        if main is None:
+            return
+        pending = self._pending_intent_objective
+        if not pending:
+            main.narrative.add_notice("info", "当前无待确认的目标意图")
+            return
+        self._pending_intent_objective = None
+        self._launch_first_objective(pending, intent_confirmed=True)
+
+    def cancel_pending_intent(self) -> None:
+        """取消暂挂的意图确认,不启动 run。"""
+        main = self._main
+        if main is None:
+            return
+        if not self._pending_intent_objective:
+            main.narrative.add_notice("info", "当前无待确认的目标意图")
+            return
+        self._pending_intent_objective = None
+        main.narrative.add_notice("info", "已取消本次目标启动,可重新输入更明确的目标")
+
+    def _launch_first_objective(
+        self, text: str, *, intent_confirmed: bool = False
+    ) -> None:
+        main = self._main
+        if main is None:
+            return
+        intent = parse_objective_intent(
+            text,
+            targets=self.config.targets,
+            instruction=self.config.instruction,
+            guard_enabled=self.config.scope is not None,
+            execution_mode=self.config.execution_mode,
+        )
+        if not intent_confirmed:
+            main.narrative.add_notice("objective", text)
+            if self.config.scope is None and not (
+                self.config.execution_mode == "protected"
+                or self.config.require_scope_ceremony
+            ):
+                gate_triggered = bool(intent.high_risk_flags) or (
+                    self.config.intent_confirmation_gate and bool(intent.ambiguities)
+                )
+                if gate_triggered:
+                    self._pending_intent_objective = text
+                    main.narrative.add_notice(
+                        "info",
+                        intent.render_confirmation_prompt()
+                        + "\n输入 /confirm 确认启动、/cancel 取消，"
+                        "或直接输入补充后的明确目标。",
+                    )
+                    return
+            if self.config.intent_confirmation_gate and not intent.is_greeting_only:
+                main.narrative.add_notice("info", intent.render_echo())
+
+        if self.config.scope is None:
+            if (
+                self.config.execution_mode == "protected"
+                or self.config.require_scope_ceremony
+            ):
+                # protected 或显式仪式开关仍先冻结边界才启动 loop。
+                self.start_scope_ceremony(text, mode="startup")
+                return
+            # 默认 Target+Instruction 模式直接开跑,不强弹 scope 仪式。
+            self.start_run(text)
+            return
+        if (
+            self.config.execution_mode == "protected"
+            and self.config.pending_host_confirm
+        ):
+            self.start_host_confirm_ceremony(text)
+            return
+        if self._scope_frozen_via_nl:
+            prepared = self._prepare_nl_run_engagement(text)
+        else:
+            prepared = self._prepare_file_run_engagement(text)
+        if prepared is False:
+            return
+        self.start_run(text)
+
     def submit_text(self, text: str) -> None:
         """输入框提交:斜杠命令 / objective(首条)/ 插话。"""
         main = self._main
@@ -2493,37 +2598,17 @@ class TuiApp(App[None]):
             )
             return
         if self.run_handle is None:
-            main.narrative.add_notice("objective", text)
-            if self.config.scope is None:
-                if (
-                    self.config.execution_mode == "protected"
-                    or self.config.require_scope_ceremony
-                ):
-                    # protected 或显式仪式开关仍先冻结边界才启动 loop。
-                    self.start_scope_ceremony(text, mode="startup")
+            if self._pending_intent_objective is not None:
+                low = text.lower()
+                if low in ("y", "yes", "确认", "是"):
+                    self.confirm_pending_intent()
                     return
-                # 默认 Target+Instruction 模式直接开跑,不强弹 scope 仪式。
-                self.start_run(text)
-                return
-            if (
-                self.config.execution_mode == "protected"
-                and self.config.pending_host_confirm
-            ):
-                self.start_host_confirm_ceremony(text)
-                return
-            if self._scope_frozen_via_nl:
-                # NL 冻结后首条消息:先把 run engagement 预备齐(meta 对账+
-                # 动态段),再 start_run 幂等复开——生产 eager_task_factory
-                # 下 create_task 同步开跑,开跑后再写段首轮上下文只剩占位
-                # (第二轮对抗审查修复)。
-                prepared = self._prepare_nl_run_engagement(text)
-            else:
-                # R02-C(E07 收口):file 流同样在 start_run 前同一同步块备好
-                # engagement + 动态段,首轮上下文即含真实规则
-                prepared = self._prepare_file_run_engagement(text)
-            if prepared is False:
-                return
-            self.start_run(text)
+                if low in ("n", "no", "取消", "否"):
+                    self.cancel_pending_intent()
+                    return
+                # 输入新目标替换旧模糊输入并重新解析
+                self._pending_intent_objective = None
+            self._launch_first_objective(text)
             return
         loop = self.active_loop
         if loop is None:
@@ -4347,6 +4432,7 @@ def main(args) -> int:
         pinned_hosts=pinned_hosts,
         pending_host_confirm=pending_host_confirm,
         theme=getattr(args, "theme", None),
+        intent_confirmation_gate=True,
         **kwargs,
     )
     return run_tui(config)

@@ -75,6 +75,13 @@ from foam.agent.budget import (
     BudgetLimits,
     validate_wrapup_thresholds,
 )
+from foam.agent.intent import (
+    KIND_CLOSING_GATE,
+    ParsedIntent,
+    evaluate_goal_status,
+    inspect_closing_gaps,
+    render_closing_gate_reminder,
+)
 from foam.agent.prompts import (
     ENGAGEMENT_FILENAME,
     build_engagement_message,
@@ -811,6 +818,7 @@ class RunResult:
     budget: dict[str, Any] | None = None
     stop_reason: str | None = None
     cleanup: dict[str, Any] | None = None
+    goal_status: str | None = None
 
 
 class _BudgetStop(Exception):
@@ -881,6 +889,7 @@ class AgentLoop:
         fallback: FallbackTarget | None = None,
         wrapup_remaining_ratio: float = DEFAULT_WRAPUP_REMAINING_RATIO,
         wrapup_remaining_rounds: int = DEFAULT_WRAPUP_REMAINING_ROUNDS,
+        intent: ParsedIntent | None = None,
     ) -> None:
         if first_event_timeout <= 0:
             raise ValueError("首事件超时必须为正(默认 30s,见 K3 实测)")
@@ -985,6 +994,9 @@ class AgentLoop:
         self._wrapup_reminder_emitted = False
         self._recorded_loot = False
         self._recorded_finding = False
+        self._intent = intent
+        self._had_tool_calls = False
+        self._closing_gate_interceptions = 0
         # tool_call_id → (output_path, sha256):压缩占位要用的落盘线索
         self._result_hints: dict[str, tuple[str, str]] = {}
         # R32-B:首次触发两阶段压缩且绑定 Index 后置 True,每轮原地刷新免压缩锚点
@@ -1393,19 +1405,19 @@ class AgentLoop:
         ]
         self._write_budget_limit_changes()
         self._max_context_tokens = self._budget.limits.context_tokens
-        self._audit.append(
-            KIND_RUN_STARTED,
-            {
-                "objective": objective,
-                "provider": self._backend.provider,
-                "workdir": str(self._workdir),
-                "run_id": self._run_id,  # R06 决策 5:纯追加字段,重放兼容
-                "guard_mode": (
-                    "scope_guard" if self._scope is not None else "target_only"
-                ),
-                "budget_opening": self._budget.snapshot(),
-            },
-        )
+        started_payload: dict[str, Any] = {
+            "objective": objective,
+            "provider": self._backend.provider,
+            "workdir": str(self._workdir),
+            "run_id": self._run_id,  # R06 决策 5:纯追加字段,重放兼容
+            "guard_mode": (
+                "scope_guard" if self._scope is not None else "target_only"
+            ),
+            "budget_opening": self._budget.snapshot(),
+        }
+        if self._intent is not None:
+            started_payload["intent"] = self._intent.to_audit_payload()
+        self._audit.append(KIND_RUN_STARTED, started_payload)
         self._budget.start_run()
         self._reschedule_wall_time_timer()
         try:
@@ -1480,8 +1492,16 @@ class AgentLoop:
             cleanup = await self._reap_shielded()
         drain_report = await self._drain_job_exits_shielded()  # R06-C 排空
         self._budget.finish_run()
+        unreg_loot = self._list_unregistered_loot_files()
+        computed_goal_status = evaluate_goal_status(
+            result.status,
+            index=self._index,
+            unregistered_loot_files=unreg_loot,
+            had_tool_calls=self._had_tool_calls,
+        )
         result = dataclasses.replace(
             result,
+            goal_status=computed_goal_status,
             budget=self._budget.snapshot(
                 context_tokens=estimate_tokens(self._messages)
             ),
@@ -1493,9 +1513,7 @@ class AgentLoop:
             {
                 "status": result.status,
                 "stop_reason": result.stop_reason,
-                "goal_status": (
-                    "unfinished" if result.status == "stopped" else "unknown"
-                ),
+                "goal_status": computed_goal_status,
                 "rounds": result.rounds,
                 "input_tokens": result.input_tokens,
                 "output_tokens": result.output_tokens,
@@ -1577,6 +1595,8 @@ class AgentLoop:
                         return await self._finalize_killed()
                     if self._finish_requested:
                         return self._build_finished_result()
+                    continue
+                if self._maybe_intercept_premature_finish():
                     continue
                 return self._build_finished_result(summary=outcome.text)
 
@@ -1865,6 +1885,7 @@ class AgentLoop:
         if self._dispatch_stopped:
             return {"error": "run 已收尾,派发已停止;该工具调用未执行(R03)"}
         self._raise_budget_stop()
+        self._had_tool_calls = True
         self._observer.on_tool_call(call)
         if call.name == "run_command":
             command = call.arguments.get("command")
@@ -2663,6 +2684,46 @@ class AgentLoop:
         projected = estimate_tokens([*self._messages, extra_message])
         return projected <= self._max_context_tokens
 
+    def _maybe_intercept_premature_finish(self) -> bool:
+        """R35-B 结项自检门:模型拟无 tool_call 结束时有界拦截至多一次并提醒收尾。"""
+        if self._closing_gate_interceptions >= 1:
+            return False
+        if self._kill_requested or self._finish_requested:
+            return False
+        if self._intent is not None and self._intent.is_greeting_only:
+            return False
+        context_tokens = estimate_tokens(self._messages)
+        if self._budget.exhaustion(context_tokens=context_tokens) is not None:
+            return False
+        unreg_loot = self._list_unregistered_loot_files()
+        gaps = inspect_closing_gaps(
+            self._index, unregistered_loot_files=unreg_loot
+        )
+        should_intercept = bool(
+            gaps.pending_high_priority_tasks
+            or gaps.unregistered_loot_files
+            or (self._intent is not None and gaps.unverified_vulns)
+        )
+        if not should_intercept:
+            return False
+        reminder = Message.user(
+            render_closing_gate_reminder(gaps, trigger="premature_finish")
+        )
+        if not self._fits_context_budget(reminder):
+            return False
+        self._closing_gate_interceptions += 1
+        self._audit.append(
+            KIND_CLOSING_GATE,
+            {
+                "trigger": "premature_finish",
+                "intercepted": True,
+                "run_id": self._run_id,
+                **gaps.to_audit_payload(),
+            },
+        )
+        self._messages.append(reminder)
+        return True
+
     def _maybe_guide_budget(self) -> None:
         if self._budget_guidance_emitted and self._wrapup_reminder_emitted:
             return
@@ -2674,16 +2735,32 @@ class AgentLoop:
             )
             if wrapup_dims:
                 missing, unreg_loot = self._pending_evidence_gaps()
-                if missing:
+                gaps = inspect_closing_gaps(
+                    self._index, unregistered_loot_files=unreg_loot
+                )
+                has_board_or_intent_gaps = bool(gaps.pending_high_priority_tasks) or (
+                    self._intent is not None and bool(gaps.unverified_vulns)
+                )
+                if missing or has_board_or_intent_gaps:
                     snapshot = self._budget.snapshot(context_tokens=context_tokens)
-                    reminder = Message.user(
-                        self._render_wrapup_reminder(
+                    use_board_gate = bool(gaps.pending_high_priority_tasks) or (
+                        not missing and has_board_or_intent_gaps
+                    )
+                    reminder_text = (
+                        render_closing_gate_reminder(
+                            gaps,
+                            trigger="budget_threshold",
+                            budget_dimensions=wrapup_dims,
+                        )
+                        if use_board_gate
+                        else self._render_wrapup_reminder(
                             wrapup_dims, snapshot, missing, unreg_loot
                         )
                     )
+                    reminder = Message.user(reminder_text)
                     if not self._fits_context_budget(reminder):
                         return
-                    # R33:精确注入一次有界收尾证据/loot 提醒,并同步置位防刷屏
+                    # R33/R35-B:精确注入一次有界收尾证据/看板提醒,并同步置位防刷屏
                     self._wrapup_reminder_emitted = True
                     self._budget_guidance_emitted = True
                     self._audit.append(
@@ -2693,10 +2770,25 @@ class AgentLoop:
                             "stage": "wrapup_evidence",
                             "missing": missing,
                             "unregistered_loot_count": len(unreg_loot),
+                            "pending_high_priority_count": len(
+                                gaps.pending_high_priority_tasks
+                            ),
+                            "unverified_vuln_count": len(gaps.unverified_vulns),
                             "budget": snapshot,
                             "run_id": self._run_id,
                         },
                     )
+                    if use_board_gate:
+                        self._audit.append(
+                            KIND_CLOSING_GATE,
+                            {
+                                "trigger": "budget_threshold",
+                                "intercepted": False,
+                                "dimensions": list(wrapup_dims),
+                                "run_id": self._run_id,
+                                **gaps.to_audit_payload(),
+                            },
+                        )
                     self._messages.append(reminder)
                     return
         if self._budget_guidance_emitted:

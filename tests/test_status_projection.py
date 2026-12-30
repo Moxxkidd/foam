@@ -881,7 +881,7 @@ async def test_failure_and_stop_show_preserved_results_and_actions(
         assert app._final_result.status == case
         snap = main.status_projection.snapshot()
         assert snap.run_state == case
-        assert snap.goal_status == ("unfinished" if case == "stopped" else "unknown")
+        assert snap.goal_status == "unfinished"
 
         recovery = notices_containing(main, "已保全产物")[-1].content
         eng_dir = str(app.engagement.paths.root)

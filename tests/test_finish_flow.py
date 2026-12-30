@@ -107,7 +107,7 @@ async def test_finish_twice_single_terminal_event(tmp_path: Path) -> None:
         finished_recs = [r for r in records if r["kind"] == "run_finished"]
         assert len(finished_recs) == 1
         assert finished_recs[0]["payload"]["run_id"] == loop._run_id
-        assert finished_recs[0]["payload"]["goal_status"] == "unknown"
+        assert finished_recs[0]["payload"]["goal_status"] == "unfinished"
         assert verify(app_a.engagement.paths.audit_jsonl)
         assert (root / "evidence" / f"manifest-{loop._run_id}.json").is_file()
         assert (root / "evidence" / f"summary-{loop._run_id}.md").is_file()
@@ -339,7 +339,7 @@ async def test_finish_without_model(tmp_path: Path) -> None:
         summary_text = main.query_one("#terminal-summary-text", Static).content
         assert "finished" in summary_text
         assert "正常结束 ≠ 达成目标" in summary_text
-        assert "goal_status=unknown" in summary_text
+        assert "goal_status=unfinished" in summary_text
         assert "cleanup_status=ok" in summary_text
         assert "未外部锚定" in summary_text
         assert "%" not in summary_text
@@ -549,7 +549,7 @@ async def test_emergency_kill_and_missing_terminal_paths(
         await wait_for(lambda: main_a.query_one("#terminal-bar").display)
         summary_a = main_a.query_one("#terminal-summary-text", Static).content
         assert "killed" in summary_a
-        assert "goal_status=unknown" in summary_a
+        assert "goal_status=unfinished" in summary_a
         assert not main_a.query_one("#btn-terminal-result", Button).disabled
         recs = audit_records(app_a)
         kinds = [r["kind"] for r in recs]

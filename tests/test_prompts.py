@@ -497,3 +497,24 @@ def test_r35a_top25_tool_map_injection_brand_free_and_level3():
             assert __app_name__ not in prompt
             assert __app_name__.lower() not in prompt.lower()
             assert "kali" not in prompt.lower()
+
+
+def test_r35b_intent_section_injection_preserves_snapshot_and_brand_free():
+    """R35-B:注入意图与成功标准段零品牌字面量且缺省不影响既有快照。"""
+    from foam.agent.intent import parse_objective_intent
+
+    assert build_default() == EXPECTED_SYSTEM_PROMPT
+    intent = parse_objective_intent("测试 http://192.0.2.10:3000 API 接口越权")
+    section = intent.render_prompt_section()
+    for guard_enabled in (True, False):
+        prompt = build_system_prompt(
+            intent_section=section,
+            guard_enabled=guard_enabled,
+            **FIXED,
+        )
+        assert "# 任务意图与成功标准" in prompt
+        assert "web_api" in prompt
+        assert "http://192.0.2.10:3000" in prompt
+        assert __app_name__ not in prompt
+        assert __app_name__.lower() not in prompt.lower()
+        assert "kali" not in prompt.lower()

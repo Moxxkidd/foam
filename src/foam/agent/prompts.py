@@ -326,6 +326,7 @@ def build_system_prompt(
     callback_ports: Sequence[int] = (),
     host_bindings: Sequence[Any] = (),
     scratch_dir: str | Path | None = None,
+    intent_section: str = "",
 ) -> str:
     """构造 system prompt。
 
@@ -385,6 +386,8 @@ def build_system_prompt(
             f"{inbound_line}"
             f"{scope_line}"
         )
+    if intent_section and intent_section.strip():
+        tool_map_section += f"\n\n{intent_section.strip()}"
     workspace_guidance = _render_workspace_guidance(
         workdir,
         execution_mode=execution_mode,

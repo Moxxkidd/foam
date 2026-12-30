@@ -143,6 +143,11 @@ from foam.agent.backends.openai_compat import (
 )
 from foam.agent.backends.openai_compat import OpenAICompatBackend
 from foam.agent.budget import BudgetLedger, BudgetLimits, format_budget
+from foam.agent.intent import (
+    ParsedIntent,
+    parse_objective_intent,
+    seed_initial_task_board,
+)
 from foam.agent.loop import (
     AgentLoop,
     FallbackTarget,
@@ -1048,10 +1053,31 @@ class _Runtime(RunRuntime):
     """一次 run/resume 的装配产物(R03:资源句柄集归 RunRuntime,close_run 收口)。"""
 
     toolmap_line: str = ""
+    intent: ParsedIntent | None = None
     #: 装配时落链的 scope_loaded 记录(R02:仅 --objective 覆盖时的提交标记点)。
     scope_loaded_record: dict[str, Any] | None = None
     #: 装配时落链的 target_declared 记录(无 scope 时 --objective 覆盖锚点)。
     target_declared_record: dict[str, Any] | None = None
+
+
+def _confirm_intent_gate(
+    intent: ParsedIntent,
+    *,
+    interactive: bool,
+    input_fn: Callable[[str], str] = input,
+) -> bool:
+    """R35-B 启动前意图确认门:清晰输入直接放行,歧义/高危交互核对(不绕过 scope 冻结)。"""
+    needs_prompt = bool(intent.ambiguities or intent.high_risk_flags)
+    if not needs_prompt:
+        return True
+    print(f"[intent][确认提示]\n{intent.render_confirmation_prompt()}", flush=True)
+    if not interactive:
+        return True
+    try:
+        answer = input_fn("确认按上述目标继续执行？[y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in ("y", "yes", "是", "确认")
 
 
 def _resolve_execution_mode(args: argparse.Namespace) -> str:
@@ -1450,12 +1476,23 @@ def _assemble_runtime(
     registry.register_module(BASH_TOOL_SCHEMAS, bash.dispatch)
     registry.register_module(SESSION_TOOL_SCHEMAS, session.dispatch)
     registry.register_module(STATE_TOOL_SCHEMAS, state.dispatch)
-    # WP-08 接线:启动盘点一次(~137 次 which,毫秒级),地图注入 prompt;
-    # 阶段跟踪主环尚无,current_phase 一律 None(见 WP-08 日志接线节)。
+    # WP-08 / R35-A / R35-B 接线:意图结构化解析 + 初始看板播种 + 场景加权 Top 25 地图
+    objective_text = (
+        getattr(args, "objective", "")
+        or str(engagement.metadata().get("objective") or "")
+    )
+    intent = parse_objective_intent(
+        objective_text,
+        targets=cleaned_targets,
+        instruction=cleaned_inst,
+        guard_enabled=scope is not None,
+        execution_mode=args.execution_mode,
+    )
+    seed_initial_task_board(state.index, intent)
     scan = scan_tools()
     system_prompt = build_system_prompt(
         workdir=engagement.paths.root,
-        tool_map_text=render_tool_map(scan),
+        tool_map_text=render_tool_map(scan, profile=intent.profile),
         execution_mode=args.execution_mode,
         guard_enabled=scope is not None,
         targets=cleaned_targets,
@@ -1463,6 +1500,7 @@ def _assemble_runtime(
         callback_ports=callback_ports,
         host_bindings=host_bindings,
         scratch_dir=scratch_dir,
+        intent_section=intent.render_prompt_section(),
     )
     loop_kwargs: dict[str, Any] = {}
     if args.max_context_tokens is not None:
@@ -1490,13 +1528,17 @@ def _assemble_runtime(
         max_rounds=args.max_rounds or 0,
         budget=budget or _budget_from_args(args),
         fallback=fallback,
+        intent=intent,
         **loop_kwargs,
     )
     heartbeat.run_id = loop._run_id
     heartbeat.start()
     runtime.loop = loop
     runtime.toolmap_line = render_startup_line(scan)
+    runtime.intent = intent
     runtime.backend = backend
+    if not intent.is_greeting_only:
+        print(f"[intent] {intent.render_echo()}", flush=True)
     if runtime.boundary is not None:
         cb_suffix = (
             f" callback_ports={CALLBACK_PROTOCOL}:"
@@ -1585,7 +1627,9 @@ async def _drive(
         if result.budget is not None
         else f"tokens 输入 {result.input_tokens} / 输出 {result.output_tokens}"
     )
-    goal_status = "unfinished" if result.status == "stopped" else "unknown"
+    goal_status = result.goal_status or (
+        "unfinished" if result.status == "stopped" else "unknown"
+    )
     print(
         f"\n[run {result.status}] {result.rounds} 轮 · "
         f"goal_status={goal_status} · "
@@ -1796,6 +1840,20 @@ async def _cmd_run(args: argparse.Namespace, backend_factory: BackendFactory) ->
         except BoundaryError as exc:
             print(_format_protected_boundary_error(exc), file=sys.stderr)
             return EXIT_ERROR
+
+    pre_intent = parse_objective_intent(
+        args.objective,
+        targets=targets,
+        instruction=instruction,
+        guard_enabled=scope is not None,
+        execution_mode=args.execution_mode,
+    )
+    if not _confirm_intent_gate(
+        pre_intent,
+        interactive=sys.stdin.isatty() and sys.stdout.isatty(),
+    ):
+        print("[intent] 操作员取消执行。", file=sys.stderr)
+        return EXIT_USAGE
 
     try:
         fallback = _resolve_fallback_target(args, backend_factory)

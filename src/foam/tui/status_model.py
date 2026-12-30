@@ -75,9 +75,11 @@ _WAITING_LABELS: dict[str, str] = {
 }
 
 _GOAL_LABELS: dict[str, str] = {
-    "unknown": "unknown(未独立验证)",
-    "in_progress": "进行中(未判定达成)",
+    "achieved": "achieved(目标已达成)",
+    "partial": "partial(部分完成/待闭环)",
     "unfinished": "unfinished(目标未完成)",
+    "in_progress": "进行中(未判定达成)",
+    "unknown": "unknown(未独立验证)",
 }
 
 
@@ -575,6 +577,7 @@ class RunStatusProjection:
         stop_reason: str = "",
         error: str = "",
         fatal: str = "",
+        goal_status: str | None = None,
         source: str = "loop.run_finished",
     ) -> None:
         ts = self._tick()
@@ -587,25 +590,32 @@ class RunStatusProjection:
         self._error_detail = error or fatal
         self._waiting_reason = "ended"
 
+        default_goal = "unfinished" if status == "stopped" else "unknown"
+        resolved_goal = (
+            goal_status
+            if goal_status in ("achieved", "partial", "unfinished", "unknown")
+            else default_goal
+        )
+
         if status == "finished":
             self._run_state = "finished"
-            self._goal_status = "unknown"
+            self._goal_status = resolved_goal
             self._reason = "run 已正常完成"
         elif status == "stopped":
             self._run_state = "stopped"
-            self._goal_status = "unfinished"
+            self._goal_status = resolved_goal
             self._reason = self._error_detail or "预算停止(目标未完成)"
         elif status == "killed":
             self._run_state = "killed"
-            self._goal_status = "unknown"
+            self._goal_status = resolved_goal
             self._reason = self._error_detail or "操作员终止(killed)"
         elif status == "error" or fatal:
             self._run_state = "error"
-            self._goal_status = "unknown"
+            self._goal_status = resolved_goal
             self._reason = self._error_detail or "run 异常终止"
         elif status == "cancelled":
             self._run_state = "cancelled"
-            self._goal_status = "unknown"
+            self._goal_status = resolved_goal
             self._reason = self._error_detail or "run 已取消"
         else:
             self._run_state = "unknown"
@@ -730,7 +740,15 @@ def format_sidebar_activity_lines(snap: RunViewSnapshot) -> list[tuple[str, str]
 
     if snap.run_state in _TERMINAL_STATES or snap.goal_status != "in_progress":
         goal_text = _GOAL_LABELS.get(snap.goal_status, snap.goal_status)
-        goal_style = "yellow" if snap.goal_status == "unfinished" else "dim"
+        goal_style = (
+            "green"
+            if snap.goal_status == "achieved"
+            else (
+                "yellow"
+                if snap.goal_status in ("unfinished", "partial")
+                else "dim"
+            )
+        )
         lines.append((f"目标:{_clip_line(goal_text, 23)}", goal_style))
 
     if snap.reason:
@@ -795,17 +813,23 @@ def format_failure_recovery_notice(
     stop_reason: str = "",
     error: str = "",
     fatal: str = "",
+    goal_status: str | None = None,
     engagement_dir: str = "",
     index_counts: dict[str, int] | None = None,
     manifest_info: dict[str, Any] | None = None,
 ) -> str:
     """生成失败/停止/kill 终态的保全结果与可选操作提示(不输出无依据百分比)。"""
+    resolved_goal = (
+        goal_status
+        if goal_status in ("achieved", "partial", "unfinished", "unknown")
+        else ("unfinished" if status == "stopped" else "unknown")
+    )
     headline = {
-        "stopped": "预算停止(goal_status=unfinished, 目标未完成)",
-        "killed": "运行已由操作员终止(goal_status=unknown)",
-        "error": "运行因错误停止(goal_status=unknown)",
-        "cancelled": "运行被取消(goal_status=unknown)",
-    }.get(status, f"运行异常结束 status={status}(goal_status=unknown)")
+        "stopped": f"预算停止(goal_status={resolved_goal}, 目标未完成)",
+        "killed": f"运行已由操作员终止(goal_status={resolved_goal})",
+        "error": f"运行因错误停止(goal_status={resolved_goal})",
+        "cancelled": f"运行被取消(goal_status={resolved_goal})",
+    }.get(status, f"运行异常结束 status={status}(goal_status={resolved_goal})")
     lines = [headline]
     cause = error or fatal or stop_reason
     if cause:
@@ -971,13 +995,19 @@ def build_terminal_summary(
     stop_reason: str = "",
     error: str = "",
     fatal: str = "",
+    goal_status: str | None = None,
     cleanup_report: dict[str, Any] | None = None,
     manifest_info: dict[str, Any] | None = None,
     engagement_dir: str = "",
     can_open_result: bool | None = None,
 ) -> TerminalSummaryView:
-    """汇总 R03 cleanup + R09 manifest + R12 goal_status 的紧凑四维终态摘要。"""
-    goal_status = "unfinished" if completion_status == "stopped" else "unknown"
+    """汇总 R03 cleanup + R09 manifest + R12/R35 goal_status 的紧凑四维终态摘要。"""
+    default_goal = "unfinished" if completion_status == "stopped" else "unknown"
+    resolved_goal = (
+        goal_status
+        if goal_status in ("achieved", "partial", "unfinished", "unknown")
+        else default_goal
+    )
     completion_label = {
         "finished": "finished(正常结束 ≠ 达成目标)",
         "stopped": f"stopped(预算停止 · reason={stop_reason or 'budget'})",
@@ -1020,11 +1050,15 @@ def build_terminal_summary(
     else:
         evidence_label = "无终态证据记录(unverified)"
 
-    goal_label = (
-        "unfinished(预算耗尽,目标未完成)"
-        if goal_status == "unfinished"
-        else "unknown(未独立验证达成)"
-    )
+    goal_label = {
+        "achieved": "achieved(看板与证据已闭环)",
+        "partial": "partial(部分完成,仍有待闭环项)",
+        "unfinished": (
+            "unfinished(预算耗尽,目标未完成)"
+            if completion_status == "stopped"
+            else "unfinished(目标未完成)"
+        ),
+    }.get(resolved_goal, "unknown(未独立验证达成)")
 
     lines = [
         (
@@ -1057,7 +1091,7 @@ def build_terminal_summary(
     )
     return TerminalSummaryView(
         completion_status=completion_status,
-        goal_status=goal_status,
+        goal_status=resolved_goal,
         cleanup_status=cleanup_state,
         evidence_status=evidence_label,
         text="\n".join(lines),
