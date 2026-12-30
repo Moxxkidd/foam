@@ -102,6 +102,7 @@ from foam.guard.audit import (
     KIND_OWNERSHIP_DENIED,
     KIND_SESSION_OP,
     KIND_SESSION_PROMPT,
+    KIND_SUBAGENT_LIFECYCLE,
     AuditLog,
     llm_meta,
 )
@@ -902,6 +903,12 @@ class AgentLoop:
         wrapup_remaining_ratio: float = DEFAULT_WRAPUP_REMAINING_RATIO,
         wrapup_remaining_rounds: int = DEFAULT_WRAPUP_REMAINING_ROUNDS,
         intent: ParsedIntent | None = None,
+        is_subagent: bool = False,
+        parent_run_id: str | None = None,
+        role: str | None = None,
+        rate_limiter: Any = None,
+        orchestrator: Any = None,
+        on_budget_exhausted: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         if first_event_timeout <= 0:
             raise ValueError("首事件超时必须为正(默认 30s,见 K3 实测)")
@@ -959,6 +966,11 @@ class AgentLoop:
             self._session.on_prompt = self._audit_session_prompt
         self._engagement = engagement
         self._index = index
+        self._is_subagent = bool(is_subagent)
+        self._role = str(role or "").strip() or None
+        self._rate_limiter = rate_limiter
+        self._orchestrator = orchestrator
+        self._on_budget_exhausted = on_budget_exhausted
         self._operator = operator
         self._last_phase: str | None = None  # 已对外通知的阶段(WP-09)
         self._keep_recent = max(0, keep_recent_messages)
@@ -1021,7 +1033,16 @@ class AgentLoop:
         # R32-B:首次触发两阶段压缩且绑定 Index 后置 True,每轮原地刷新免压缩锚点
         self._fact_anchor_active = False
         # R06:run 标识(决策 5)——run_started 与 job_exit 审计载荷携带(纯追加)。
-        self._run_id = uuid.uuid4().hex[:12]
+        # R36-B:子代理共享父 run_id,不冒充顶层 run_started/run_finished。
+        self._run_id = (
+            str(parent_run_id).strip()
+            if (self._is_subagent and parent_run_id and str(parent_run_id).strip())
+            else uuid.uuid4().hex[:12]
+        )
+        if self._orchestrator is not None and hasattr(
+            self._orchestrator, "bind_main_loop"
+        ):
+            self._orchestrator.bind_main_loop(self)
         # R06:后台终态事件消费(决策 3)——bash 与 index 都在时接线完成回调;
         # 任务集供 _finish 排空(R06-C);pending 字典登记未消费完成的事件。
         self._job_exit_tasks: set[asyncio.Task[None]] = set()
@@ -1071,10 +1092,12 @@ class AgentLoop:
             self._wake.set()  # 唤醒 idle 待命(WP-09 更正当);pause 等待有复查,误唤醒安全
 
     def pause(self) -> None:
-        """请求暂停:当前 turn 跑完后停在下一边界。"""
+        """请求暂停:当前 turn 跑完后停在下一边界(主代理联动暂停全部活跃子代理)。"""
         if not self._pause_requested:
             self._pause_requested = True
             self._emit_pause_requested(True, "operator_pause")
+        if self._orchestrator is not None:
+            self._orchestrator.pause_all()
 
     def resume(self) -> None:
         was_requested = self._pause_requested
@@ -1082,6 +1105,8 @@ class AgentLoop:
         self._wake.set()
         if was_requested and self._status != "paused":
             self._emit_pause_requested(False, "operator_resume")
+        if self._orchestrator is not None:
+            self._orchestrator.resume_all()
 
     def expand_budget(self, dimension: str, value: Any) -> dict[str, Any] | None:
         change = self._budget.change_limit(
@@ -1115,6 +1140,8 @@ class AgentLoop:
         self._cancel_wall_time_timer()
         self._kill_requested = True
         self._kill_reason = reason
+        if self._orchestrator is not None:
+            self._orchestrator.request_kill_all(reason)
         self._wake.set()  # 唤醒 pause 等待,让边界看到 kill
         task = self._run_task
         if task is not None and not task.done():
@@ -1264,6 +1291,10 @@ class AgentLoop:
         if self._status in ("finished", "stopped", "killed", "error", "cancelled"):
             raise RuntimeError("run 已终态,不可切换后端")
         self._backend = backend
+        if self._orchestrator is not None and hasattr(
+            self._orchestrator, "set_main_backend"
+        ):
+            self._orchestrator.set_main_backend(backend)
 
     async def replace_scope(
         self,
@@ -1284,6 +1315,8 @@ class AgentLoop:
             )
             if boundary is None:
                 self._scope = scope
+                if self._orchestrator is not None:
+                    self._orchestrator.update_scope(scope)
                 return
             old_ports = tuple(getattr(boundary, "callback_ports", ()) or ())
             old_bindings = tuple(getattr(boundary, "host_bindings", ()) or ())
@@ -1291,6 +1324,12 @@ class AgentLoop:
             try:
                 async with self._executor.generation_transition():
                     await asyncio.to_thread(boundary.retire_generation)
+                    if self._orchestrator is not None:
+                        orch_report = await self._orchestrator.retire_generation()
+                        if orch_report.get("cleanup_status") != "ok":
+                            raise RuntimeError(
+                                f"子代理池旧代际收割未完成: {orch_report}"
+                            )
                     for label, tool in (
                         ("bash", self._bash),
                         ("session", self._session),
@@ -1318,6 +1357,8 @@ class AgentLoop:
                     if self._dispatch_stopped:
                         raise RuntimeError("run 正在收尾,拒绝恢复新代际")
                     self._scope = scope
+                    if self._orchestrator is not None:
+                        self._orchestrator.resume_generation(scope)
                     effective = getattr(boundary, "effective_cidrs", None)
                     bound_cidrs = [
                         str(net)
@@ -1393,6 +1434,8 @@ class AgentLoop:
                         self._bash.on_job_exit = self._schedule_job_exit
             except Exception as exc:
                 self._dispatch_stopped = True
+                if self._orchestrator is not None:
+                    self._orchestrator.request_kill_all("scope 热收窄失败")
                 self._executor.close()
                 self._scope_failure = f"scope 热收窄失败,run 终止: {exc}"
                 self._dispatch_gate.set()
@@ -1416,28 +1459,52 @@ class AgentLoop:
         self._run_task = asyncio.current_task()  # type: ignore[assignment]
         self._objective = objective
         self._set_status("running")
-        self._ensure_engagement_file()
-        self._messages = [
-            Message.system(self._system_prompt),
-            Message.system(build_engagement_message(self._read_engagement())),
-            Message.user(objective),
-        ]
+        if self._is_subagent:
+            self._messages = [
+                Message.system(self._system_prompt),
+                Message.user(objective),
+            ]
+        else:
+            self._ensure_engagement_file()
+            self._messages = [
+                Message.system(self._system_prompt),
+                Message.system(build_engagement_message(self._read_engagement())),
+                Message.user(objective),
+            ]
         self._write_budget_limit_changes()
         self._max_context_tokens = self._budget.limits.context_tokens
-        started_payload: dict[str, Any] = {
-            "objective": objective,
-            "provider": self._backend.provider,
-            "workdir": str(self._workdir),
-            "run_id": self._run_id,  # R06 决策 5:纯追加字段,重放兼容
-            "guard_mode": (
-                "scope_guard" if self._scope is not None else "target_only"
-            ),
-            "budget_opening": self._budget.snapshot(),
-        }
-        if self._intent is not None:
-            started_payload["intent"] = self._intent.to_audit_payload()
-        self._audit.append(KIND_RUN_STARTED, started_payload)
-        self._budget.start_run()
+        if self._is_subagent:
+            self._audit.append(
+                KIND_SUBAGENT_LIFECYCLE,
+                {
+                    "action": "started",
+                    "agent_id": self._agent_id,
+                    "role": self._role,
+                    "objective": objective,
+                    "provider": self._backend.provider,
+                    "model": getattr(self._backend, "model", ""),
+                    "workdir": str(self._workdir),
+                    "run_id": self._run_id,
+                    "guard_mode": (
+                        "scope_guard" if self._scope is not None else "target_only"
+                    ),
+                },
+            )
+        else:
+            started_payload: dict[str, Any] = {
+                "objective": objective,
+                "provider": self._backend.provider,
+                "workdir": str(self._workdir),
+                "run_id": self._run_id,  # R06 决策 5:纯追加字段,重放兼容
+                "guard_mode": (
+                    "scope_guard" if self._scope is not None else "target_only"
+                ),
+                "budget_opening": self._budget.snapshot(),
+            }
+            if self._intent is not None:
+                started_payload["intent"] = self._intent.to_audit_payload()
+            self._audit.append(KIND_RUN_STARTED, started_payload)
+            self._budget.start_run()
         self._reschedule_wall_time_timer()
         try:
             result = await self._main()
@@ -1510,6 +1577,39 @@ class AgentLoop:
         if cleanup is None:
             cleanup = await self._reap_shielded()
         drain_report = await self._drain_job_exits_shielded()  # R06-C 排空
+        if self._is_subagent:
+            result = dataclasses.replace(
+                result,
+                budget=self._budget.snapshot(
+                    context_tokens=estimate_tokens(self._messages)
+                ),
+                cleanup=cleanup,
+            )
+            self._terminal_result = result
+            self._audit.append(
+                KIND_SUBAGENT_LIFECYCLE,
+                {
+                    "action": "finished",
+                    "agent_id": self._agent_id,
+                    "role": self._role,
+                    "status": result.status,
+                    "stop_reason": result.stop_reason,
+                    "rounds": result.rounds,
+                    "input_tokens": result.input_tokens,
+                    "output_tokens": result.output_tokens,
+                    "error": result.error,
+                    "final_text_sha256": hashlib.sha256(
+                        result.summary.encode("utf-8")
+                    ).hexdigest(),
+                    "final_text_chars": len(result.summary),
+                    "cleanup": cleanup,
+                    "run_id": self._run_id,
+                    "job_exit_drain": drain_report,
+                },
+            )
+            self._set_status(result.status)
+            self._run_task = None
+            return result
         self._budget.finish_run()
         unreg_loot = self._list_unregistered_loot_files()
         computed_goal_status = evaluate_goal_status(
@@ -1567,11 +1667,15 @@ class AgentLoop:
                 return await self._finalize_killed()
             if self._finish_requested:
                 return self._build_finished_result()
-            self._refresh_engagement_message()
+            self._drain_interjections()
+            if not self._is_subagent:
+                self._refresh_engagement_message()
             self._refresh_fact_anchor_message()
-            self._maybe_emit_phase()
+            if not self._is_subagent:
+                self._maybe_emit_phase()
             self._maybe_compress()
-            self._maybe_guide_budget()
+            if not self._is_subagent:
+                self._maybe_guide_budget()
             self._raise_budget_stop(context=True)
 
             outcome = await self._llm_round_with_retry()
@@ -1615,7 +1719,7 @@ class AgentLoop:
                     if self._finish_requested:
                         return self._build_finished_result()
                     continue
-                if self._maybe_intercept_premature_finish():
+                if not self._is_subagent and self._maybe_intercept_premature_finish():
                     continue
                 return self._build_finished_result(summary=outcome.text)
 
@@ -1659,8 +1763,18 @@ class AgentLoop:
     async def _llm_round_with_retry(self) -> _RoundOutcome:
         attempt = 0
         while True:
+            if self._rate_limiter is not None:
+                await self._rate_limiter.wait_if_backed_off(
+                    self._backend.provider, agent_id=self._agent_id
+                )
+                if self._kill_requested or self._finish_requested:
+                    raise asyncio.CancelledError
+                self._raise_budget_stop()
             try:
-                return await self._collect_round(attempt=attempt)
+                outcome = await self._collect_round(attempt=attempt)
+                if self._rate_limiter is not None:
+                    self._rate_limiter.report_success(self._backend.provider)
+                return outcome
             except MalformedToolCallError:  # pragma: no cover - 防御,正常进不来
                 raise
             except TimeoutError as exc:
@@ -1688,8 +1802,18 @@ class AgentLoop:
             self._observer.on_retry(attempt, str(error))
             if self._kill_requested or self._finish_requested:
                 raise error
-            delay = self._retry_delay(attempt, error)
-            await asyncio.sleep(delay)
+            if isinstance(error, RateLimitError) and self._rate_limiter is not None:
+                self._rate_limiter.report_rate_limit(
+                    self._backend.provider,
+                    retry_after=error.retry_after,
+                    agent_id=self._agent_id,
+                )
+                await self._rate_limiter.wait_if_backed_off(
+                    self._backend.provider, agent_id=self._agent_id
+                )
+            else:
+                delay = self._retry_delay(attempt, error)
+                await asyncio.sleep(delay)
             if self._kill_requested or self._finish_requested:
                 raise error
             self._raise_budget_stop()
@@ -1808,10 +1932,11 @@ class AgentLoop:
                 error_type = type(exc).__name__
                 raise
             finally:
+                usage_phase = "subagent" if self._is_subagent else "main"
                 self._budget.record_usage(
                     usage,
                     request_id=request_id,
-                    phase="main",
+                    phase=usage_phase,
                     provider=self._backend.provider,
                     attempt=attempt,
                     outcome=outcome,
@@ -1843,7 +1968,7 @@ class AgentLoop:
                 payload.update(
                     {
                         "request_id": request_id,
-                        "phase": "main",
+                        "phase": usage_phase,
                         "provider": self._backend.provider,
                         "attempt": attempt,
                         "outcome": outcome,
@@ -2521,7 +2646,7 @@ class AgentLoop:
     # ---------- 收尾 ----------
 
     async def _reap_resources(self) -> dict[str, Any]:
-        """统一收割本 run 进程资源(R03):bash + session 各自 aclose(幂等、有界)。
+        """统一收割本 run 进程资源(R03/R36-B):子代理池优先收割,再收 bash + session。
 
         返回合并报告(cleanup_status/remaining_resources/errors,另含分层的
         bash/session 子报告),进 run_finished 与 kill_switch 载荷(D2);工具层
@@ -2530,20 +2655,53 @@ class AgentLoop:
         remaining: list[dict[str, Any]] = []
         errors: list[str] = []
         sub: dict[str, Any] = {}
-        for label, tool in (("bash", self._bash), ("session", self._session)):
-            if tool is None:
-                sub[label] = None
-                continue
+        # R36-B:主代理收尾/kill 时先原子取消并收割全部活跃子代理及其子进程组
+        if not self._is_subagent and self._orchestrator is not None:
             try:
-                report = await tool.aclose()
+                orch_report = await self._orchestrator.kill_all(
+                    reason=self._kill_reason or "main_reap"
+                )
             except Exception as exc:
-                report = {"error": f"{label} 收割异常: {exc!r}"}
-                errors.append(report["error"])
-            if report:
-                remaining.extend(report.get("remaining_resources", []))
-                errors.extend(report.get("errors", []))
-            # 旧式 None 返回(测试桩)按 ok 处理
-            sub[label] = report or {"cleanup_status": "ok"}
+                orch_report = {"error": f"orchestrator 收割异常: {exc!r}"}
+                errors.append(orch_report["error"])
+            if orch_report:
+                remaining.extend(orch_report.get("remaining_resources", []))
+                errors.extend(orch_report.get("errors", []))
+            sub["orchestrator"] = orch_report or {"cleanup_status": "ok"}
+
+        if self._is_subagent:
+            # 子代理只关自有 bash 与当前仍归属自己的 PTY 会话(绝不关共享 SessionTool!)
+            for label, tool in (("bash", self._bash), ("session", self._session)):
+                if tool is None:
+                    sub[label] = None
+                    continue
+                try:
+                    if label == "session" and hasattr(tool, "close_agent_sessions"):
+                        report = await tool.close_agent_sessions(self._agent_id)
+                    else:
+                        report = await tool.aclose()
+                except Exception as exc:
+                    report = {"error": f"{label} 收割异常: {exc!r}"}
+                    errors.append(report["error"])
+                if report:
+                    remaining.extend(report.get("remaining_resources", []))
+                    errors.extend(report.get("errors", []))
+                sub[label] = report or {"cleanup_status": "ok"}
+        else:
+            for label, tool in (("bash", self._bash), ("session", self._session)):
+                if tool is None:
+                    sub[label] = None
+                    continue
+                try:
+                    report = await tool.aclose()
+                except Exception as exc:
+                    report = {"error": f"{label} 收割异常: {exc!r}"}
+                    errors.append(report["error"])
+                if report:
+                    remaining.extend(report.get("remaining_resources", []))
+                    errors.extend(report.get("errors", []))
+                # 旧式 None 返回(测试桩)按 ok 处理
+                sub[label] = report or {"cleanup_status": "ok"}
         return {
             "cleanup_status": "partial" if (remaining or errors) else "ok",
             "remaining_resources": remaining,
@@ -2941,6 +3099,16 @@ class AgentLoop:
             raise _BudgetStop(stop)
 
     def _finalize_stopped(self, stop: dict[str, Any]) -> RunResult:
+        self._dispatch_stopped = True
+        if self._orchestrator is not None:
+            self._orchestrator.request_kill_all(
+                f"budget_exhausted:{stop.get('reason', 'budget')}"
+            )
+        if self._is_subagent and self._on_budget_exhausted is not None:
+            try:
+                self._on_budget_exhausted(stop)
+            except Exception:  # noqa: S110
+                pass
         snapshot = stop["snapshot"]
         limits = snapshot["limits"]
         reason = stop["reason"]

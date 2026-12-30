@@ -43,6 +43,8 @@ class RunRuntime:
 
     bash: Any = None  # BashTool
     session: Any = None  # SessionTool
+    orchestrator: Any = None  # R36-B SubagentOrchestrator
+    event_bus: Any = None  # R34-B/R36 EventBus
     boundary: Any = None  # R11 NetworkBoundary;None = legacy
     state: Any = None  # StateTool
     engagement: Any = None  # Engagement
@@ -99,8 +101,12 @@ async def _close_run_impl(
     remaining: list[dict[str, Any]] = []
     errors: list[str] = []
 
-    # 1. 收割本 run 进程(各自有界;总上界 = 两层之和,见模块 docstring)
-    for label, tool in (("bash", runtime.bash), ("session", runtime.session)):
+    # 1. 收割子代理池与本 run 进程(各自有界;幂等)
+    for label, tool in (
+        ("orchestrator", runtime.orchestrator),
+        ("bash", runtime.bash),
+        ("session", runtime.session),
+    ):
         if tool is None:
             continue
         try:
@@ -151,6 +157,12 @@ async def _close_run_impl(
             runtime.audit.close()
         except Exception as exc:
             errors.append(f"audit 关闭异常: {exc!r}")
+
+    if runtime.event_bus is not None:
+        try:
+            runtime.event_bus.close()
+        except Exception as exc:
+            errors.append(f"event_bus 关闭异常: {exc!r}")
 
     # 4. 关闭后端(含 R21-C 运行期 fallback 切换后的活动后端与已退休旧后端,按对象去重)
     backends: list[Any] = []

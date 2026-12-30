@@ -155,6 +155,10 @@ from foam.agent.loop import (
     RunResult,
     ToolRegistry,
 )
+from foam.agent.orchestrator import (
+    ORCHESTRATOR_TOOL_SCHEMAS,
+    SubagentOrchestrator,
+)
 from foam.agent.prompts import build_system_prompt, render_scope_section
 from foam.agent.scope_compiler import (
     ScopeCompileError,
@@ -174,6 +178,7 @@ from foam.config import (
     validate_profile_name,
 )
 from foam.diagnostics import collect_doctor, collect_status, redact
+from foam.events import EventBus
 from foam.evidence import (
     render_human,
     result_to_dict,
@@ -1474,7 +1479,11 @@ def _assemble_runtime(
     runtime.session = session
     state = StateTool(engagement)
     runtime.state = state
-    board = BoardTool(state.index, agent_id="main", audit=audit)
+    event_bus = EventBus(run_id="", events_path=engagement.paths.events_jsonl)
+    runtime.event_bus = event_bus
+    board = BoardTool(
+        state.index, agent_id="main", event_bus=event_bus, audit=audit
+    )
     registry = ToolRegistry()
     registry.register_module(BASH_TOOL_SCHEMAS, bash.dispatch)
     registry.register_module(SESSION_TOOL_SCHEMAS, session.dispatch)
@@ -1494,9 +1503,10 @@ def _assemble_runtime(
     )
     seed_initial_task_board(state.index, intent)
     scan = scan_tools()
+    tool_map_text = render_tool_map(scan, profile=intent.profile)
     system_prompt = build_system_prompt(
         workdir=engagement.paths.root,
-        tool_map_text=render_tool_map(scan, profile=intent.profile),
+        tool_map_text=tool_map_text,
         execution_mode=args.execution_mode,
         guard_enabled=scope is not None,
         targets=cleaned_targets,
@@ -1511,6 +1521,23 @@ def _assemble_runtime(
         loop_kwargs["max_context_tokens"] = args.max_context_tokens
     if args.first_event_timeout is not None:
         loop_kwargs["first_event_timeout"] = args.first_event_timeout
+    effective_budget = budget or _budget_from_args(args)
+    orchestrator = SubagentOrchestrator(
+        main_backend=backend,
+        engagement=engagement,
+        audit=audit,
+        budget=effective_budget,
+        executor=executor,
+        index=state.index,
+        state=state,
+        board=board,
+        session=session,
+        scope=scope,
+        event_bus=event_bus,
+        tool_map_text=tool_map_text,
+    )
+    runtime.orchestrator = orchestrator
+    registry.register_module(ORCHESTRATOR_TOOL_SCHEMAS, orchestrator.dispatch)
     heartbeat = HeartbeatWriter(
         engagement.paths.root,
         run_id="",
@@ -1526,15 +1553,19 @@ def _assemble_runtime(
         system_prompt=system_prompt,
         registry=registry,
         observer=heartbeat.observer(observer),
+        event_bus=event_bus,
         session=session,
         engagement=engagement,
         index=state.index,  # WP-11:解析层 facts 与 state 工具共用同一连接
         max_rounds=args.max_rounds or 0,
-        budget=budget or _budget_from_args(args),
+        budget=effective_budget,
         fallback=fallback,
         intent=intent,
+        rate_limiter=orchestrator.rate_limiter,
+        orchestrator=orchestrator,
         **loop_kwargs,
     )
+    event_bus.run_id = loop._run_id
     heartbeat.run_id = loop._run_id
     heartbeat.start()
     runtime.loop = loop

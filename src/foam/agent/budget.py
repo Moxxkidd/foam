@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -112,6 +113,7 @@ class BudgetLedger:
         *,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        self._lock = threading.RLock()
         self._limits = limits or BudgetLimits()
         self._monotonic = monotonic
         self._input_tokens = 0
@@ -201,7 +203,7 @@ class BudgetLedger:
                 continue
             payload = record.get("payload") or {}
             phase = payload.get("phase")
-            if require_phase and phase not in ("main", "scope_compile"):
+            if require_phase and phase not in ("main", "subagent", "scope_compile"):
                 continue
             input_tokens = payload.get("prompt_tokens")
             output_tokens = payload.get("response_tokens")
@@ -289,61 +291,69 @@ class BudgetLedger:
         attempt: int = 0,
         outcome: str = "completed",
     ) -> None:
-        if request_id in self._request_ids:
-            return
-        self._request_ids.add(request_id)
-        self._request_count += 1
-        self._phase_request_counts[phase] += 1
-        status = usage.measurement_status
-        if usage.input_tokens is None or usage.output_tokens is None:
-            status = "unknown"
-        if status == "unknown":
-            self._unknown_usage_requests += 1
-        elif status == "estimated":
-            self._estimated_input_tokens += usage.input_tokens or 0
-            self._estimated_output_tokens += usage.output_tokens or 0
-        else:
-            self._input_tokens += usage.input_tokens or 0
-            self._output_tokens += usage.output_tokens or 0
-        if phase == "main" and outcome in _ROUND_OUTCOMES:
-            self._rounds += 1
+        with self._lock:
+            if request_id in self._request_ids:
+                return
+            self._request_ids.add(request_id)
+            self._request_count += 1
+            self._phase_request_counts[phase] += 1
+            status = usage.measurement_status
+            if usage.input_tokens is None or usage.output_tokens is None:
+                status = "unknown"
+            if status == "unknown":
+                self._unknown_usage_requests += 1
+            elif status == "estimated":
+                self._estimated_input_tokens += usage.input_tokens or 0
+                self._estimated_output_tokens += usage.output_tokens or 0
+            else:
+                self._input_tokens += usage.input_tokens or 0
+                self._output_tokens += usage.output_tokens or 0
+            if phase in ("main", "subagent") and outcome in _ROUND_OUTCOMES:
+                self._rounds += 1
 
     def snapshot(self, *, context_tokens: int | None = None) -> dict[str, Any]:
-        wall_time = self._wall_time_seconds
-        if self._started_mono is not None:
-            wall_time += max(0.0, self._monotonic() - self._started_mono)
-        measured_total = self._input_tokens + self._output_tokens
-        estimated_total = self._estimated_input_tokens + self._estimated_output_tokens
-        total = (
-            None
-            if self._unknown_usage_requests
-            else measured_total + estimated_total
-        )
-        measurement = "measured"
-        if self._unknown_usage_requests:
-            measurement = "unknown"
-        elif estimated_total:
-            measurement = "estimated"
-        return {
-            "input_tokens": self._input_tokens,
-            "output_tokens": self._output_tokens,
-            "estimated_input_tokens": self._estimated_input_tokens,
-            "estimated_output_tokens": self._estimated_output_tokens,
-            "measured_total_tokens": measured_total,
-            "estimated_total_tokens": estimated_total,
-            "total_tokens": total,
-            "token_status": measurement,
-            "unknown_usage_requests": self._unknown_usage_requests,
-            "request_count": self._request_count,
-            "phase_request_counts": dict(sorted(self._phase_request_counts.items())),
-            "rounds": self._rounds,
-            "wall_time_seconds": wall_time,
-            "wall_time_status": "unknown" if self._wall_time_unknown else "measured",
-            "context_tokens_estimated": context_tokens,
-            "estimated_cost": None,
-            "cost_status": "unknown",
-            "limits": self._limits.as_dict(),
-        }
+        with self._lock:
+            wall_time = self._wall_time_seconds
+            if self._started_mono is not None:
+                wall_time += max(0.0, self._monotonic() - self._started_mono)
+            measured_total = self._input_tokens + self._output_tokens
+            estimated_total = (
+                self._estimated_input_tokens + self._estimated_output_tokens
+            )
+            total = (
+                None
+                if self._unknown_usage_requests
+                else measured_total + estimated_total
+            )
+            measurement = "measured"
+            if self._unknown_usage_requests:
+                measurement = "unknown"
+            elif estimated_total:
+                measurement = "estimated"
+            return {
+                "input_tokens": self._input_tokens,
+                "output_tokens": self._output_tokens,
+                "estimated_input_tokens": self._estimated_input_tokens,
+                "estimated_output_tokens": self._estimated_output_tokens,
+                "measured_total_tokens": measured_total,
+                "estimated_total_tokens": estimated_total,
+                "total_tokens": total,
+                "token_status": measurement,
+                "unknown_usage_requests": self._unknown_usage_requests,
+                "request_count": self._request_count,
+                "phase_request_counts": dict(
+                    sorted(self._phase_request_counts.items())
+                ),
+                "rounds": self._rounds,
+                "wall_time_seconds": wall_time,
+                "wall_time_status": (
+                    "unknown" if self._wall_time_unknown else "measured"
+                ),
+                "context_tokens_estimated": context_tokens,
+                "estimated_cost": None,
+                "cost_status": "unknown",
+                "limits": self._limits.as_dict(),
+            }
 
     def remaining_wall_time_seconds(self) -> float | None:
         """返回距墙钟上限的剩余秒数；无上限返回 None，未知墙钟返回 0.0。"""

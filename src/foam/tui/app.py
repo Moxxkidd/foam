@@ -88,6 +88,10 @@ from foam.agent.loop import (
     ToolRegistry,
     estimate_tokens,
 )
+from foam.agent.orchestrator import (
+    ORCHESTRATOR_TOOL_SCHEMAS,
+    SubagentOrchestrator,
+)
 from foam.agent.prompts import (
     build_system_prompt,
     render_scope_section,
@@ -109,6 +113,7 @@ from foam.config import (
     save_config_dir,
     theme_preference,
 )
+from foam.events import EventBus
 from foam.evidence import write_manifest
 from foam.guard.audit import (
     KIND_CALLBACK_PORTS_AUTHORIZED,
@@ -368,6 +373,8 @@ class RunHandle:
     loop: AgentLoop
     bash: BashTool | None = None
     sessions: Any | None = None  # WP-05 SessionTool;None = 会话层未接线
+    orchestrator: Any | None = None  # R36-B:SubagentOrchestrator
+    event_bus: Any | None = None  # R34-B/R36:EventBus
     engagement: Engagement | None = None
     state: Any | None = None  # R03:StateTool;统一关闭要关其 Index 连接
     boundary: Any | None = None
@@ -407,11 +414,15 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
     else:
         scratch_dir = engagement.ensure_scratch_dir()
         executor = ToolExecutor(scratch_dir=scratch_dir)
+    event_bus: EventBus | None = None
     try:
         bash = BashTool(engagement.paths.outputs, executor=executor)
         session = SessionTool(engagement.paths.outputs / "sessions", executor=executor)
         state = StateTool(engagement)
-        board = BoardTool(state.index, agent_id="main", audit=ctx.audit)
+        event_bus = EventBus(run_id="", events_path=engagement.paths.events_jsonl)
+        board = BoardTool(
+            state.index, agent_id="main", event_bus=event_bus, audit=ctx.audit
+        )
         registry = ToolRegistry()
         registry.register_module(TOOL_SCHEMAS, bash.dispatch)
         registry.register_module(SESSION_TOOL_SCHEMAS, session.dispatch)
@@ -425,9 +436,10 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             execution_mode=config.execution_mode,
         )
         seed_initial_task_board(state.index, intent)
+        tool_map_text = render_tool_map(scan_tools(), profile=intent.profile)
         prompt = build_system_prompt(
             workdir=engagement.paths.root,
-            tool_map_text=render_tool_map(scan_tools(), profile=intent.profile),
+            tool_map_text=tool_map_text,
             execution_mode=config.execution_mode,
             guard_enabled=config.scope is not None,
             targets=config.targets,
@@ -437,6 +449,22 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             scratch_dir=scratch_dir,
             intent_section=intent.render_prompt_section(),
         )
+        orchestrator = SubagentOrchestrator(
+            main_backend=config.backend,
+            engagement=engagement,
+            audit=ctx.audit,
+            budget=ctx.budget,
+            executor=executor,
+            index=state.index,
+            state=state,
+            board=board,
+            session=session,
+            scope=config.scope,
+            event_bus=event_bus,
+            tool_map_text=tool_map_text,
+            first_event_timeout=config.first_event_timeout,
+        )
+        registry.register_module(ORCHESTRATOR_TOOL_SCHEMAS, orchestrator.dispatch)
         heartbeat = HeartbeatWriter(
             engagement.paths.root, run_id="", entry="tui"
         )
@@ -449,6 +477,7 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             system_prompt=prompt,
             registry=registry,
             observer=heartbeat.observer(ctx.observer),
+            event_bus=event_bus,
             session=session,
             engagement=engagement,
             index=state.index,
@@ -459,19 +488,26 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             wait_on_finish=config.wait_on_finish,
             budget=ctx.budget,
             intent=intent,
+            rate_limiter=orchestrator.rate_limiter,
+            orchestrator=orchestrator,
         )
+        event_bus.run_id = loop._run_id
         heartbeat.run_id = loop._run_id
         heartbeat.start()
         return RunHandle(
             loop=loop,
             bash=bash,
             sessions=session,
+            orchestrator=orchestrator,
+            event_bus=event_bus,
             engagement=engagement,
             state=state,
             boundary=boundary,
             heartbeat=heartbeat,
         )
     except Exception:
+        if event_bus is not None:
+            event_bus.close()
         executor.close()
         if boundary is not None:
             boundary.aclose()
@@ -3590,6 +3626,8 @@ class TuiApp(App[None]):
         self._runtime = RunRuntime(
             bash=handle.bash,
             session=handle.sessions,
+            orchestrator=handle.orchestrator,
+            event_bus=handle.event_bus,
             state=handle.state,
             engagement=engagement,
             audit=audit,
