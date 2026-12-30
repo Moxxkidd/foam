@@ -446,3 +446,54 @@ def test_r33_protected_prompt_does_not_expose_host_scratch_dir():
     assert "$HOME/$TMPDIR" in prompt
     assert "不挂载宿主机目录" in prompt
     assert __app_name__.lower() not in prompt.lower()
+
+
+def test_r35a_top25_tool_map_injection_brand_free_and_level3():
+    """R35-A:注入 Top 25 场景地图后,双模板零品牌字面量且无 GUI/无线噪音。"""
+    from foam.agent.tool_catalog import (
+        PROFILE_HYBRID,
+        PROFILE_INTRANET_AD,
+        PROFILE_WEB_API,
+        TOOL_CATALOG,
+    )
+    from foam.agent.toolmap import (
+        MAP_BUDGET_BYTES,
+        ScanResult,
+        ToolStatus,
+        render_tool_map,
+    )
+
+    statuses = tuple(
+        ToolStatus(
+            entry=entry,
+            group=group.key,
+            available=True,
+            via="which",
+            location=f"/usr/bin/{entry.name}",
+            status="executable_present",
+            executable_present=True,
+            package_present=True,
+        )
+        for group in TOOL_CATALOG
+        for entry in group.tools
+    )
+    scan = ScanResult(catalog=TOOL_CATALOG, statuses=statuses, dpkg_available=True)
+
+    for profile in (PROFILE_HYBRID, PROFILE_WEB_API, PROFILE_INTRANET_AD):
+        tmap = render_tool_map(scan, profile=profile)
+        assert len(tmap.encode("utf-8")) <= MAP_BUDGET_BYTES
+        for guard_enabled in (True, False):
+            prompt = build_system_prompt(
+                tool_map_text=tmap,
+                guard_enabled=guard_enabled,
+                **FIXED,
+            )
+            assert TOOL_MAP_PLACEHOLDER not in prompt
+            assert "-oX" in prompt and "-of json" in prompt
+            assert "impacket-secretsdump" in prompt
+            assert "bloodhound-python" in prompt
+            assert "keepassxc" not in prompt
+            assert "aircrack-ng" not in prompt
+            assert __app_name__ not in prompt
+            assert __app_name__.lower() not in prompt.lower()
+            assert "kali" not in prompt.lower()

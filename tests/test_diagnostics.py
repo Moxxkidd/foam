@@ -922,3 +922,105 @@ def test_doctor_subprocess_no_tool_cache_with_fake_dpkg(tmp_path):
         == d["total"]
     )
     assert tree_snapshot(tmp_path) == before
+
+
+def test_r35a_doctor_distinguishes_core_top25_and_extended_with_aliases(
+    tmp_path, monkeypatch, capsys
+):
+    """R35-AC02:foam doctor --json 向后兼容并清晰区分 core_top25 与扩展盘点。"""
+    import foam.agent.toolmap as toolmap
+
+    home = tmp_path / "home"
+    cwd = tmp_path / "cwd"
+    fake_bin = tmp_path / "fake_bin"
+    fake_opt = tmp_path / "fake_opt"
+    for directory in (home, cwd, fake_bin, fake_opt):
+        directory.mkdir()
+
+    for name in (
+        "impacket-secretsdump",
+        "impacket-psexec",
+        "impacket-wmiexec",
+        "impacket-GetUserSPNs",
+        "impacket-GetNPUsers",
+        "bloodhound-python",
+        "ffuf",
+        "whatweb",
+    ):
+        exe = fake_bin / name
+        exe.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        exe.chmod(0o755)
+
+    fake_dpkg = fake_bin / "dpkg"
+    fake_dpkg.write_text(
+        f"#!{sys.executable}\n"
+        "print('ii  python3-impacket  0.12.0  all  impacket')\n"
+        "print('ii  bloodhound.py     1.8.0   all  bloodhound python')\n"
+        "print('ii  nuclei            3.3.0   arm64 nuclei')\n"
+        "print('ii  nikto             2.5.0   all  nikto')\n",
+        encoding="utf-8",
+    )
+    fake_dpkg.chmod(0o755)
+
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(fake_bin))
+    monkeypatch.setenv("FOAM_LLM_API_KEY", "sk-TESTONLY-r35a")
+    monkeypatch.setenv("FOAM_LLM_BASE_URL", "https://example.com")
+    monkeypatch.setattr(toolmap, "EXTRA_PROBE_DIRS", (str(fake_opt),))
+
+    assert cli_main(["doctor"]) == 0
+    human_out = capsys.readouterr().out
+    assert cli_main(["doctor", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["schema"] == "foam.doctor/1"
+    inv = next(c for c in data["checks"] if c["code"] == "tools.inventory")
+    assert inv["status"] == "pass"
+    assert "核心Top25 7/25" in inv["message"]
+    assert "扩展 1/" in inv["message"]
+    assert inv["message"] in human_out
+
+    d = inv["details"]
+    # 向后兼容总账字段
+    assert d["executable_present"] == 8
+    assert d["available"] == 8
+    assert d["package_only"] == 2
+    assert d["unknown"] == 0
+    assert d["cache"] == "none"
+    assert d["version_probe"] == "not_probed"
+    assert "web" in d["groups"] and "post" in d["groups"]
+
+    # R35-A 分层盘点字段
+    tiers = d["tiers"]
+    core = tiers["core_top25"]
+    ext = tiers["extended"]
+    assert core["total"] == 25
+    assert core["executable_present"] == 7
+    assert core["package_only"] == 1
+    assert core["missing"] == 17
+    assert core["unknown"] == 0
+    assert set(core["groups"]) == {
+        "net_recon",
+        "vuln_exploit",
+        "intranet_ad",
+        "tunnel_io",
+        "crack_rev",
+    }
+    assert core["groups"]["intranet_ad"]["executable_present"] == 6
+    assert ext["total"] == d["total"] - 25
+    assert ext["executable_present"] == 1
+    assert ext["package_only"] == 1
+    assert ext["unknown"] == 0
+
+    core_tools = d["core_top25_tools"]
+    assert set(core_tools["executable_present"]) == {
+        "impacket-secretsdump",
+        "impacket-psexec",
+        "impacket-wmiexec",
+        "impacket-GetUserSPNs",
+        "impacket-GetNPUsers",
+        "bloodhound-python",
+        "ffuf",
+    }
+    assert core_tools["package_only"] == ["nuclei"]
+    assert "whatweb" not in core_tools["executable_present"]

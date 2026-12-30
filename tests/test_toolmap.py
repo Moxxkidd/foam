@@ -21,7 +21,18 @@ import pytest
 from foam import __app_name__
 from foam.agent import toolmap
 from foam.agent.prompts import TOOL_MAP_PLACEHOLDER, build_system_prompt
-from foam.agent.tool_catalog import TOOL_CATALOG, ToolEntry, ToolGroup
+from foam.agent.tool_catalog import (
+    CORE_TOP25_CATALOG,
+    EXTENDED_CATALOG,
+    PROFILE_HYBRID,
+    PROFILE_INTRANET_AD,
+    PROFILE_WEB_API,
+    TIER_CORE_TOP25,
+    TIER_EXTENDED,
+    TOOL_CATALOG,
+    ToolEntry,
+    ToolGroup,
+)
 from foam.agent.toolmap import (
     MAP_BUDGET_BYTES,
     ScanResult,
@@ -72,7 +83,7 @@ def test_catalog_entries_wellformed():
 
 
 def test_probe_key_is_catalog_name():
-    """验收 1「无死链」:逐项盘点的探测键必须就是目录里的工具名。"""
+    """验收 1「无死链」:逐项盘点的探测键必须就是目录里的工具主名及显式别名。"""
     queried = []
 
     def recording_which(name: str) -> str | None:
@@ -85,7 +96,12 @@ def test_probe_key_is_catalog_name():
         extra_dirs=(),
         catalog=TOOL_CATALOG,
     )
-    assert queried == [e.name for g in TOOL_CATALOG for e in g.tools]
+    assert queried == [
+        probe_name
+        for g in TOOL_CATALOG
+        for e in g.tools
+        for probe_name in e.probe_names
+    ]
 
 
 # ---------- dpkg -l 解析 ----------
@@ -277,13 +293,20 @@ def _utf8(text: str) -> int:
 
 
 def test_render_budget_worst_case_all_installed():
-    """极端情形:全部已安装(真实 Kali 近此),任何细节层级都必须落到 ≤2KB。"""
+    """极端情形:全装下默认渲染 core_top25 维持 level=3 且 ≤2KB;全目录保留扩展项。"""
     scan = _fake_scan(_ALL_NAMES)
     text = render_tool_map(scan)
     assert _utf8(text) <= MAP_BUDGET_BYTES
     assert "可用" in text  # 仍有计数信息
-    # 全装情形无 missing,预算够让可用名全保留 → 抽查两端各一名
-    assert "nmap" in text and "keepassxc" in text
+    # 默认仅渲染 core_top25(不含 GUI/无线噪音)且全装仍保持 level=3 关键用法
+    assert "nmap" in text and "-oX" in text
+    assert "impacket-secretsdump" in text and "bloodhound-python" in text
+    assert "keepassxc" not in text and "aircrack-ng" not in text
+
+    # 显式 tier="all" 仍可渲染全目录且 ≤2KB(保留扩展工具)
+    full_text = render_tool_map(scan, tier="all")
+    assert _utf8(full_text) <= MAP_BUDGET_BYTES
+    assert "nmap" in full_text and "keepassxc" in full_text
 
 
 def test_render_levels_monotonic_nonincreasing():
@@ -301,7 +324,7 @@ def test_render_phase_priority_under_pressure():
     assert size_floor < size_boosted
 
     budget = (size_boosted + size_floor) // 2  # 恰好只容得下 0 级
-    text = render_tool_map(scan, budget_bytes=budget, current_phase="web")
+    text = render_tool_map(scan, budget_bytes=budget, current_phase="web", tier="all")
     assert _utf8(text) <= budget
     assert "gobuster" in text  # 当前阶段组可用名在
     assert "hashcat" in text  # 非当前阶段组可用名也在(0 级地板)
@@ -310,10 +333,10 @@ def test_render_phase_priority_under_pressure():
 
     # 同一预算(刚好容下 1 级):指定阶段 → web 组保住 summary;不指定 → 全体无名细节
     boosted = render_tool_map(
-        scan, budget_bytes=size_boosted, current_phase="web"
+        scan, budget_bytes=size_boosted, current_phase="web", tier="all"
     )
     assert "目录/DNS/存储桶爆破" in boosted
-    flat = render_tool_map(scan, budget_bytes=size_boosted)
+    flat = render_tool_map(scan, budget_bytes=size_boosted, tier="all")
     assert "目录/DNS/存储桶爆破" not in flat
 
 
@@ -327,10 +350,13 @@ def test_render_missing_marks_apt_package():
 
 def test_render_sparse_machine_keeps_available_names():
     """稀疏机(开发机情形):可用名永不被裁掉,未安装清单可以让位。"""
-    scan = _fake_scan({"nmap", "curl"})
+    scan = _fake_scan({"nmap", "ffuf", "curl"})
     text = render_tool_map(scan)
     assert _utf8(text) <= MAP_BUDGET_BYTES
-    assert "nmap" in text and "curl" in text
+    assert "nmap" in text and "ffuf" in text
+    full_text = render_tool_map(scan, tier="all")
+    assert _utf8(full_text) <= MAP_BUDGET_BYTES
+    assert "nmap" in full_text and "curl" in full_text
 
 
 def test_render_hard_truncate_and_bad_budget():
@@ -798,7 +824,7 @@ def test_render_budget_preserves_stratified_status_without_silent_drop():
     half_split = _fake_layered_scan(executable=exe_set, package_only=pkg_set)
     for phase in (None, "recon"):
         text = render_tool_map(
-            half_split, budget_bytes=MAP_BUDGET_BYTES, current_phase=phase
+            half_split, budget_bytes=MAP_BUDGET_BYTES, current_phase=phase, tier="all"
         )
         assert _utf8(text) <= MAP_BUDGET_BYTES
         assert f"可执行 {len(exe_set)}/{len(_ALL_NAMES)}" in text
@@ -817,9 +843,9 @@ def test_render_budget_preserves_stratified_status_without_silent_drop():
                 assert any(name in line for line in pkg_lines)
                 assert not any(name in line for line in exe_lines)
 
-    # 全 137 项均仅包存在:可执行恒为 0/137,不出现 "可执行:" 行
+    # 全目录均仅包存在:可执行恒为 0/total,不出现 "可执行:" 行
     all_pkg = _fake_layered_scan(package_only=_ALL_NAMES)
-    all_pkg_text = render_tool_map(all_pkg, budget_bytes=MAP_BUDGET_BYTES)
+    all_pkg_text = render_tool_map(all_pkg, budget_bytes=MAP_BUDGET_BYTES, tier="all")
     assert _utf8(all_pkg_text) <= MAP_BUDGET_BYTES
     assert f"可执行 0/{len(_ALL_NAMES)}" in all_pkg_text
     assert f"仅包/目录 {len(_ALL_NAMES)}" in all_pkg_text
@@ -832,7 +858,7 @@ def test_render_budget_preserves_stratified_status_without_silent_drop():
         unknown={"sqlmap", "hydra"},
         dpkg_error="dpkg -l 超时(>15s)",
     )
-    unk_text = render_tool_map(mixed_unk, budget_bytes=MAP_BUDGET_BYTES)
+    unk_text = render_tool_map(mixed_unk, budget_bytes=MAP_BUDGET_BYTES, tier="all")
     assert _utf8(unk_text) <= MAP_BUDGET_BYTES
     assert "可执行 2/" in unk_text
     assert "仅包/目录 1" in unk_text
@@ -842,7 +868,7 @@ def test_render_budget_preserves_stratified_status_without_silent_drop():
     )
 
     # 紧张自定义预算(1600B)下优先降级省去仅包名清单而非硬截断丢尾组可执行名
-    tight = render_tool_map(half_split, budget_bytes=1600)
+    tight = render_tool_map(half_split, budget_bytes=1600, tier="all")
     assert _utf8(tight) <= 1600
     assert not tight.endswith("…(已按预算截断)")
     assert "## 报告与证据(report)" in tight
@@ -852,3 +878,245 @@ def test_render_budget_preserves_stratified_status_without_silent_drop():
     for scan in (half_split, mixed_unk):
         sizes = [_utf8(_render_at_level(scan, lv, None)) for lv in (3, 2, 1, 0)]
         assert sizes == sorted(sizes, reverse=True), sizes
+
+
+# ---------- R35-A:Top 25 分层目录、双名探测与场景加权 ----------
+
+
+def test_r35a_core_top25_tier_structure_and_exact_buckets():
+    """R35-AC01:目录明确分层为 core_top25(5+5+7+4+4=25) 与 extended,零噪音零冲突。"""
+    assert [g.key for g in CORE_TOP25_CATALOG] == [
+        "net_recon",
+        "vuln_exploit",
+        "intranet_ad",
+        "tunnel_io",
+        "crack_rev",
+    ]
+    bucket_sizes = [len(g.tools) for g in CORE_TOP25_CATALOG]
+    assert bucket_sizes == [5, 5, 7, 4, 4]
+    assert sum(bucket_sizes) == 25
+
+    all_entries = [e for g in TOOL_CATALOG for e in g.tools]
+    core_entries = [e for e in all_entries if e.tier == TIER_CORE_TOP25]
+    ext_entries = [e for e in all_entries if e.tier == TIER_EXTENDED]
+    assert len(core_entries) == 25
+    assert len(core_entries) + len(ext_entries) == len(all_entries)
+    assert sum(len(g.tools) for g in EXTENDED_CATALOG) == len(ext_entries)
+
+    core_names = {e.name for e in core_entries}
+    assert core_names == {e.name for g in CORE_TOP25_CATALOG for e in g.tools}
+    for entry in core_entries:
+        assert entry.core_group in {g.key for g in CORE_TOP25_CATALOG}
+    for entry in ext_entries:
+        assert entry.core_group is None
+
+    # 内网/AD 关键入口全数纳入 core_top25
+    intranet_group = next(g for g in CORE_TOP25_CATALOG if g.key == "intranet_ad")
+    intranet_names = {e.name for e in intranet_group.tools}
+    for expected in (
+        "nxc",
+        "impacket-secretsdump",
+        "impacket-psexec",
+        "impacket-wmiexec",
+        "impacket-GetUserSPNs",
+        "impacket-GetNPUsers",
+        "bloodhound-python",
+    ):
+        assert expected in intranet_names
+
+    # GUI 与无线工具不进入 core_top25
+    for noise in (
+        "keepassxc",
+        "burpsuite",
+        "wireshark",
+        "ghidra",
+        "aircrack-ng",
+        "airodump-ng",
+        "kismet",
+        "bloodhound",
+    ):
+        assert noise not in core_names
+        assert noise in {e.name for e in ext_entries}
+
+    # 别名与包名均合法且不与目录主名冲突
+    all_names = {e.name for e in all_entries}
+    for entry in all_entries:
+        for alias in entry.aliases:
+            assert _NAME_RE.match(alias), f"非法别名 {alias!r}"
+            assert alias not in all_names, f"别名 {alias!r} 与主名冲突"
+        for pkg in entry.extra_packages:
+            assert _PACKAGE_RE.match(pkg), f"非法扩展包名 {pkg!r}"
+
+
+def test_r35a_impacket_dual_entry_and_bloodhound_python_probing(tmp_path, monkeypatch):
+    """R35-AC01:impacket-* 与 .py 双入口及 bloodhound-python 均准确识别可执行性。"""
+    fake_bin = tmp_path / "kali_bin"
+    fake_opt = tmp_path / "opt"
+    fake_bin.mkdir()
+    fake_opt.mkdir()
+    dpkg_payload = tmp_path / "dpkg.txt"
+    dpkg_payload.write_text(
+        "ii  python3-impacket  0.12.0  all  impacket\n"
+        "ii  impacket-scripts  1.2     all  impacket scripts\n"
+        "ii  bloodhound.py     1.8.0   all  bloodhound python\n",
+        encoding="utf-8",
+    )
+    _write_fake_dpkg(fake_bin, dpkg_payload)
+    for name in (
+        "impacket-secretsdump",
+        "impacket-psexec",
+        "impacket-wmiexec",
+        "impacket-GetUserSPNs",
+        "impacket-GetNPUsers",
+        "bloodhound-python",
+    ):
+        _write_exec(fake_bin / name, "#!/bin/sh\necho ok\n")
+
+    monkeypatch.setenv("PATH", str(fake_bin))
+    scan_kali = scan_tools(extra_dirs=(str(fake_opt),))
+    by_name = {s.entry.name: s for s in scan_kali.statuses}
+    for name in (
+        "impacket-secretsdump",
+        "impacket-psexec",
+        "impacket-wmiexec",
+        "impacket-GetUserSPNs",
+        "impacket-GetNPUsers",
+        "bloodhound-python",
+    ):
+        assert by_name[name].status == "executable_present"
+        assert by_name[name].executable_present is True
+        assert by_name[name].package_present is True
+        assert by_name[name].matched_name == name
+    assert by_name["bloodhound"].status == "missing"
+
+    # 仅存在经典 .py 入口(pip 安装形态)同样判 executable_present 且地图展示实命命令
+    py_bin = tmp_path / "py_bin"
+    py_bin.mkdir()
+    _write_fake_dpkg(py_bin, dpkg_payload)
+    py_map = {
+        "impacket-secretsdump": "secretsdump.py",
+        "impacket-psexec": "psexec.py",
+        "impacket-wmiexec": "wmiexec.py",
+        "impacket-GetUserSPNs": "GetUserSPNs.py",
+        "impacket-GetNPUsers": "GetNPUsers.py",
+    }
+    for py_name in py_map.values():
+        _write_exec(py_bin / py_name, "#!/bin/sh\necho ok\n")
+    monkeypatch.setenv("PATH", str(py_bin))
+    scan_py = scan_tools(extra_dirs=(str(fake_opt),))
+    by_py = {s.entry.name: s for s in scan_py.statuses}
+    for canonical, py_name in py_map.items():
+        assert by_py[canonical].status == "executable_present"
+        assert by_py[canonical].matched_name == py_name
+    rendered_py = render_tool_map(scan_py, profile=PROFILE_INTRANET_AD)
+    assert "secretsdump.py" in rendered_py
+    assert "GetUserSPNs.py" in rendered_py
+    assert by_py["bloodhound-python"].status == "package_only"
+
+    # 区分大小写环境(Linux)下旧名 getNPUsers.py 同样可命中
+    def _lower_which(name: str) -> str | None:
+        return "/usr/local/bin/getNPUsers.py" if name == "getNPUsers.py" else None
+
+    scan_lower = scan_tools(
+        which=_lower_which,
+        dpkg_packages=set(),
+        extra_dirs=(),
+    )
+    by_lower = {s.entry.name: s for s in scan_lower.statuses}
+    assert by_lower["impacket-GetNPUsers"].status == "executable_present"
+    assert by_lower["impacket-GetNPUsers"].matched_name == "getNPUsers.py"
+
+    # 无可执行入口但 dpkg 包存在 -> package_only(绝不冒充可执行)
+    pkg_only_bin = tmp_path / "pkg_only_bin"
+    pkg_only_bin.mkdir()
+    _write_fake_dpkg(pkg_only_bin, dpkg_payload)
+    monkeypatch.setenv("PATH", str(pkg_only_bin))
+    scan_pkg = scan_tools(extra_dirs=(str(fake_opt),))
+    by_pkg = {s.entry.name: s for s in scan_pkg.statuses}
+    for name in (
+        "impacket-secretsdump",
+        "impacket-psexec",
+        "impacket-wmiexec",
+        "impacket-GetUserSPNs",
+        "impacket-GetNPUsers",
+        "bloodhound-python",
+    ):
+        assert by_pkg[name].status == "package_only"
+        assert by_pkg[name].executable_present is False
+        assert by_pkg[name].package_present is True
+
+
+def test_r35a_default_map_is_core_top25_level3_within_budget_without_noise():
+    """R35-AC01:全装环境下默认 2KB 地图维持 level=3 含关键非交互/JSON 参数且无噪音。"""
+    scan = _fake_scan(_ALL_NAMES)
+    for profile in (PROFILE_HYBRID, PROFILE_WEB_API, PROFILE_INTRANET_AD):
+        text = render_tool_map(scan, profile=profile)
+        assert _utf8(text) <= MAP_BUDGET_BYTES, (
+            f"profile={profile} 超预算: {_utf8(text)} B"
+        )
+        assert not text.endswith("…(已按预算截断)")
+        # level=3 特征:包含反引号包裹的关键非交互/JSON 参数
+        for expected_flag in (
+            "-oX",
+            "-of json",
+            "-json",
+            "-jsonl",
+            "--batch",
+            "--zip",
+        ):
+            assert expected_flag in text, f"profile={profile} 缺少 {expected_flag}"
+        # 明确提醒未列工具仍可自由调用 run_command
+        assert "run_command" in text
+        # 严禁 GUI / 无线噪音与品牌字面量
+        for forbidden in (
+            "keepassxc",
+            "burpsuite",
+            "wireshark",
+            "ghidra",
+            "aircrack-ng",
+            "airodump-ng",
+            "kismet",
+            "dradis",
+            __app_name__.lower(),
+            "kali",
+        ):
+            assert forbidden not in text.lower(), f"不应出现 {forbidden}"
+
+
+def test_r35a_scenario_profile_dynamic_ordering_and_validation():
+    """R35-AC02:web_api 与 intranet_ad 两种画像下默认地图分组与置顶顺序显著分化。"""
+    scan = _fake_scan(_ALL_NAMES)
+    web_map = render_tool_map(scan, profile=PROFILE_WEB_API)
+    ad_map = render_tool_map(scan, profile=PROFILE_INTRANET_AD)
+    hybrid_map = render_tool_map(scan, profile=PROFILE_HYBRID)
+
+    # web_api: 网络测绘与漏洞库排在内网/AD 之前,且 ffuf/httpx 置顶于 nmap/masscan
+    assert web_map.index("## 网络测绘(net_recon)") < web_map.index(
+        "## 企业内网/AD(intranet_ad)"
+    )
+    assert web_map.index("## 漏洞库与重型利用(vuln_exploit)") < web_map.index(
+        "## 企业内网/AD(intranet_ad)"
+    )
+    assert web_map.index("- ffuf") < web_map.index("- nmap")
+    assert web_map.index("- httpx") < web_map.index("- masscan")
+
+    # intranet_ad: 企业内网/AD 与隧道交互置顶于网络测绘与漏洞库之前
+    assert ad_map.index("## 企业内网/AD(intranet_ad)") < ad_map.index(
+        "## 网络测绘(net_recon)"
+    )
+    assert ad_map.index("## 隧道与交互(tunnel_io)") < ad_map.index(
+        "## 网络测绘(net_recon)"
+    )
+    assert ad_map.index("- impacket-secretsdump") < ad_map.index("- ffuf")
+
+    # hybrid: 保持均衡顺序(网络测绘 -> 漏洞库 -> 企业内网/AD)
+    assert (
+        hybrid_map.index("## 网络测绘(net_recon)")
+        < hybrid_map.index("## 漏洞库与重型利用(vuln_exploit)")
+        < hybrid_map.index("## 企业内网/AD(intranet_ad)")
+    )
+
+    with pytest.raises(ValueError, match="profile"):
+        render_tool_map(scan, profile="invalid_profile")
+    with pytest.raises(ValueError, match="tier"):
+        render_tool_map(scan, tier="invalid_tier")

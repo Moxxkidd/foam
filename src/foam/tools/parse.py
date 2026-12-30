@@ -33,6 +33,13 @@ source=工具名、有 output_path 时带 evidence_refs=[output_path]
 ``PARSERS["tool"] = fn`` 或 ``@register("tool")``)+ :func:`maybe_parse`
 单入口(相当于 dispatch),loop 接线不在本 WP 范围。
 
+R35-A 维护契约(冻结边缘老工具正则扩编):
+- 正式冻结对边缘/过时 CLI 工具非结构化文本的新增正则解析器扩编,避免陷入脆弱文本
+  适配泥潭;
+- 后续新增解析能力优先消费确定性结构化产物(JSON / JSONL / XML,如 ``nmap -oX``、
+  ``ffuf -of json``、``nuclei -jsonl``、``httpx -json`` 等);未注册或非结构化工具
+  直接走通用输出视图与模型自身代码解析,坚守「增强而非门槛」。
+
 敏感红线:hydra 等解析器的 facts 带完整 secret(落盘进索引,WP-10 报告
 可见),但 **summary 里一律掩码**(复用 WP-06 ``mask_secret``)——summary
 是 LLM 视图。

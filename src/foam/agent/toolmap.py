@@ -1,20 +1,28 @@
-"""工具盘点器与地图文本生成(WP-08 / R23-A)。
+"""工具盘点器与地图文本生成(WP-08 / R23-A / R35-A)。
 
 职责:对静态目录(tool_catalog.TOOL_CATALOG)做无缓存实时直扫,区分:
 
 1. ``executable_present``:可直接运行的可执行入口(PATH ``which`` 或常见目录中的普通
-   文件,含 ``/opt/<工具>/<工具>``、``/opt/<工具>/bin/<工具>``,且满足执行位与 ``X_OK``);
+   文件,含 ``/opt/<工具>/<工具>``、``/opt/<工具>/bin/<工具>``,且满足执行位与 ``X_OK``,
+   并支持主名与 ``aliases`` 双入口探测如 ``impacket-*`` / ``*.py``);
 2. ``package_only``:仅 ``dpkg -l``(状态 ``ii``)包存在,或仅存在 ``/opt/<工具>`` 目录
    但无直接可执行入口——绝不混同为直接可执行命令;
 3. ``missing``:未发现可执行入口、目录与已安装包;
 4. ``unknown``:``dpkg`` 存在但查询失败/超时导致无入口工具无法判别——绝不映射为已安装
    或不可用。
 
+R35-A 分层地图契约:
+- 默认注入 system prompt 的 2 KB 地图仅渲染 ``core_top25``(25 个高壁垒工具),在全装环境
+  下保持 ``level=3``(含一句话用途与关键非交互/JSON 参数),并按场景画像(``web_api`` /
+  ``intranet_ad`` / ``hybrid``)动态调整分组与工具置顶顺序;
+- ``extended`` 工具保留在完整盘点中供 ``foam doctor`` 诊断与显式 ``tier="all"``
+  视图使用;
+- 工具地图仅作提示,不是 allowlist——未列工具继续可经 ``run_command`` 自由运行。
+
 安全红线:
 - 无持久化工具缓存文件,每次启动轻量直扫,PATH/dpkg/目录变化下次扫描立即可见;
 - 绝不派生目录内任意外部工具子进程(含 ``--version``),绝不自动安装缺失包;
-- 仅对本机 ``dpkg -l`` 执行有界超时(15s)只读查询;
-- 工具地图仅作提示,不是 allowlist——未登记工具继续可经 ``run_command`` 自由运行。
+- 仅对本机 ``dpkg -l`` 执行有界超时(15s)只读查询。
 """
 
 from __future__ import annotations
@@ -28,7 +36,23 @@ import subprocess  # noqa: S404
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from foam.agent.tool_catalog import TOOL_CATALOG, ToolEntry, ToolGroup
+from foam.agent.tool_catalog import (
+    CORE_GROUP_CRACK_REV,
+    CORE_GROUP_INTRANET_AD,
+    CORE_GROUP_NET_RECON,
+    CORE_GROUP_SPECS,
+    CORE_GROUP_TUNNEL_IO,
+    CORE_GROUP_VULN_EXPLOIT,
+    PROFILE_HYBRID,
+    PROFILE_INTRANET_AD,
+    PROFILE_WEB_API,
+    TIER_CORE_TOP25,
+    TIER_EXTENDED,
+    TOOL_CATALOG,
+    VALID_SCENARIO_PROFILES,
+    ToolEntry,
+    ToolGroup,
+)
 
 #: 注入 system prompt 的地图文本字节预算(规格:≤2KB,按 UTF-8 字节计)。
 MAP_BUDGET_BYTES = 2048
@@ -54,8 +78,114 @@ VALID_TOOL_STATUSES = (
 )
 VERSION_PROBE_NOT_PROBED = "not_probed"
 
+TIER_ALL = "all"
+VALID_RENDER_TIERS = (TIER_CORE_TOP25, TIER_EXTENDED, TIER_ALL)
+
 _DPKG_TIMEOUT_SECONDS = 15.0
 _TRUNCATED_MARK = "\n…(已按预算截断)"
+
+_CORE_GROUP_TITLES = dict(CORE_GROUP_SPECS)
+
+#: 按场景画像决定 Top 25 五大分组的置顶顺序。
+_PROFILE_GROUP_ORDER: dict[str, tuple[str, ...]] = {
+    PROFILE_HYBRID: (
+        CORE_GROUP_NET_RECON,
+        CORE_GROUP_VULN_EXPLOIT,
+        CORE_GROUP_INTRANET_AD,
+        CORE_GROUP_TUNNEL_IO,
+        CORE_GROUP_CRACK_REV,
+    ),
+    PROFILE_WEB_API: (
+        CORE_GROUP_NET_RECON,
+        CORE_GROUP_VULN_EXPLOIT,
+        CORE_GROUP_TUNNEL_IO,
+        CORE_GROUP_CRACK_REV,
+        CORE_GROUP_INTRANET_AD,
+    ),
+    PROFILE_INTRANET_AD: (
+        CORE_GROUP_INTRANET_AD,
+        CORE_GROUP_TUNNEL_IO,
+        CORE_GROUP_NET_RECON,
+        CORE_GROUP_VULN_EXPLOIT,
+        CORE_GROUP_CRACK_REV,
+    ),
+}
+
+#: 同分组内在特定场景画像下的工具置顶顺序。
+_PROFILE_TOOL_ORDER: dict[str, dict[str, tuple[str, ...]]] = {
+    PROFILE_HYBRID: {
+        CORE_GROUP_NET_RECON: ("nmap", "masscan", "ffuf", "httpx", "subfinder"),
+        CORE_GROUP_VULN_EXPLOIT: (
+            "nuclei",
+            "sqlmap",
+            "searchsploit",
+            "msfconsole",
+            "msfvenom",
+        ),
+        CORE_GROUP_INTRANET_AD: (
+            "nxc",
+            "impacket-secretsdump",
+            "impacket-psexec",
+            "impacket-wmiexec",
+            "impacket-GetUserSPNs",
+            "impacket-GetNPUsers",
+            "bloodhound-python",
+        ),
+        CORE_GROUP_TUNNEL_IO: ("chisel", "proxychains4", "socat", "evil-winrm"),
+        CORE_GROUP_CRACK_REV: ("hashcat", "john", "tshark", "r2"),
+    },
+    PROFILE_WEB_API: {
+        CORE_GROUP_NET_RECON: ("ffuf", "httpx", "subfinder", "nmap", "masscan"),
+        CORE_GROUP_VULN_EXPLOIT: (
+            "nuclei",
+            "sqlmap",
+            "searchsploit",
+            "msfconsole",
+            "msfvenom",
+        ),
+        CORE_GROUP_TUNNEL_IO: ("socat", "chisel", "proxychains4", "evil-winrm"),
+        CORE_GROUP_CRACK_REV: ("tshark", "hashcat", "john", "r2"),
+        CORE_GROUP_INTRANET_AD: (
+            "nxc",
+            "impacket-secretsdump",
+            "impacket-psexec",
+            "impacket-wmiexec",
+            "impacket-GetUserSPNs",
+            "impacket-GetNPUsers",
+            "bloodhound-python",
+        ),
+    },
+    PROFILE_INTRANET_AD: {
+        CORE_GROUP_INTRANET_AD: (
+            "nxc",
+            "impacket-secretsdump",
+            "bloodhound-python",
+            "impacket-GetUserSPNs",
+            "impacket-GetNPUsers",
+            "impacket-psexec",
+            "impacket-wmiexec",
+        ),
+        CORE_GROUP_TUNNEL_IO: ("evil-winrm", "proxychains4", "chisel", "socat"),
+        CORE_GROUP_NET_RECON: ("nmap", "masscan", "httpx", "ffuf", "subfinder"),
+        CORE_GROUP_VULN_EXPLOIT: (
+            "searchsploit",
+            "msfconsole",
+            "msfvenom",
+            "nuclei",
+            "sqlmap",
+        ),
+        CORE_GROUP_CRACK_REV: ("hashcat", "john", "tshark", "r2"),
+    },
+}
+
+_LEGACY_PHASE_TO_CORE_GROUP: dict[str, str] = {
+    "recon": CORE_GROUP_NET_RECON,
+    "web": CORE_GROUP_NET_RECON,
+    "vuln": CORE_GROUP_VULN_EXPLOIT,
+    "post": CORE_GROUP_INTRANET_AD,
+    "password": CORE_GROUP_CRACK_REV,
+    "sniff": CORE_GROUP_CRACK_REV,
+}
 
 
 @dataclass(frozen=True)
@@ -75,6 +205,7 @@ class ToolStatus:
     executable_present: bool | None = None
     package_present: bool | None = None
     version_probe: str = VERSION_PROBE_NOT_PROBED
+    matched_name: str | None = None  # 实际命中的可执行命令名(如 secretsdump.py)
 
     def __post_init__(self) -> None:
         resolved_status = self.status
@@ -101,10 +232,35 @@ class ToolStatus:
         resolved_pkg = self.package_present
         if resolved_pkg is None and self.via == "dpkg":
             resolved_pkg = True
+        resolved_matched = self.matched_name
+        if is_exe and not resolved_matched:
+            resolved_matched = self.entry.name
         object.__setattr__(self, "status", resolved_status)
         object.__setattr__(self, "executable_present", is_exe)
         object.__setattr__(self, "available", is_exe)
         object.__setattr__(self, "package_present", resolved_pkg)
+        object.__setattr__(self, "matched_name", resolved_matched)
+
+    @property
+    def display_name(self) -> str:
+        """渲染可执行工具时优先展示实际命中的命令入口名。"""
+        return self.matched_name or self.entry.name
+
+
+def _summarize_statuses(statuses: Iterable[ToolStatus]) -> dict[str, int]:
+    items = list(statuses)
+    exe = sum(1 for s in items if s.status == STATUS_EXECUTABLE)
+    pkg = sum(1 for s in items if s.status == STATUS_PACKAGE_ONLY)
+    miss = sum(1 for s in items if s.status == STATUS_MISSING)
+    unk = sum(1 for s in items if s.status == STATUS_UNKNOWN)
+    return {
+        "available": exe,
+        "executable_present": exe,
+        "package_only": pkg,
+        "missing": miss,
+        "unknown": unk,
+        "total": len(items),
+    }
 
 
 @dataclass(frozen=True)
@@ -137,6 +293,16 @@ class ScanResult:
     def unknown(self) -> list[ToolStatus]:
         return [s for s in self.statuses if s.status == STATUS_UNKNOWN]
 
+    @property
+    def core_top25(self) -> list[ToolStatus]:
+        """Top 25 核心高壁垒工具盘点状态。"""
+        return [s for s in self.statuses if s.entry.tier == TIER_CORE_TOP25]
+
+    @property
+    def extended(self) -> list[ToolStatus]:
+        """扩展诊断工具盘点状态。"""
+        return [s for s in self.statuses if s.entry.tier == TIER_EXTENDED]
+
     def by_group(self) -> dict[str, list[ToolStatus]]:
         """按分组归集状态,顺序与目录一致。"""
         grouped: dict[str, list[ToolStatus]] = {g.key: [] for g in self.catalog}
@@ -145,34 +311,34 @@ class ScanResult:
         return grouped
 
     def counts(self) -> dict:
-        """分层计数快照:executable_present/package_only/missing/unknown 与分组明细。"""
-        groups = {}
-        for key, statuses in self.by_group().items():
-            exe = sum(1 for s in statuses if s.status == STATUS_EXECUTABLE)
-            pkg = sum(1 for s in statuses if s.status == STATUS_PACKAGE_ONLY)
-            miss = sum(1 for s in statuses if s.status == STATUS_MISSING)
-            unk = sum(1 for s in statuses if s.status == STATUS_UNKNOWN)
-            groups[key] = {
-                "available": exe,
-                "executable_present": exe,
-                "package_only": pkg,
-                "missing": miss,
-                "unknown": unk,
-                "total": len(statuses),
-            }
-        total = len(self.statuses)
-        exe_total = sum(g["executable_present"] for g in groups.values())
-        pkg_total = sum(g["package_only"] for g in groups.values())
-        miss_total = sum(g["missing"] for g in groups.values())
-        unk_total = sum(g["unknown"] for g in groups.values())
+        """分层计数快照:全局总账、分组明细与 core_top25/extended 层级明细。"""
+        groups = {
+            key: _summarize_statuses(statuses)
+            for key, statuses in self.by_group().items()
+        }
+        overall = _summarize_statuses(self.statuses)
+
+        core_items = self.core_top25
+        ext_items = self.extended
+        core_groups = {
+            key: _summarize_statuses(
+                s for s in core_items if s.entry.core_group == key
+            )
+            for key, _ in CORE_GROUP_SPECS
+        }
+        core_summary = {
+            **_summarize_statuses(core_items),
+            "groups": core_groups,
+        }
+        ext_summary = _summarize_statuses(ext_items)
+
         return {
-            "total": total,
-            "available": exe_total,
-            "executable_present": exe_total,
-            "package_only": pkg_total,
-            "missing": miss_total,
-            "unknown": unk_total,
+            **overall,
             "groups": groups,
+            "tiers": {
+                TIER_CORE_TOP25: core_summary,
+                TIER_EXTENDED: ext_summary,
+            },
         }
 
 
@@ -241,59 +407,68 @@ def _probe(
     dpkg_error: str | None,
     extra_dirs: tuple[str, ...],
 ) -> ToolStatus:
-    """实时探测单个工具,区分 executable_present / package_only / missing / unknown。"""
-    package = entry.package or entry.name
+    """实时探测单个工具(支持主名与 aliases 双入口),区分四类可用状态。"""
+    matched_package: str | None = None
     if not dpkg_available or dpkg_error is not None:
         package_present: bool | None = None
     else:
-        package_present = package in dpkg_packages
+        for pkg in entry.probe_packages:
+            if pkg in dpkg_packages:
+                matched_package = pkg
+                break
+        package_present = matched_package is not None
 
-    found = which(entry.name)
-    if found and (not os.path.lexists(found) or _is_executable_file(found)):
-        return ToolStatus(
-            entry=entry,
-            group=group_key,
-            available=True,
-            via="which",
-            location=found,
-            status=STATUS_EXECUTABLE,
-            executable_present=True,
-            package_present=package_present,
-        )
-
-    dir_location: str | None = None
-    for directory in extra_dirs:
-        candidate = os.path.join(directory, entry.name)
-        if _is_executable_file(candidate):
+    for probe_name in entry.probe_names:
+        found = which(probe_name)
+        if found and (not os.path.lexists(found) or _is_executable_file(found)):
             return ToolStatus(
                 entry=entry,
                 group=group_key,
                 available=True,
-                via="path",
-                location=candidate,
+                via="which",
+                location=found,
                 status=STATUS_EXECUTABLE,
                 executable_present=True,
                 package_present=package_present,
+                matched_name=probe_name,
             )
-        if os.path.isdir(candidate):
-            # 仅检查目录内 O(1) 直接同名入口,不递归遍历且不执行外部工具。
-            for sub in (
-                os.path.join(candidate, entry.name),
-                os.path.join(candidate, "bin", entry.name),
-            ):
-                if _is_executable_file(sub):
-                    return ToolStatus(
-                        entry=entry,
-                        group=group_key,
-                        available=True,
-                        via="path",
-                        location=sub,
-                        status=STATUS_EXECUTABLE,
-                        executable_present=True,
-                        package_present=package_present,
-                    )
-            if dir_location is None:
-                dir_location = candidate
+
+    dir_location: str | None = None
+    for probe_name in entry.probe_names:
+        for directory in extra_dirs:
+            candidate = os.path.join(directory, probe_name)
+            if _is_executable_file(candidate):
+                return ToolStatus(
+                    entry=entry,
+                    group=group_key,
+                    available=True,
+                    via="path",
+                    location=candidate,
+                    status=STATUS_EXECUTABLE,
+                    executable_present=True,
+                    package_present=package_present,
+                    matched_name=probe_name,
+                )
+            if os.path.isdir(candidate):
+                # 仅检查目录内 O(1) 直接同名入口,不递归遍历且不执行外部工具。
+                for sub in (
+                    os.path.join(candidate, probe_name),
+                    os.path.join(candidate, "bin", probe_name),
+                ):
+                    if _is_executable_file(sub):
+                        return ToolStatus(
+                            entry=entry,
+                            group=group_key,
+                            available=True,
+                            via="path",
+                            location=sub,
+                            status=STATUS_EXECUTABLE,
+                            executable_present=True,
+                            package_present=package_present,
+                            matched_name=probe_name,
+                        )
+                if dir_location is None:
+                    dir_location = candidate
 
     if dir_location is not None:
         return ToolStatus(
@@ -313,7 +488,7 @@ def _probe(
             group=group_key,
             available=False,
             via="dpkg",
-            location=f"apt:{package}",
+            location=f"apt:{matched_package or entry.package or entry.name}",
             status=STATUS_PACKAGE_ONLY,
             executable_present=False,
             package_present=True,
@@ -420,12 +595,13 @@ def _render_group(group: ToolGroup, statuses: list[ToolStatus], level: int) -> s
 
     if level >= 3:
         lines.extend(
-            f"- {s.entry.name} — {s.entry.summary}(`{s.entry.usage}`)" for s in exe
+            f"- {s.display_name} — {s.entry.summary}(`{s.entry.usage}`)"
+            for s in exe
         )
     elif level == 2:
-        lines.extend(f"- {s.entry.name} — {s.entry.summary}" for s in exe)
+        lines.extend(f"- {s.display_name} — {s.entry.summary}" for s in exe)
     elif exe:
-        lines.append("  可执行: " + ", ".join(s.entry.name for s in exe))
+        lines.append("  可执行: " + ", ".join(s.display_name for s in exe))
 
     if pkg_only:
         if level >= 2:
@@ -449,29 +625,120 @@ def _render_group(group: ToolGroup, statuses: list[ToolStatus], level: int) -> s
     return "\n".join(lines)
 
 
-def _render_at_level(
-    scan: ScanResult, level: int, current_phase: str | None
-) -> str:
-    counts = scan.counts()
-    header = (
-        f"本机工具盘点:可执行 {counts['executable_present']}/{counts['total']},"
-        f"仅包/目录 {counts['package_only']},未装 {counts['missing']}"
+def _resolve_render_view(
+    scan: ScanResult,
+    *,
+    profile: str,
+    tier: str | None,
+) -> tuple[list[tuple[ToolGroup, list[ToolStatus]]], dict[str, int], bool]:
+    """解析待渲染分组列表、同源分层计数及是否为 core_top25 视图。"""
+    has_core = any(s.entry.tier == TIER_CORE_TOP25 for s in scan.statuses)
+    effective_tier = (
+        TIER_CORE_TOP25 if (tier is None and has_core) else (tier or TIER_ALL)
     )
-    if counts["unknown"]:
-        header += f",未知 {counts['unknown']}"
-    if scan.dpkg_error:
-        header += "(dpkg 查询异常)"
-    header += "(仅包/目录无直接入口;未登记工具可直接用 run_command;细节请 man/--help)。"
-    parts = [header]
+    if effective_tier == TIER_CORE_TOP25:
+        core_statuses = scan.core_top25
+        by_core_group: dict[str, list[ToolStatus]] = {
+            key: [] for key, _ in CORE_GROUP_SPECS
+        }
+        for st in core_statuses:
+            if st.entry.core_group in by_core_group:
+                by_core_group[st.entry.core_group].append(st)
+        tool_priority = _PROFILE_TOOL_ORDER[profile]
+        groups_out: list[tuple[ToolGroup, list[ToolStatus]]] = []
+        for gkey in _PROFILE_GROUP_ORDER[profile]:
+            items = by_core_group[gkey]
+            order = tool_priority.get(gkey, ())
+            rank = {name: idx for idx, name in enumerate(order)}
+            sorted_items = sorted(
+                items, key=lambda s: (rank.get(s.entry.name, len(order)), s.entry.name)
+            )
+            group_obj = ToolGroup(
+                key=gkey,
+                title=_CORE_GROUP_TITLES[gkey],
+                tools=tuple(s.entry for s in sorted_items),
+            )
+            groups_out.append((group_obj, sorted_items))
+        return groups_out, _summarize_statuses(core_statuses), True
+
+    if effective_tier == TIER_EXTENDED:
+        grouped = scan.by_group()
+        ext_groups: list[tuple[ToolGroup, list[ToolStatus]]] = []
+        ext_statuses: list[ToolStatus] = []
+        for group in scan.catalog:
+            items = [s for s in grouped[group.key] if s.entry.tier == TIER_EXTENDED]
+            if items:
+                ext_groups.append(
+                    (
+                        ToolGroup(
+                            key=group.key,
+                            title=group.title,
+                            tools=tuple(s.entry for s in items),
+                        ),
+                        items,
+                    )
+                )
+                ext_statuses.extend(items)
+        return ext_groups, _summarize_statuses(ext_statuses), False
+
     grouped = scan.by_group()
-    for group in scan.catalog:
+    return (
+        [(group, grouped[group.key]) for group in scan.catalog],
+        _summarize_statuses(scan.statuses),
+        False,
+    )
+
+
+def _render_at_level(
+    scan: ScanResult,
+    level: int,
+    current_phase: str | None,
+    *,
+    profile: str = PROFILE_HYBRID,
+    tier: str | None = TIER_ALL,
+) -> str:
+    view_groups, summary, is_core = _resolve_render_view(
+        scan, profile=profile, tier=tier
+    )
+    if is_core:
+        header = (
+            f"核心工具(Top 25·画像:{profile}):可执行 "
+            f"{summary['executable_present']}/{summary['total']},"
+            f"仅包 {summary['package_only']},未装 {summary['missing']}"
+        )
+        if summary["unknown"]:
+            header += f",未知 {summary['unknown']}"
+        if scan.dpkg_error:
+            header += "(dpkg异常)"
+        header += "(未列工具仍可用 run_command;细节 man/--help)。"
+        effective_phase = (
+            _LEGACY_PHASE_TO_CORE_GROUP.get(current_phase, current_phase)
+            if current_phase is not None
+            else None
+        )
+    else:
+        header = (
+            f"本机工具盘点:可执行 {summary['executable_present']}/{summary['total']},"
+            f"仅包/目录 {summary['package_only']},未装 {summary['missing']}"
+        )
+        if summary["unknown"]:
+            header += f",未知 {summary['unknown']}"
+        if scan.dpkg_error:
+            header += "(dpkg 查询异常)"
+        header += (
+            "(仅包/目录无直接入口;未登记工具可直接用 run_command;细节请 man/--help)。"
+        )
+        effective_phase = current_phase
+
+    parts = [header]
+    for group, statuses in view_groups:
         # 当前阶段分组比其余组高一级细节(阶段优先裁剪);负层级或未指定则全体同级。
         group_level = (
             min(3, level + 1)
-            if (level >= 0 and group.key == current_phase)
+            if (level >= 0 and group.key == effective_phase)
             else level
         )
-        parts.append(_render_group(group, grouped[group.key], group_level))
+        parts.append(_render_group(group, statuses, group_level))
     return "\n\n".join(parts)
 
 
@@ -489,30 +756,48 @@ def render_tool_map(
     *,
     budget_bytes: int = MAP_BUDGET_BYTES,
     current_phase: str | None = None,
+    profile: str = PROFILE_HYBRID,
+    tier: str | None = None,
 ) -> str:
     """渲染注入 system prompt 的地图正文(不含标题,标题由 prompts 层加)。
 
-    返回文本保证 ≤ budget_bytes(UTF-8 字节)。``current_phase`` 传目录分组的
-    key(如 "recon");不匹配任何分组时全体同级渲染。
+    返回文本保证 ≤ budget_bytes(UTF-8 字节)。
+    - ``tier`` 默认 None:目录含 ``core_top25`` 时仅渲染 Top 25 核心高壁垒工具(全装环境
+      维持 ``level=3`` 含关键用法),自定义小目录则按原分组渲染;显式传 ``"all"`` 可渲染
+      全目录,传 ``"extended"`` 仅渲染扩展目录。
+    - ``profile``:场景画像(``hybrid`` / ``web_api`` / ``intranet_ad``),动态调整 Top 25
+      分组与工具置顶顺序。
+    - ``current_phase``:可选阶段优先分组 key。
     """
     if budget_bytes <= 0:
         raise ValueError("budget_bytes 必须为正")
+    if profile not in VALID_SCENARIO_PROFILES:
+        raise ValueError(
+            f"非法场景画像 profile={profile!r},可选: {VALID_SCENARIO_PROFILES}"
+        )
+    if tier is not None and tier not in VALID_RENDER_TIERS:
+        raise ValueError(
+            f"非法工具层级 tier={tier!r},可选: {VALID_RENDER_TIERS}"
+        )
+
     for level in (3, 2, 1, 0):
-        text = _render_at_level(scan, level, current_phase)
+        text = _render_at_level(
+            scan, level, current_phase, profile=profile, tier=tier
+        )
         if _utf8_len(text) <= budget_bytes:
             return text
     if current_phase is not None:
-        text = _render_at_level(scan, 0, None)
+        text = _render_at_level(scan, 0, None, profile=profile, tier=tier)
         if _utf8_len(text) <= budget_bytes:
             return text
-    floor = _render_at_level(scan, -1, None)
+    floor = _render_at_level(scan, -1, None, profile=profile, tier=tier)
     if _utf8_len(floor) <= budget_bytes:
         return floor
     return _hard_truncate(floor, budget_bytes)
 
 
 def render_startup_line(scan: ScanResult) -> str:
-    """一行启动日志(供 ``foam run`` 使用):可执行计数、仅包/未知分层与各分组计数。"""
+    """一行启动日志(供 ``foam run``):全局/Top 25 可执行计数、分层与分组计数。"""
     counts = scan.counts()
     groups = ", ".join(
         f"{g.key} {counts['groups'][g.key]['executable_present']}"
@@ -520,6 +805,9 @@ def render_startup_line(scan: ScanResult) -> str:
         for g in scan.catalog
     )
     layers = []
+    core = counts["tiers"][TIER_CORE_TOP25]
+    if core["total"]:
+        layers.append(f"核心Top25 {core['executable_present']}/{core['total']}")
     if counts["package_only"]:
         layers.append(f"仅包/目录 {counts['package_only']}")
     if counts["unknown"]:

@@ -475,14 +475,34 @@ def _tools_check() -> Check:
     else:
         status = "pass"
         remediation = ""
+    core_counts = counts["tiers"]["core_top25"]
+    ext_counts = counts["tiers"]["extended"]
+    tier_suffix = (
+        f"(核心Top25 {core_counts['executable_present']}/{core_counts['total']},"
+        f"扩展 {ext_counts['executable_present']}/{ext_counts['total']})"
+        if core_counts["total"]
+        else ""
+    )
     message = (
-        f"工具可执行 {counts['executable_present']}/{counts['total']},"
+        f"工具可执行 {counts['executable_present']}/{counts['total']}"
+        f"{tier_suffix},"
         f"仅包/目录 {counts['package_only']},"
         f"缺失 {counts['missing']}"
         + (f",未知 {counts['unknown']}" if counts["unknown"] else "")
         + f";dpkg={scan.dpkg_available}"
         + (f"({scan.dpkg_error})" if scan.dpkg_error else "")
     )
+    core_statuses = scan.core_top25
+    core_top25_tools = {
+        "executable_present": [
+            s.entry.name for s in core_statuses if s.status == "executable_present"
+        ],
+        "package_only": [
+            s.entry.name for s in core_statuses if s.status == "package_only"
+        ],
+        "missing": [s.entry.name for s in core_statuses if s.status == "missing"],
+        "unknown": [s.entry.name for s in core_statuses if s.status == "unknown"],
+    }
     return Check(
         code="tools.inventory",
         status=status,
@@ -490,6 +510,7 @@ def _tools_check() -> Check:
         remediation=remediation,
         details={
             **counts,
+            "core_top25_tools": core_top25_tools,
             "dpkg_available": scan.dpkg_available,
             "dpkg_error": scan.dpkg_error,
             "package_only_tools": [s.entry.name for s in scan.package_only],
