@@ -48,6 +48,7 @@ from foam.tui.status_model import (
     format_sidebar_activity_lines,
     status_bar_badge,
 )
+from foam.tui.theme import palette, themed_text
 
 logger = logging.getLogger(__name__)
 
@@ -167,32 +168,34 @@ def _render_thinking_header(
     text: str,
 ) -> Text:
     """渲染 ThinkingBlock 标题行(全程用 Text.append 免疫 Rich markup 注入)。"""
+    colors = palette()
+    muted = colors.variables["foreground-muted"]
     out = Text()
     if not done:
         spinner = _THINKING_SPINNER[tick % len(_THINKING_SPINNER)]
-        out.append(f"{spinner} ", style="bold #56d4dd")
+        out.append(f"{spinner} ", style=f"bold {colors.primary}")
         wave = tick % 6
         for i, ch in enumerate("思考中"):
             if i == wave:
-                style = "bold #e6edf3"
+                style = f"bold {colors.foreground}"
             elif abs(i - wave) == 1:
-                style = "#56d4dd"
+                style = colors.primary
             else:
-                style = "#8b949e"
+                style = muted
             out.append(ch, style=style)
         dots = "." * ((tick // 3) % 4)
-        out.append(f"{dots:<3}", style="#56d4dd")
-        out.append(f" {elapsed:.1f}s · {chars} 字符", style="#8b949e")
-        out.append("  [Enter 收起]" if expanded else "  [Enter 展开全文]", style="dim")
+        out.append(f"{dots:<3}", style=colors.primary)
+        out.append(f" {elapsed:.1f}s · {chars} 字符", style=muted)
+        out.append("  [Enter 收起]" if expanded else "  [Enter 展开全文]", style=muted)
         return out
 
-    out.append("▾ " if expanded else "▸ ", style="#56d4dd")
-    out.append(f"思考 {elapsed:.1f}s · {chars} 字符", style="#8b949e")
+    out.append("▾ " if expanded else "▸ ", style=colors.primary)
+    out.append(f"思考 {elapsed:.1f}s · {chars} 字符", style=muted)
     if not expanded:
         excerpt = _thinking_summary_excerpt(text, 28)
         if excerpt:
-            out.append(f" · {excerpt}", style="dim italic")
-    out.append("  [Enter 收起]" if expanded else "  [Enter 展开]", style="dim")
+            out.append(f" · {excerpt}", style=f"italic {muted}")
+    out.append("  [Enter 收起]" if expanded else "  [Enter 展开]", style=muted)
     return out
 
 
@@ -240,6 +243,8 @@ class ThinkingBlock(Vertical):
             self.remove_class("active", "pulse")
             self.add_class("done")
         self._redraw_pending = False
+        # 高频挂卸的块须能主动退订，避免下次换主题前一直被应用持有。
+        self.app.theme_changed_signal.subscribe(self, lambda _: self._redraw())
         self._redraw()
 
     def stop_timers(self) -> None:
@@ -249,6 +254,7 @@ class ThinkingBlock(Vertical):
             self._timer = None
 
     def on_unmount(self) -> None:
+        self.app.theme_changed_signal.unsubscribe(self)
         self.stop_timers()
 
     @property
@@ -1313,7 +1319,7 @@ class AnimatedWordmark(Static):
     def __init__(
         self, *, id: str = "landing-logo", interval: float = 0.11
     ) -> None:
-        super().__init__(render_animated_wordmark(__app_name__, 0), id=id)
+        super().__init__(id=id)
         self._frame = 0
         self._interval = interval
         self._timer = None
@@ -1323,6 +1329,7 @@ class AnimatedWordmark(Static):
         return self._frame
 
     def on_mount(self) -> None:
+        self.watch(self.app, "theme", self._draw_frame)
         self._timer = self.set_interval(self._interval, self.advance_frame)
 
     def on_unmount(self) -> None:
@@ -1336,7 +1343,12 @@ class AnimatedWordmark(Static):
 
     def advance_frame(self) -> None:
         self._frame += 1
-        self.update(render_animated_wordmark(__app_name__, self._frame))
+        self._draw_frame()
+
+    def _draw_frame(self) -> None:
+        self.update(
+            render_animated_wordmark(__app_name__, self._frame, dark=palette().dark)
+        )
 
 
 class WelcomeBanner(Vertical):
@@ -1369,6 +1381,24 @@ class WelcomeBanner(Vertical):
         widget.display = bool(meta)
 
 
+class _StatusLabel(Static):
+    """保留状态原文与语义色，切换时无须重取数据或重建组件。"""
+
+    def __init__(self, text: Text, *, id: str) -> None:
+        super().__init__(id=id)
+        self._status_text = text
+
+    def on_mount(self) -> None:
+        self.watch(self.app, "theme", self._refresh_colors)
+
+    def set_text(self, text: Text) -> None:
+        self._status_text = text
+        self._refresh_colors()
+
+    def _refresh_colors(self) -> None:
+        self.update(themed_text(self._status_text))
+
+
 class SidebarPane(VerticalScroll):
     """右侧栏(~30 列):全部内容为本项目生成的结构化文本(可放心用样式)。"""
 
@@ -1385,31 +1415,31 @@ class SidebarPane(VerticalScroll):
 
     def compose(self):
         yield Static("模型", classes="side-title")
-        yield Static(Text("—", style="dim"), id="side-model")
+        yield _StatusLabel(Text("—", style="dim"), id="side-model")
         yield Static("目标", classes="side-title")
-        yield Static(Text("—", style="dim"), id="side-targets")
+        yield _StatusLabel(Text("—", style="dim"), id="side-targets")
         yield Static("运行态", classes="side-title")
-        yield Static(Text("○ 待机", style="dim"), id="side-activity")
+        yield _StatusLabel(Text("○ 待机", style="dim"), id="side-activity")
         yield Static("阶段", classes="side-title")
-        yield Static(Text("—", style="dim"), id="side-phase")
+        yield _StatusLabel(Text("—", style="dim"), id="side-phase")
         yield Static("索引", classes="side-title")
-        yield Static(Text("—", style="dim"), id="side-counts")
+        yield _StatusLabel(Text("—", style="dim"), id="side-counts")
         yield Static("预算", classes="side-title")
-        yield Static(_budget_text(None, 1), id="side-budget")
+        yield _StatusLabel(_budget_text(None, 1), id="side-budget")
         yield Static("jobs", classes="side-title")
-        yield Static(Text("—", style="dim"), id="side-jobs")
+        yield _StatusLabel(Text("—", style="dim"), id="side-jobs")
         yield Static("sessions", classes="side-title")
-        yield Static(Text("—", style="dim"), id="side-sessions")
+        yield _StatusLabel(Text("—", style="dim"), id="side-sessions")
 
     def set_model(self, label: str) -> None:
         self.model_label = label
-        widget = self.query_one("#side-model", Static)
+        widget = self.query_one("#side-model", _StatusLabel)
         if not label:
-            widget.update(Text("—", style="dim"))
+            widget.set_text(Text("—", style="dim"))
             return
         if " · " in label:
             provider, model_id = label.split(" · ", 1)
-            widget.update(
+            widget.set_text(
                 Text.assemble(
                     (_clip(model_id, 27), "bold cyan"),
                     "\n",
@@ -1417,14 +1447,14 @@ class SidebarPane(VerticalScroll):
                 )
             )
             return
-        widget.update(Text(_clip(label, 27), style="bold cyan"))
+        widget.set_text(Text(_clip(label, 27), style="bold cyan"))
 
     def set_targets(self, targets: list[str], instruction: str = "") -> None:
         self.targets = [t.strip() for t in targets if t and t.strip()]
         self.instruction = instruction.strip()
-        widget = self.query_one("#side-targets", Static)
+        widget = self.query_one("#side-targets", _StatusLabel)
         if not self.targets and not self.instruction:
-            widget.update(Text("—", style="dim"))
+            widget.set_text(Text("—", style="dim"))
             return
         text = Text()
         for idx, item in enumerate(self.targets):
@@ -1435,11 +1465,11 @@ class SidebarPane(VerticalScroll):
             if self.targets:
                 text.append("\n")
             text.append(f"» {_clip(self.instruction, 26)}", style="dim")
-        widget.update(text)
+        widget.set_text(text)
 
     def set_phase(self, phase: str) -> None:
         self.phase = phase
-        self.query_one("#side-phase", Static).update(
+        self.query_one("#side-phase", _StatusLabel).set_text(
             Text(phase or "—", style="bold cyan")
         )
 
@@ -1452,7 +1482,7 @@ class SidebarPane(VerticalScroll):
             if index:
                 text.append("\n")
             text.append(line, style=style)
-        self.query_one("#side-activity", Static).update(text)
+        self.query_one("#side-activity", _StatusLabel).set_text(text)
 
     def set_counts(self, counts: dict[str, int]) -> None:
         self.counts = dict(counts)
@@ -1463,16 +1493,18 @@ class SidebarPane(VerticalScroll):
                 text.append("\n")
             style = "dim" if value == 0 else "bold"
             text.append(f"{name} {value}", style=style)
-        self.query_one("#side-counts", Static).update(text)
+        self.query_one("#side-counts", _StatusLabel).set_text(text)
 
     def set_budget(self, used: int | None, budget: int) -> None:
-        self.query_one("#side-budget", Static).update(_budget_text(used, budget))
+        self.query_one("#side-budget", _StatusLabel).set_text(
+            _budget_text(used, budget)
+        )
 
     def set_jobs(self, jobs: list[dict[str, Any]]) -> None:
         self.jobs = list(jobs)
-        target = self.query_one("#side-jobs", Static)
+        target = self.query_one("#side-jobs", _StatusLabel)
         if not jobs:
-            target.update(Text("(无)", style="dim"))
+            target.set_text(Text("(无)", style="dim"))
             return
         text = Text()
         for index, job in enumerate(jobs):
@@ -1497,13 +1529,13 @@ class SidebarPane(VerticalScroll):
                 text.append("\n")
             text.append(f"{marker} {command}", style=style)
             text.append(f"  {elapsed}s{tail}{quiet_tail}", style="dim")
-        target.update(text)
+        target.set_text(text)
 
     def set_sessions(self, sessions: list[dict[str, Any]]) -> None:
         self.sessions = list(sessions)
-        target = self.query_one("#side-sessions", Static)
+        target = self.query_one("#side-sessions", _StatusLabel)
         if not sessions:
-            target.update(Text("(无)", style="dim"))
+            target.set_text(Text("(无)", style="dim"))
             return
         text = Text()
         for index, session in enumerate(sessions):
@@ -1519,7 +1551,7 @@ class SidebarPane(VerticalScroll):
             if session.get("pending_events"):
                 # WP-05 提示识别有待处置事件:黄色文字标记高亮(D4 双通道)
                 text.append(" ⏳待输入", style="bold yellow")
-        target.update(text)
+        target.set_text(text)
 
 
 # ---------------------------------------------------------------------------
@@ -1558,7 +1590,7 @@ class StatusBar(Horizontal):
         yield Static(self._left, id="sb-left", markup=False)
         yield Static("", id="sb-center", markup=False)
         # run 前初始态写死「待机」;loop 的 idle 是待命态(_STATUS_STYLES)。
-        yield Static(Text("○ 待机", style="dim"), id="sb-right")
+        yield _StatusLabel(Text("○ 待机", style="dim"), id="sb-right")
 
     def set_left(self, left: str) -> None:
         self._left = left
@@ -1574,13 +1606,13 @@ class StatusBar(Horizontal):
     def set_status(self, status: str) -> None:
         self.status = status
         label, style = _STATUS_STYLES.get(status, (status, "dim"))
-        self.query_one("#sb-right", Static).update(Text(label, style=style))
+        self.query_one("#sb-right", _StatusLabel).set_text(Text(label, style=style))
 
     def set_projection(self, snapshot: RunViewSnapshot) -> None:
         """按 R16 状态投影更新顶栏右区短标签。"""
         self.status = snapshot.run_state
         label, style = status_bar_badge(snapshot)
-        self.query_one("#sb-right", Static).update(Text(label, style=style))
+        self.query_one("#sb-right", _StatusLabel).set_text(Text(label, style=style))
 
 
 # ---------------------------------------------------------------------------
@@ -1994,6 +2026,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/status", "run 状态与索引摘要"),
     ("/budget", "查看/显式修改总预算"),
     ("/model", "查看/切换模型或 profile"),
+    ("/theme", "查看主题来源或切换 auto|light|dark"),
     ("/target", "查看/设定授权目标(-t)"),
     ("/scope", "查看/启用可选 scope 护栏"),
     ("/exit", "退出 TUI(若任务仍在跑将触发 kill)"),

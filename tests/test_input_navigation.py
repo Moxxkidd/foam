@@ -13,6 +13,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
+import pytest
 from textual import events
 from textual.widgets import Button, Static
 
@@ -347,7 +348,7 @@ async def test_keyboard_navigation_focus_and_security_shortcuts(
 
 
 async def _verify_width_journey(
-    tmp_path: Path, width: int, height: int
+    tmp_path: Path, width: int, height: int, theme: str
 ) -> None:
     from foam.tui.app import LandingScreen, MainScreen
     from foam.tui.screens.tasks import TaskResultScreen, TasksScreen
@@ -363,6 +364,7 @@ async def _verify_width_journey(
             targets=("127.0.0.1",),
             engagements_dir=sub / "engagements",
             config_home=sub / "home",
+            theme=theme,
             wait_on_finish=True,
             show_landing=True,
         )
@@ -370,6 +372,7 @@ async def _verify_width_journey(
     async with app.run_test(headless=True, size=(width, height)) as pilot:
         await wait_for(lambda: isinstance(app.screen, LandingScreen))
         landing = app.screen
+        assert app.theme == f"foam-{theme}"
         await wait_for(lambda: backend.probe_calls >= 1)
         await pilot.pause(0.05)
 
@@ -423,6 +426,7 @@ async def _verify_width_journey(
             and app.screen.mounted_event.is_set()
         )
         res_screen = app.screen
+        assert res_screen.styles.background.hex.lower() == app.current_theme.background
         for sel in (
             "#result-banner",
             "#findings-cat-row",
@@ -454,6 +458,9 @@ async def _verify_width_journey(
             and app.screen.mounted_event.is_set()
         )
         tasks_screen = app.screen
+        assert (
+            tasks_screen.styles.background.hex.lower() == app.current_theme.background
+        )
         for sel in (
             "#tasks-header",
             "#btn-task-new",
@@ -467,10 +474,13 @@ async def _verify_width_journey(
         await wait_for(lambda: app.screen is main)
 
 
-async def test_responsive_80_110_160_and_non_color_status(tmp_path: Path) -> None:
+@pytest.mark.parametrize("theme", ["dark", "light"])
+async def test_responsive_80_110_160_and_non_color_status(
+    tmp_path: Path, theme: str
+) -> None:
     """80/110/160 列无鼠标完成全流程，全部按钮/卡片可见不越界且状态不止靠颜色。"""
     for width, height in ((80, 30), (110, 36), (160, 45)):
-        await _verify_width_journey(tmp_path, width, height)
+        await _verify_width_journey(tmp_path, width, height, theme)
 
 
 # ---------------------------------------------------------------------------

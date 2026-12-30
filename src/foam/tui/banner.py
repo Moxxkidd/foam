@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import math
 
+from rich.color import Color
 from rich.text import Text
+
+from foam.tui.wordmark_palette import DARK, LIGHT, RGB, Gradient
 
 GLYPH_ROWS = 5
 
@@ -75,21 +78,31 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
-def _hex_to_rgb(value: str) -> tuple[int, int, int]:
-    cleaned = value.lstrip("#")
-    return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
-
-
-def _lerp_rgb(
-    c1: tuple[int, int, int], c2: tuple[int, int, int], t: float
-) -> tuple[int, int, int]:
+def _lerp_rgb(c1: RGB, c2: RGB, t: float) -> RGB:
     ratio = _clamp(t, 0.0, 1.0)
     return tuple(round(a + (b - a) * ratio) for a, b in zip(c1, c2, strict=True))  # type: ignore[return-value]
 
 
-def _sample_gradient(
-    stops: tuple[tuple[float, tuple[int, int, int]], ...], t: float
-) -> tuple[int, int, int]:
+def render_gradient_wordmark(text: str, start: str, end: str) -> Text:
+    """呼号门的五行字标沿水平方向从主题主色渐变到辅色。"""
+    left = Color.parse(start).get_truecolor()
+    right = Color.parse(end).get_truecolor()
+    rows = render_wordmark(text)
+    span = max(1, max(map(len, rows)) - 1)
+    result = Text()
+    for index, row in enumerate(rows):
+        if index:
+            result.append("\n")
+        for col, ch in enumerate(row):
+            if ch == " ":
+                result.append(" ")
+                continue
+            r, g, b = _lerp_rgb(left, right, col / span)
+            result.append(ch, style=f"bold #{r:02x}{g:02x}{b:02x}")
+    return result
+
+
+def _sample_gradient(stops: Gradient, t: float) -> RGB:
     clamped = _clamp(t, stops[0][0], stops[-1][0])
     for idx in range(len(stops) - 1):
         p0, c0 = stops[idx]
@@ -100,18 +113,6 @@ def _sample_gradient(
     return stops[-1][1]
 
 
-_FG_WAVE_STOPS: tuple[tuple[float, tuple[int, int, int]], ...] = (
-    (0.00, _hex_to_rgb("#0284c7")),
-    (0.35, _hex_to_rgb("#06b6d4")),
-    (0.70, _hex_to_rgb("#2dd4bf")),
-    (1.00, _hex_to_rgb("#99f6e4")),
-)
-_CREST_WHITE = _hex_to_rgb("#ecfeff")
-_SHADOW_WAVE_STOPS: tuple[tuple[float, tuple[int, int, int]], ...] = (
-    (0.00, _hex_to_rgb("#134e5e")),
-    (0.50, _hex_to_rgb("#0e7490")),
-    (1.00, _hex_to_rgb("#1e88a8")),
-)
 _SHADOW_CHARS: dict[tuple[int, int, int], str] = {
     (0, 1, 0): "╗",
     (0, 1, 1): "║",
@@ -158,7 +159,7 @@ def render_3d_wordmark(
 
 
 def _bubble_overlay(
-    frame: int, rows: int, cols: int
+    frame: int, rows: int, cols: int, colors: tuple[str, str, str, str]
 ) -> dict[tuple[int, int], tuple[str, str]]:
     """确定性生成四周与字隙上浮的微气泡(不使用随机数)。"""
     bubbles: dict[tuple[int, int], tuple[str, str]] = {}
@@ -175,19 +176,19 @@ def _bubble_overlay(
         sway = round(math.sin((frame + idx * 3) * 0.25) * 0.8)
         b_col = max(0, min(cols - 1, base_col + sway))
         if progress < 0.35:
-            glyph, color = "◦", "#38bdf8"
+            glyph, color = "◦", colors[0]
         elif progress < 0.65:
-            glyph, color = "∘", "#56d4dd"
+            glyph, color = "∘", colors[1]
         elif progress < 0.85:
-            glyph, color = "°", "#99f6e4"
+            glyph, color = "°", colors[2]
         else:
-            glyph, color = "·", "#64748b"
+            glyph, color = "·", colors[3]
         bubbles[(b_row, b_col)] = (glyph, color)
     return bubbles
 
 
 def render_animated_wordmark(
-    text: str, frame: int, *, pad_top: int = 2, pad_sides: int = 4
+    text: str, frame: int, *, pad_top: int = 2, pad_sides: int = 4, dark: bool = True
 ) -> Text:
     """渲染动态海沫波纹 + 立体阴影 + 上浮微气泡大号字标(真彩色 Text)。"""
     raw_grid = render_3d_wordmark(text, scale_x=2, letter_gap=3)
@@ -205,7 +206,8 @@ def render_animated_wordmark(
     word_width = len(grid[0]) if grid else 1
     rows = pad_top + len(grid)
     cols = word_width + pad_sides * 2
-    bubbles = _bubble_overlay(frame, rows, cols)
+    palette = DARK if dark else LIGHT
+    bubbles = _bubble_overlay(frame, rows, cols, palette.bubbles)
     phase = frame * 0.22
 
     rendered = Text()
@@ -233,15 +235,15 @@ def render_animated_wordmark(
             if kind == "fg":
                 crest = max(0.0, math.sin(col * 0.14 - row * 0.35 - phase * 0.85)) ** 5
                 rgb = _lerp_rgb(
-                    _sample_gradient(_FG_WAVE_STOPS, t),
-                    _CREST_WHITE,
+                    _sample_gradient(palette.wave, t),
+                    palette.crest,
                     crest * 0.85,
                 )
                 rendered.append(
                     ch, style=f"bold #{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
                 )
             else:
-                rgb = _sample_gradient(_SHADOW_WAVE_STOPS, t)
+                rgb = _sample_gradient(palette.shadow, t)
                 rendered.append(
                     ch, style=f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
                 )

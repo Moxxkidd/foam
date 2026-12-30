@@ -51,7 +51,6 @@ import argparse
 import asyncio
 import getpass
 import hashlib
-import json
 import logging
 import os
 import sqlite3
@@ -97,7 +96,15 @@ from foam.agent.scope_compiler import (
     scope_event_payload,
 )
 from foam.agent.toolmap import render_tool_map, scan_tools
-from foam.config import get_profile, list_profiles, sanitize_url
+from foam.config import (
+    THEME_CHOICES,
+    get_profile,
+    list_profiles,
+    load_config_dir,
+    sanitize_url,
+    save_config_dir,
+    theme_preference,
+)
 from foam.evidence import write_manifest
 from foam.guard.audit import (
     KIND_CALLBACK_PORTS_AUTHORIZED,
@@ -156,7 +163,8 @@ from foam.tools.session import TOOL_SCHEMAS as SESSION_TOOL_SCHEMAS
 from foam.tools.session import SessionTool
 from foam.tools.state import TOOL_SCHEMAS as STATE_TOOL_SCHEMAS
 from foam.tools.state import StateTool
-from foam.tui.banner import render_wordmark
+from foam.tui.appearance import detect_appearance, terminal_appearance
+from foam.tui.banner import render_gradient_wordmark
 from foam.tui.bridge import (
     ActivityMsg,
     CompressedMsg,
@@ -183,6 +191,7 @@ from foam.tui.status_model import (
     format_failure_recovery_notice,
     format_status_report,
 )
+from foam.tui.theme import DARK, LIGHT, palette
 from foam.tui.widgets import (
     AnimatedWordmark,
     InputDock,
@@ -232,6 +241,7 @@ _CORRECTION_LABELS = {
 
 _HELP_TEXT = """斜杠命令(输入 / 有补全):
   /help     本帮助
+  /theme    查看当前主题与来源，/theme auto|light|dark 切换并保存
   /tasks    任务列表(新建/恢复/只读查看)
   /findings 只读成果与发现工作台([目标IP];支持过滤/分页/证据与复现查看)
   /verify-finding  操作员核验发现/凭证(<vuln|cred>:<ID> [说明];仅活动持锁会话可用)
@@ -324,6 +334,7 @@ class TUIConfig:
     host_bindings_source: str = ""
     pinned_hosts: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     pending_host_confirm: bool = False
+    theme: str | None = None
 
     @property
     def home_path(self) -> Path:
@@ -452,39 +463,15 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
 # 呼号本地配置(D1:~/.foam/config.json,下次启动预填)
 # ---------------------------------------------------------------------------
 
-_CONFIG_FILENAME = "config.json"
-
-
-def _load_config_dict(home: Path) -> dict[str, Any]:
-    """安全读取 home/config.json 完整字典;缺失或损坏按 {} 处理。"""
-    try:
-        data = json.loads((home / _CONFIG_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def load_operator(home: Path) -> str:
     """读本地配置里的呼号;任何读取/解析问题都按「无预填」处理。"""
-    value = _load_config_dict(home).get("operator")
+    value = load_config_dir(home).get("operator")
     return value.strip() if isinstance(value, str) else ""
 
 
 def save_operator(home: Path, operator: str) -> None:
     """合并写入呼号(保留配置里未来可能存在的其他键);文件 0600。"""
-    home.mkdir(parents=True, exist_ok=True)
-    path = home / _CONFIG_FILENAME
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, ValueError):
-        data = {}
-    data["operator"] = operator
-    path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    os.chmod(path, 0o600)
+    save_config_dir(home, {"operator": operator})
 
 
 # ---------------------------------------------------------------------------
@@ -514,34 +501,6 @@ class RunFinishedMsg(Message):
 # ---------------------------------------------------------------------------
 
 
-def _hex_to_rgb(value: str) -> tuple[int, int, int]:
-    value = value.lstrip("#")
-    return (
-        int(value[0:2], 16),
-        int(value[2:4], 16),
-        int(value[4:6], 16),
-    )
-
-
-def _gradient_wordmark(lines: list[str], start: str, end: str) -> Text:
-    """给点阵字标上横向渐变(迎宾屏主视觉;对齐 strix 的海报感)。"""
-    c1 = _hex_to_rgb(start)
-    c2 = _hex_to_rgb(end)
-    width = max((len(line) for line in lines), default=1)
-    text = Text()
-    for row in lines:
-        for col, ch in enumerate(row):
-            if ch == " ":
-                text.append(" ")
-                continue
-            ratio = col / max(1, width - 1)
-            rgb = tuple(round(a + (b - a) * ratio) for a, b in zip(c1, c2, strict=True))
-            text.append(ch, style=f"bold #{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}")
-        if row is not lines[-1]:
-            text.append("\n")
-    return text
-
-
 @dataclass
 class WelcomeInfo:
     """迎宾屏展示数据(品牌名只经 __app_name__ 进来,验收 5)。
@@ -551,7 +510,6 @@ class WelcomeInfo:
     file 流(True)渲染逐字节不变。
     """
 
-    wordmark: Text
     version: str
     backend_label: str
     scope_path: str
@@ -570,7 +528,7 @@ class WelcomeScreen(Screen):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="gate"):
-            yield Static(self.info.wordmark, id="wm-logo")
+            yield Static(id="wm-logo")
             yield Static(f"v{self.info.version}", id="wm-version")
             if self.info.scope_declared:
                 meta_text = (
@@ -599,7 +557,14 @@ class WelcomeScreen(Screen):
             yield Static("Enter 进入 · Ctrl-D / Ctrl-Q 退出", id="wm-hint")
 
     def on_mount(self) -> None:
+        self.watch(self.app, "theme", self._refresh_wordmark)
         self.query_one("#callsign", Input).focus()
+
+    def _refresh_wordmark(self) -> None:
+        colors = palette()
+        self.query_one("#wm-logo", Static).update(
+            render_gradient_wordmark(__app_name__, colors.primary, colors.secondary)
+        )
 
     def show_error(self, text: str) -> None:
         error = self.query_one("#gate-error", Static)
@@ -677,37 +642,44 @@ class LandingScreen(Screen):
         else:
             target_widget.display = False
 
+        self.watch(self.app, "theme", self._render_landing_colors)
+        self.query_one("#landing-input", LandingPromptInput).focus()
+        self.run_worker(self._run_probe(), exclusive=True)
+
+    def _render_landing_colors(self) -> None:
+        colors = palette()
+        muted = colors.variables["foreground-muted"]
         keys = Text()
-        keys.append("Enter", style="bold #e6edf3")
-        keys.append(" 启动 ", style="dim")
-        keys.append("Ctrl+J", style="bold #e6edf3")
-        keys.append(" 换行 ", style="dim")
-        keys.append("/tasks", style="bold #e6edf3")
-        keys.append(" · ", style="dim")
-        keys.append("/model", style="bold #e6edf3")
-        keys.append(" · ", style="dim")
-        keys.append("Ctrl+C/D", style="bold #e6edf3")
-        keys.append(" 退出", style="dim")
+        keys.append("Enter", style=f"bold {colors.foreground}")
+        keys.append(" 启动 ", style=muted)
+        keys.append("Ctrl+J", style=f"bold {colors.foreground}")
+        keys.append(" 换行 ", style=muted)
+        keys.append("/tasks", style=f"bold {colors.foreground}")
+        keys.append(" · ", style=muted)
+        keys.append("/model", style=f"bold {colors.foreground}")
+        keys.append(" · ", style=muted)
+        keys.append("Ctrl+C/D", style=f"bold {colors.foreground}")
+        keys.append(" 退出", style=muted)
         self.query_one("#landing-keys", Static).update(keys)
 
         self._render_model_badge()
         self._render_probe_status()
-        self.query_one("#landing-input", LandingPromptInput).focus()
-        self.run_worker(self._run_probe(), exclusive=True)
 
     def _render_model_badge(self) -> None:
+        colors = palette()
+        muted = colors.variables["foreground-muted"]
         model_id = self.tui._current_model_id() or "(default)"
         provider = self.tui.config.backend.provider
         symbol, dot_style = {
-            "verified": ("✓ ", "#38bdf8"),
-            "error": ("⚠ ", "#d29922"),
-            "unsupported": ("○ ", "dim #8b949e"),
-        }.get(self._probe_state, ("◌ ", "dim #38bdf8"))
+            "verified": ("✓ ", colors.accent),
+            "error": ("⚠ ", colors.warning),
+            "unsupported": ("○ ", muted),
+        }.get(self._probe_state, ("◌ ", colors.accent))
         text = Text.assemble(
             (symbol, dot_style),
-            (model_id, "bold #e6edf3"),
-            (" · ", "dim"),
-            (provider, "#8b949e"),
+            (model_id, f"bold {colors.foreground}"),
+            (" · ", muted),
+            (provider, muted),
         )
         try:
             self.query_one("#landing-model", Static).update(text)
@@ -715,34 +687,36 @@ class LandingScreen(Screen):
             pass
 
     def _render_probe_status(self) -> None:
+        colors = palette()
+        muted = colors.variables["foreground-muted"]
         if self._status_override is not None:
             kind, msg = self._status_override
             style = {
-                "success": "#38bdf8",
-                "error": "#f85149",
-                "warn": "#d29922",
-            }.get(kind, "dim")
+                "success": colors.accent,
+                "error": colors.error,
+                "warn": colors.warning,
+            }.get(kind, muted)
             content = Text(msg, style=style)
         elif self._probe_state == "checking":
-            content = Text("◌ Verifying model connection...", style="dim")
+            content = Text("◌ Verifying model connection...", style=muted)
         elif self._probe_state == "verified":
             suffix = (
                 f" ({self._probe_count} models)" if self._probe_count > 0 else ""
             )
             content = Text.assemble(
-                ("Verifying model connection...\n", "dim"),
-                (f"✓ Model connection verified{suffix}", "#38bdf8"),
+                ("Verifying model connection...\n", muted),
+                (f"✓ Model connection verified{suffix}", colors.accent),
             )
         elif self._probe_state == "unsupported":
             content = Text.assemble(
-                ("Verifying model connection...\n", "dim"),
-                ("○ Model endpoint ready (model listing unavailable)", "dim"),
+                ("Verifying model connection...\n", muted),
+                ("○ Model endpoint ready (model listing unavailable)", muted),
             )
         else:
             detail = f": {self._probe_detail}" if self._probe_detail else ""
             content = Text.assemble(
-                ("Verifying model connection...\n", "dim"),
-                (f"⚠ Model connection check failed{detail}", "#d29922"),
+                ("Verifying model connection...\n", muted),
+                (f"⚠ Model connection check failed{detail}", colors.warning),
             )
         try:
             self.query_one("#landing-probe", Static).update(content)
@@ -824,6 +798,9 @@ class LandingScreen(Screen):
         raw = msg.text.strip()
         self._set_landing_draft_hint("")
         if "\n" not in raw:
+            if raw and raw.split(maxsplit=1)[0].lower() == "/theme":
+                self.tui.handle_theme_command(raw)
+                return
             if raw == "/exit":
                 self.action_quit_landing()
                 return
@@ -1313,6 +1290,8 @@ class MainScreen(Screen):
         loop = self.tui.active_loop
         if command == "/help":
             self.narrative.add_notice("help", _HELP_TEXT)
+        elif command == "/theme":
+            self.tui.handle_theme_command(raw)
         elif command in ("/tasks", "/recent"):
             self.run_worker(self.tui.open_tasks())
         elif command == "/findings":
@@ -1944,6 +1923,13 @@ class TuiApp(App[None]):
     def __init__(self, config: TUIConfig) -> None:
         super().__init__()
         self.config = config
+        self.register_theme(DARK)
+        self.register_theme(LIGHT)
+        mode, source = theme_preference(config.theme, config.home_path)
+        self._theme_mode = mode
+        self._theme_source = source
+        initial = terminal_appearance() if mode == "auto" else mode
+        self.theme = LIGHT.name if initial == "light" else DARK.name
         self._budget = BudgetLedger(
             BudgetLimits(
                 context_tokens=config.max_context_tokens,
@@ -2084,9 +2070,52 @@ class TuiApp(App[None]):
 
     # ---------- 屏幕流 ----------
 
+    @property
+    def theme_status(self) -> str:
+        return f"主题 {self.theme}（{self._theme_mode}，来源 {self._theme_source}）"
+
+    def handle_theme_command(self, raw: str) -> None:
+        parts = raw.split(maxsplit=1)
+        if len(parts) == 1:
+            self._notify_ui("info", self.theme_status)
+            return
+        choice = parts[1].lower()
+        if choice not in THEME_CHOICES:
+            self._notify_ui("error", "用法 /theme [auto|light|dark]")
+            return
+        # 晚到的系统探测结果不能覆盖更新的手动选择。
+        self.run_worker(
+            self._apply_theme(choice, "/theme", save=True),
+            group="theme", exclusive=True,
+        )
+
+    async def _apply_theme(self, mode: str, source: str, *, save: bool = False) -> None:
+        effective = mode
+        if mode == "auto":
+            effective, signal = await detect_appearance(headless=self.is_headless)
+            source = f"{source} → {signal}"
+        self._theme_mode, self._theme_source = mode, source
+        self.theme = LIGHT.name if effective == "light" else DARK.name
+        if save:
+            try:
+                save_config_dir(self.config.home_path, {"theme": mode})
+            except OSError:
+                kind, detail = "error", "偏好写入失败，仅本次生效"
+            else:
+                kind, detail = "success", "已保存"
+            # 系统回复可能正好赶上换屏。仅提示等待主屏，选色和保存已完成。
+            if self._main is not None:
+                await self._main.mounted_event.wait()
+            self._notify_ui(kind, f"{self.theme_status}，{detail}")
+
     async def on_mount(self) -> None:
         from foam.tui.screens.tasks import TasksScreen
 
+        if self._theme_mode == "auto":
+            self.run_worker(
+                self._apply_theme("auto", self._theme_source),
+                group="theme", exclusive=True,
+            )
         if not self.config.require_welcome:
             resolved = str(self.config.operator or "").strip()
             if not resolved:
@@ -2108,9 +2137,6 @@ class TuiApp(App[None]):
             return
         declared = self.config.scope is not None
         info = WelcomeInfo(
-            wordmark=_gradient_wordmark(
-                render_wordmark(__app_name__), "#56d4dd", "#58a6ff"
-            ),
             version=__version__,
             backend_label=self.backend_label,
             # NL 仪式流(D9):scope 待声明,占位值不进 compose(渲染分支钉死)
@@ -3875,7 +3901,7 @@ class TuiApp(App[None]):
                     f"● {provider} / {current_model}  [当前]",
                 )
             )
-        cfg = _load_config_dict(self.config.home_path)
+        cfg = load_config_dir(self.config.home_path)
         for pname, pdata in list_profiles(cfg).items():
             p_backend = pdata.get("backend") or provider
             p_model = pdata.get("model") or "(默认)"
@@ -4099,7 +4125,7 @@ class TuiApp(App[None]):
         if self.run_handle is not None and self.active_loop is None:
             self._notify_ui("info", "run 已结束,不可切换 profile")
             return False
-        cfg = _load_config_dict(self.config.home_path)
+        cfg = load_config_dir(self.config.home_path)
         profile = get_profile(cfg, profile_name)
         if profile is None:
             self._notify_ui("error", f"未找到 profile '{profile_name}'")
@@ -4320,6 +4346,7 @@ def main(args) -> int:
         host_bindings_source=host_bindings_source,
         pinned_hosts=pinned_hosts,
         pending_host_confirm=pending_host_confirm,
+        theme=getattr(args, "theme", None),
         **kwargs,
     )
     return run_tui(config)

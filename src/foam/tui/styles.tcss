@@ -1,26 +1,31 @@
-/* WP-09 深色主题(一套,不做主题系统)。
+/* R39 明暗主题共用语义变量，配色见 theme.py。
    语义色(D4):阶段 cyan / 成功 green / 失败 red / 警告 yellow / 思考 gray /
    插话 blue;所有状态同时有文字标记(不只靠颜色)。 */
 
 Screen {
-    background: #0d1117;
-    color: #e6edf3;
+    background: $background;
+    color: $foreground;
 }
 
 Button:focus, .compact-btn:focus {
-    border: solid #56d4dd;
+    border: solid $primary;
     text-style: bold underline;
 }
 
 .compact-btn:focus {
     border: none;
-    background: #2f81f7;
-    color: #ffffff;
+    background: $primary;
+    color: $background;
     text-style: bold underline;
 }
 
-ListView:focus {
-    border: solid #56d4dd;
+ListView:focus, #tasks-list:focus, #model-list:focus, #completion:focus {
+    border: solid $primary;
+}
+
+/* 原生控件的半透明占位文字在浅底上过淡。 */
+TextArea .text-area--placeholder, Input .input--placeholder {
+    color: $foreground-muted;
 }
 
 /* ---------- 迎宾屏 ---------- */
@@ -40,39 +45,39 @@ WelcomeScreen {
 }
 
 #wm-version {
-    color: #8b949e;
+    color: $foreground-muted;
     text-align: center;
 }
 
 #wm-meta {
-    color: #e6edf3;
+    color: $foreground;
     text-align: center;
     margin-top: 1;
 }
 
 #wm-redline {
-    color: #d29922;
+    color: $warning;
     text-align: center;
     margin: 1 0;
 }
 
 #callsign {
     width: 42;
-    border: solid #30363d;
-    background: #161b22;
+    border: solid $border-blurred;
+    background: $surface;
 }
 
 #callsign:focus {
-    border: solid #56d4dd;
+    border: solid $primary;
 }
 
 #gate-error {
-    color: #f85149;
+    color: $error;
     text-align: center;
 }
 
 #wm-hint {
-    color: #8b949e;
+    color: $foreground-muted;
     text-align: center;
     margin-top: 1;
 }
@@ -81,7 +86,7 @@ WelcomeScreen {
 
 LandingScreen {
     align: center middle;
-    background: #090d12;
+    background: $background-darken-1;
 }
 
 #landing-shell {
@@ -101,20 +106,20 @@ LandingScreen {
     width: 100%;
     height: auto;
     text-align: center;
-    color: #8b949e;
+    color: $foreground-muted;
     margin: 1 0 1 0;
 }
 
 #landing-card {
     width: 100%;
     height: auto;
-    border: round #38bdf8;
-    background: #0d1117;
+    border: round $accent;
+    background: $background;
     padding: 1 2;
 }
 
 #landing-card:focus-within {
-    border: round #56d4dd;
+    border: round $primary;
 }
 
 #landing-input-row {
@@ -126,7 +131,7 @@ LandingScreen {
 #landing-prompt-glyph {
     width: 2;
     height: 1;
-    color: #38bdf8;
+    color: $accent;
     text-style: bold;
 }
 
@@ -137,7 +142,7 @@ LandingScreen {
     border: none;
     padding: 0;
     background: transparent;
-    color: #e6edf3;
+    color: $foreground;
 }
 
 #landing-input:focus {
@@ -147,14 +152,14 @@ LandingScreen {
 #landing-draft-hint {
     width: 100%;
     height: auto;
-    color: #8b949e;
+    color: $foreground-muted;
     margin-top: 1;
 }
 
 #landing-targets {
     width: 100%;
     height: auto;
-    color: #56d4dd;
+    color: $primary;
     margin-top: 1;
 }
 
@@ -178,7 +183,7 @@ LandingScreen {
 #landing-probe {
     width: 100%;
     height: auto;
-    color: #8b949e;
+    color: $foreground-muted;
     padding: 0 1;
     margin-top: 1;
 }
@@ -198,7 +203,7 @@ LandingScreen {
 #landing-version {
     width: auto;
     height: 1;
-    color: #8b949e;
+    color: $foreground-muted;
     text-align: right;
 }
 
@@ -206,14 +211,14 @@ LandingScreen {
 
 #statusbar {
     height: 1;
-    background: #161b22;
+    background: $surface;
     padding: 0 1;
 }
 
 #sb-left {
     width: auto;
     margin-right: 2;
-    color: #e6edf3;
+    color: $foreground;
     text-style: bold;
     text-wrap: nowrap;
 }
@@ -222,7 +227,7 @@ LandingScreen {
     width: 1fr;
     padding: 0 1;
     text-align: center;
-    color: #8b949e;
+    color: $foreground-muted;
     text-wrap: nowrap;
     text-overflow: ellipsis;
 }
@@ -243,18 +248,18 @@ LandingScreen {
 #narrative {
     width: 1fr;
     padding: 0 1;
-    scrollbar-color: #30363d;
+    scrollbar-color: $scrollbar;
 }
 
 #sidebar {
     width: 30;
-    background: #161b22;
-    border-left: solid #30363d;
+    background: $surface;
+    border-left: solid $border-blurred;
     padding: 0 1;
 }
 
 .side-title {
-    color: #56d4dd;
+    color: $primary;
     text-style: bold;
     margin-top: 1;
 }
@@ -262,12 +267,12 @@ LandingScreen {
 /* ---------- 叙述流块 ---------- */
 
 .stream {
-    color: #e6edf3;
+    color: $foreground;
     height: auto;
 }
 
 .phase-divider {
-    color: #56d4dd;
+    color: $primary;
     text-style: bold;
     text-align: center;
     margin-top: 1;
@@ -279,84 +284,84 @@ LandingScreen {
     height: auto;
 }
 
-.notice.ok { color: #3fb950; }
-.notice.fail { color: #f85149; }
-.notice.warn { color: #d29922; }
-.notice.dim { color: #8b949e; }
-.notice.phase { color: #56d4dd; }
-.notice.blue { color: #58a6ff; }
+.notice.ok { color: $success; }
+.notice.fail { color: $error; }
+.notice.warn { color: $warning; }
+.notice.dim { color: $foreground-muted; }
+.notice.phase { color: $primary; }
+.notice.blue { color: $secondary; }
 
 .history-load-bar {
     height: auto;
     padding: 0 1;
     margin: 0 0 1 0;
-    background: #161b22;
-    color: #56d4dd;
-    border: dashed #30363d;
+    background: $surface;
+    color: $primary;
+    border: dashed $border-blurred;
 }
 
 .history-load-bar:focus {
-    border: solid #56d4dd;
+    border: solid $primary;
     text-style: bold;
 }
 
 /* ---------- 内联欢迎条(Strix 对齐) ---------- */
 
 #welcome-banner {
-    border: round #30363d;
-    background: #161b22;
+    border: round $border-blurred;
+    background: $surface;
     padding: 0 1;
     margin: 0 0 1 0;
     height: auto;
 }
 
 #banner-title {
-    color: #56d4dd;
+    color: $primary;
     text-style: bold;
     height: auto;
 }
 
 #banner-meta {
-    color: #8b949e;
+    color: $foreground-muted;
     height: auto;
 }
 
 #banner-hint {
-    color: #c9d1d9;
+    color: $foreground;
     height: auto;
 }
 
 /* ---------- 思考块(gray,默认折叠) ---------- */
 
 .thinking {
-    border-left: solid #30363d;
+    border-left: solid $border-blurred;
     padding-left: 1;
     height: auto;
 }
 
 .thinking.active {
-    border-left: solid #56d4dd;
+    border-left: solid $primary;
 }
 
 .thinking.active.pulse {
-    border-left: solid #58a6ff;
+    border-left: solid $secondary;
 }
 
 .thinking.done {
-    border-left: solid #30363d;
+    border-left: solid $border-blurred;
 }
 
 .thinking:focus {
-    border-left: solid #8b949e;
+    border-left: solid $foreground-muted;
 }
 
 .thinking-header {
-    color: #8b949e;
+    color: $foreground-muted;
     height: auto;
 }
 
 .thinking-preview {
-    color: #8b949e;
+    color: $foreground-muted;
     text-style: italic;
     padding-left: 2;
     max-height: 3;
@@ -364,9 +369,9 @@ LandingScreen {
 }
 
 .thinking-body {
-    color: #8b949e;
+    color: $foreground-muted;
     text-style: italic;
-    background: #161b22;
+    background: $surface;
     padding: 0 1;
     height: auto;
 }
@@ -374,31 +379,31 @@ LandingScreen {
 /* ---------- 工具卡(紧凑流) ---------- */
 
 .toolcard {
-    border-left: solid #30363d;
+    border-left: solid $border-blurred;
     padding-left: 1;
     height: auto;
 }
 
 .toolcard:focus {
-    border-left: solid #e6edf3;
+    border-left: solid $foreground;
 }
 
 .card-header {
     height: auto;
 }
 
-.toolcard.running .card-header { color: #e6edf3; }
-.toolcard.ok .card-header { color: #3fb950; }
-.toolcard.fail .card-header { color: #f85149; }
-.toolcard.warn .card-header { color: #d29922; }
+.toolcard.running .card-header { color: $foreground; }
+.toolcard.ok .card-header { color: $success; }
+.toolcard.fail .card-header { color: $error; }
+.toolcard.warn .card-header { color: $warning; }
 .toolcard.denied .card-header {
-    color: #f85149;
+    color: $error;
     text-style: bold;
 }
 
 .card-body {
-    color: #c9d1d9;
-    background: #161b22;
+    color: $foreground;
+    background: $surface;
     padding: 0 1;
     height: auto;
 }
@@ -406,7 +411,7 @@ LandingScreen {
 /* ---------- scope 确认卡(WP-14c) ---------- */
 
 #scopecard {
-    border: solid #56d4dd;
+    border: solid $primary;
     padding: 0 1;
     margin: 1 0;
     height: auto;
@@ -414,22 +419,22 @@ LandingScreen {
 
 #scope-card-title {
     text-style: bold;
-    color: #56d4dd;
+    color: $primary;
     height: auto;
 }
 
 #scope-card-context {
-    color: #d29922;
-    background: #161b22;
-    border-left: solid #d29922;
+    color: $warning;
+    background: $surface;
+    border-left: solid $warning;
     padding: 0 1;
     margin-top: 1;
     height: auto;
 }
 
 #scope-card-body {
-    color: #e6edf3;
-    background: #161b22;
+    color: $foreground;
+    background: $surface;
     padding: 0 1;
     margin: 1 0;
     height: auto;
@@ -437,30 +442,30 @@ LandingScreen {
 
 /* Q9 空规则集 / 编译失败:颜色 + 粗体第二通道(不只靠颜色) */
 #scope-card-body.scope-empty {
-    color: #d29922;
+    color: $warning;
     text-style: bold;
 }
 
 #scope-card-body.scope-error {
-    color: #f85149;
+    color: $error;
 }
 
 #scope-card-hosts {
-    color: #d29922;
-    background: #161b22;
-    border-left: solid #d29922;
+    color: $warning;
+    background: $surface;
+    border-left: solid $warning;
     padding: 0 1;
     margin: 0 0 1 0;
     height: auto;
 }
 
 #scope-card-hosts.hosts-error {
-    color: #f85149;
-    border-left: solid #f85149;
+    color: $error;
+    border-left: solid $error;
 }
 
 #scope-card-status {
-    color: #8b949e;
+    color: $foreground-muted;
     height: auto;
 }
 
@@ -474,19 +479,19 @@ LandingScreen {
 }
 
 #scope-correction {
-    border: solid #30363d;
-    background: #161b22;
+    border: solid $border-blurred;
+    background: $surface;
     height: auto;
 }
 
 #scope-correction:focus {
-    border: solid #56d4dd;
+    border: solid $primary;
 }
 
 /* ---------- 模型选择器卡(/model) ---------- */
 
 #modelcard {
-    border: solid #56d4dd;
+    border: solid $primary;
     padding: 0 1;
     margin: 1 0;
     height: auto;
@@ -494,31 +499,31 @@ LandingScreen {
 
 #model-card-title {
     text-style: bold;
-    color: #56d4dd;
+    color: $primary;
     height: auto;
 }
 
 #model-card-status {
-    color: #8b949e;
+    color: $foreground-muted;
     height: auto;
 }
 
 #model-list {
     max-height: 10;
     height: auto;
-    background: #161b22;
-    border: solid #30363d;
+    background: $surface;
+    border: solid $border-blurred;
     margin: 1 0;
 }
 
 #model-custom-input {
-    border: solid #30363d;
-    background: #161b22;
+    border: solid $border-blurred;
+    background: $surface;
     height: auto;
 }
 
 #model-custom-input:focus {
-    border: solid #56d4dd;
+    border: solid $primary;
 }
 
 #model-card-buttons {
@@ -533,8 +538,8 @@ LandingScreen {
 /* ---------- kill 确认条 ---------- */
 
 #killbar {
-    background: #f85149;
-    color: #0d1117;
+    background: $error;
+    color: $background;
     text-style: bold;
     padding: 0 1;
     height: auto;
@@ -548,26 +553,26 @@ LandingScreen {
 
 #completion {
     max-height: 7;
-    background: #161b22;
-    border: solid #30363d;
+    background: $surface;
+    border: solid $border-blurred;
     padding: 0 1;
 }
 
 #input {
-    border: solid #30363d;
-    background: #161b22;
+    border: solid $border-blurred;
+    background: $surface;
     padding: 0 1;
-    color: #e6edf3;
+    color: $foreground;
     min-height: 3;
 }
 
 #input:focus {
-    border: solid #56d4dd;
+    border: solid $primary;
 }
 
 #input-hint {
     height: 1;
-    color: #8b949e;
+    color: $foreground-muted;
     padding: 0 1;
     text-wrap: nowrap;
     text-overflow: ellipsis;
@@ -577,8 +582,8 @@ LandingScreen {
 
 #scroll-bar {
     height: 1;
-    background: #1c2430;
-    color: #56d4dd;
+    background: $panel;
+    color: $primary;
     text-style: bold;
     padding: 0 1;
     text-wrap: nowrap;
@@ -586,35 +591,35 @@ LandingScreen {
 }
 
 #scroll-bar:focus {
-    background: #1f2937;
-    color: #ffffff;
+    background: $panel;
+    color: $foreground;
     text-style: bold reverse;
 }
 
 /* ---------- R18 终态四维摘要与导航条 ---------- */
 
 #terminal-bar {
-    background: #161b22;
-    border-top: solid #30363d;
-    border-bottom: solid #30363d;
+    background: $surface;
+    border-top: solid $border-blurred;
+    border-bottom: solid $border-blurred;
     padding: 0 1;
     height: auto;
 }
 
 #terminal-bar.ok {
-    border-left: solid #3fb950;
+    border-left: solid $success;
 }
 
 #terminal-bar.warn {
-    border-left: solid #d29922;
+    border-left: solid $warning;
 }
 
 #terminal-bar.fail {
-    border-left: solid #f85149;
+    border-left: solid $error;
 }
 
 #terminal-summary-text {
-    color: #e6edf3;
+    color: $foreground;
     height: auto;
 }
 
@@ -630,7 +635,7 @@ LandingScreen {
 /* ---------- R15 任务中心与只读结果浏览 ---------- */
 
 TasksScreen, TaskResultScreen {
-    background: #0d1117;
+    background: $background;
     padding: 1 1;
 }
 
@@ -640,9 +645,9 @@ TasksScreen, TaskResultScreen {
 }
 
 #tasks-header, #result-banner {
-    background: #161b22;
-    border: solid #38bdf8;
-    color: #e6edf3;
+    background: $surface;
+    border: solid $accent;
+    color: $foreground;
     text-style: bold;
     padding: 0 1;
     height: auto;
@@ -650,9 +655,9 @@ TasksScreen, TaskResultScreen {
 }
 
 #tasks-warnings {
-    background: #2b1d0e;
-    border: solid #d29922;
-    color: #d29922;
+    background: $warning 9%;
+    border: solid $warning;
+    color: $warning;
     padding: 0 1;
     height: auto;
     margin-bottom: 1;
@@ -662,33 +667,33 @@ TasksScreen, TaskResultScreen {
     height: 1fr;
     min-height: 5;
     max-height: 9;
-    background: #161b22;
-    border: solid #30363d;
+    background: $surface;
+    border: solid $border-blurred;
 }
 
 #tasks-empty {
-    color: #8b949e;
+    color: $foreground-muted;
     padding: 1;
-    border: solid #30363d;
+    border: solid $border-blurred;
     height: auto;
 }
 
 #tasks-detail-scroll {
     height: 1fr;
     min-height: 4;
-    border: solid #30363d;
-    background: #090d12;
+    border: solid $border-blurred;
+    background: $background-darken-1;
     padding: 0 1;
     margin-top: 1;
 }
 
 #tasks-detail {
     height: auto;
-    color: #e6edf3;
+    color: $foreground;
 }
 
 #tasks-feedback {
-    color: #f85149;
+    color: $error;
     height: auto;
     margin-top: 1;
 }
@@ -707,8 +712,8 @@ TasksScreen, TaskResultScreen {
 #result-scroll {
     height: 1fr;
     min-height: 4;
-    border: solid #30363d;
-    background: #090d12;
+    border: solid $border-blurred;
+    background: $background-darken-1;
     padding: 0 1;
     margin-top: 1;
 }
@@ -716,9 +721,9 @@ TasksScreen, TaskResultScreen {
 #result-meta, #result-chain, #result-findings, #result-summary, #result-timeline {
     height: auto;
     margin-bottom: 1;
-    border-bottom: solid #21262d;
+    border-bottom: solid $panel;
     padding-bottom: 1;
-    color: #e6edf3;
+    color: $foreground;
 }
 
 /* ---------- R17 统一成果与发现工作台 ---------- */
@@ -729,14 +734,18 @@ TasksScreen, TaskResultScreen {
     border: none;
     padding: 0 1;
     margin-right: 1;
-    background: #21262d;
-    color: #e6edf3;
+    background: $panel;
+    color: $foreground;
 }
 
 .compact-btn.active {
-    background: #1f6feb;
-    color: #ffffff;
+    background: $secondary;
+    color: $background;
     text-style: bold;
+}
+
+.compact-btn.active:focus {
+    text-style: bold underline;
 }
 
 #findings-toolbar {
@@ -753,21 +762,21 @@ TasksScreen, TaskResultScreen {
     width: 18;
     height: 1;
     border: none;
-    background: #161b22;
-    color: #e6edf3;
+    background: $surface;
+    color: $foreground;
     padding: 0 1;
     margin-right: 1;
 }
 
 #filter-host:focus {
-    background: #1f2937;
-    color: #ffffff;
+    background: $panel;
+    color: $foreground;
 }
 
 #findings-page-info {
     width: 1fr;
     height: auto;
-    color: #8b949e;
+    color: $foreground-muted;
     padding: 0 1;
 }
 
@@ -780,18 +789,18 @@ TasksScreen, TaskResultScreen {
 #findings-list-pane {
     width: 1fr;
     height: 100%;
-    border: solid #30363d;
-    background: #161b22;
+    border: solid $border-blurred;
+    background: $surface;
     margin-right: 1;
 }
 
 #findings-list {
     height: 1fr;
-    background: #161b22;
+    background: $surface;
 }
 
 #findings-empty {
-    color: #d29922;
+    color: $warning;
     padding: 1;
     height: auto;
 }
@@ -799,14 +808,14 @@ TasksScreen, TaskResultScreen {
 #findings-detail-pane {
     width: 2fr;
     height: 100%;
-    border: solid #30363d;
-    background: #090d12;
+    border: solid $border-blurred;
+    background: $background-darken-1;
     padding: 0 1;
 }
 
 #finding-detail {
     height: auto;
-    color: #e6edf3;
+    color: $foreground;
 }
 
 #finding-detail-actions {
@@ -817,13 +826,13 @@ TasksScreen, TaskResultScreen {
 
 #finding-evidence-preview {
     height: auto;
-    border-top: solid #21262d;
+    border-top: solid $panel;
     padding-top: 1;
-    color: #a5d6ff;
+    color: $secondary;
 }
 
 #finding-feedback {
     height: auto;
-    color: #3fb950;
+    color: $success;
     margin-top: 1;
 }

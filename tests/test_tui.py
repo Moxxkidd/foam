@@ -292,11 +292,11 @@ def test_no_hardcoded_brand_string_in_tui_sources():
     品牌纪律已退役(2026-08-27),本测试作为品牌防回归契约保留。"""
     tui_dir = Path(foam.tui.__file__).parent
     offenders = []
-    for path in sorted(tui_dir.iterdir()):
+    for path in sorted(tui_dir.rglob("*")):
         if path.suffix in (".py", ".tcss"):
             content = path.read_text(encoding="utf-8")
             if __app_name__ in content:
-                offenders.append(path.name)
+                offenders.append(str(path.relative_to(tui_dir)))
     assert offenders == []
 
 
@@ -882,11 +882,11 @@ async def test_slash_commands_and_completion_popup(tmp_path):
         dock = main.query_one("#inputdock", InputDock)
         popup = dock.popup
 
-        # 输入 "/" → 弹层出 16 条候选
-        # (R15 增 /tasks, R18 增 /finish, R17 增 /findings /verify-finding, 另增 /exit)
+        # 输入 "/" → 保留原有 16 项，新增 R39 /theme。
         await pilot.press("/")
         await wait_for(lambda: dock.popup_visible)
-        assert len(popup.children) == 16
+        assert len(popup.children) == 17
+        assert sum(item.command == "/theme" for item in popup.children) == 1
         # 继续输入 "sta" → 过滤到 /status;Enter 接受高亮(不直接提交)
         await pilot.press("s", "t", "a")
         await wait_for(lambda: len(popup.children) == 1)

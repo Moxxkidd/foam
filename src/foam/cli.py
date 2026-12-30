@@ -159,6 +159,7 @@ from foam.agent.scope_compiler import (
 )
 from foam.agent.toolmap import render_startup_line, render_tool_map, scan_tools
 from foam.config import (
+    THEME_CHOICES,
     active_profile,
     get_profile,
     load_config,
@@ -512,6 +513,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="常用示例:\n"
         f"  {__app_name__.lower()}                                 "
         "直接进入全屏 TUI\n"
+        f"  {__app_name__.lower()} --theme light                   "
+        "浅色 TUI（可选 auto、light、dark）\n"
         f"  {__app_name__.lower()} -t 10.0.0.1 --instruction '...'  "
         "带目标进 TUI\n"
         f"  {__app_name__.lower()} -n -t 10.0.0.1                  "
@@ -672,10 +675,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="存放多个 engagement 子目录的父目录(默认 engagements)",
     )
+    _add_theme_arg(tui)
     _add_target_args(tui)
     _add_backend_args(tui)
     _add_loop_args(tui)
     return parser
+
+
+def _add_theme_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--theme",
+        choices=THEME_CHOICES,
+        help="TUI 主题，优先于 FOAM_THEME 和本地偏好（默认 auto）",
+    )
 
 
 def _build_root_launch_parser() -> argparse.ArgumentParser:
@@ -718,6 +730,7 @@ def _build_root_launch_parser() -> argparse.ArgumentParser:
         default=None,
         help="存放多个 engagement 子目录的父目录(默认 engagements)",
     )
+    _add_theme_arg(parser)
     _add_target_args(parser)
     _add_backend_args(parser)
     _add_fallback_arg(parser)

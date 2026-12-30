@@ -43,6 +43,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 CONFIG_DIRNAME = ".foam"
 #: 配置文件名;完整路径 = home / CONFIG_DIRNAME / CONFIG_FILENAME。
 CONFIG_FILENAME = "config.json"
+THEME_CHOICES = ("auto", "light", "dark")
 
 #: profile 白名单键(红线防线):除此之外任何键——尤其任何 key/token/
 #: secret 字样——写时剔除、读时过滤。
@@ -89,11 +90,29 @@ def load_config(home: Path) -> dict:
     状态(预填呼号/记住上次选择),任何读取或解析问题都按「无配置」处理,
     绝不阻断启动。
     """
+    return load_config_dir(home / CONFIG_DIRNAME)
+
+
+def load_config_dir(directory: Path) -> dict:
+    """从配置目录读取。TUI 允许单独指定此目录，不能再追加 .foam。"""
     try:
-        data = json.loads(_config_path(home).read_text(encoding="utf-8"))
+        data = json.loads((directory / CONFIG_FILENAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def theme_preference(option: str | None, directory: Path) -> tuple[str, str]:
+    """返回偏好与来源，显式 auto 也会覆盖低优先级选项。"""
+    if option in THEME_CHOICES:
+        return option, "--theme"
+    env = os.getenv("FOAM_THEME", "").strip().lower()
+    if env in THEME_CHOICES:
+        return env, "FOAM_THEME"
+    saved = load_config_dir(directory).get("theme")
+    if saved in THEME_CHOICES:
+        return saved, CONFIG_FILENAME
+    return "auto", "默认"
 
 
 def inspect_config(home: Path) -> dict:
@@ -159,10 +178,14 @@ def save_config(home: Path, data: dict) -> None:
     的非 profile 键也不会被本模块的写路径擦掉。文件含本地偏好,0600 与
     TUI 呼号文件口径一致。
     """
-    config_dir = home / CONFIG_DIRNAME
+    save_config_dir(home / CONFIG_DIRNAME, data)
+
+
+def save_config_dir(config_dir: Path, data: dict) -> None:
+    """按配置目录合并持久化，TUI 与 CLI 共用会话字段过滤和权限设置。"""
     config_dir.mkdir(parents=True, exist_ok=True)
     path = config_dir / CONFIG_FILENAME
-    merged = load_config(home)
+    merged = load_config_dir(config_dir)
     merged.update(data)
     for transient in _TRANSIENT_CONFIG_KEYS:
         merged.pop(transient, None)
