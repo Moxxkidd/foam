@@ -89,6 +89,11 @@ LAYOUT: dict[str, str] = {
 
 DEFAULT_ENGAGEMENTS_DIR = Path("engagements")
 
+#: R33:默认临时工作区代理标识(主代理用 scratch/main/,兼容 R36 按 agent_id 扩展)。
+DEFAULT_SCRATCH_AGENT_ID = "main"
+#: 仅允许单段安全目录名(拒绝空串/点开头/路径分隔符与穿越)。
+_SCRATCH_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
 #: scope 动态段 markers(WP-14a,边界契约 1:定义权在本模块;14d
 #: ``_ENGAGEMENT_TEMPLATE`` 的动态段占位与写入助手消费同一字面量)。
 SCOPE_SECTION_BEGIN = "<!-- foam:scope:begin -->"
@@ -302,6 +307,25 @@ class EngagementPaths:
         """
         return self.root / "evidence"
 
+    @property
+    def scratch(self) -> Path:
+        """R33:受控临时工作区根目录(不在 LAYOUT,旧目录零破坏)。"""
+        return self.root / "scratch"
+
+    def scratch_dir(self, agent_id: str = DEFAULT_SCRATCH_AGENT_ID) -> Path:
+        """返回指定代理的受控临时工作区 ``scratch/<agent_id>``。
+
+        拒绝路径穿越、多段路径及隐藏前缀(兼容后续 R36 按 agent_id 扩展)。
+        """
+        if not isinstance(agent_id, str) or not _SCRATCH_AGENT_ID_RE.fullmatch(
+            agent_id
+        ):
+            raise ValueError(
+                f"非法 scratch agent_id: {agent_id!r}"
+                "(仅允许字母/数字开头的单段标识 [A-Za-z0-9._-])"
+            )
+        return self.scratch / agent_id
+
 
 class Engagement:
     """一个 engagement 的目录与元数据。索引库另开 :class:`Index`。"""
@@ -425,7 +449,44 @@ class Engagement:
         # 建库(DDL 幂等),顺便保证 index.sqlite 落盘
         with Index(root / "index.sqlite"):
             pass
-        return cls(root)
+        eng = cls(root)
+        # R33:幂等创建主代理受控临时工作区 scratch/main/(0700)
+        eng.ensure_scratch_dir()
+        return eng
+
+    def ensure_scratch_dir(
+        self, agent_id: str = DEFAULT_SCRATCH_AGENT_ID
+    ) -> Path:
+        """幂等创建并校验受控临时工作区 ``scratch/<agent_id>/``(权限 0700)。
+
+        严禁路径穿越或符号链接逃逸出 engagement 根目录;仅在 create 与写者
+        run/resume 启动时调用,``Engagement.open`` 与只读命令绝不触碰。
+        """
+        root_res = self.paths.root.resolve()
+        scratch_root = self.paths.scratch
+        target = self.paths.scratch_dir(agent_id)
+        for directory in (scratch_root, target):
+            if directory.is_symlink():
+                raise ValueError(
+                    f"受控临时区路径不得为符号链接: {directory}"
+                )
+            if directory.exists() and not directory.is_dir():
+                raise ValueError(
+                    f"受控临时区路径不是目录: {directory}"
+                )
+            directory.mkdir(exist_ok=True)
+            resolved = directory.resolve()
+            if not resolved.is_relative_to(root_res):
+                raise ValueError(
+                    f"受控临时区路径越界出 engagement 目录: {directory}"
+                )
+            try:
+                os.chmod(resolved, 0o700)
+            except OSError as exc:
+                logger.warning(
+                    "scratch 目录权限钉 0700 失败(不阻断):%s", exc
+                )
+        return target.resolve()
 
     @classmethod
     def open(cls, root: str | Path) -> Engagement:

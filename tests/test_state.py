@@ -2414,3 +2414,118 @@ def test_add_loot_legacy_null_row_upgrades_on_reregister(tmp_path):
         row = index.query("loot")["rows"][0]
         assert row["sha256"] == "aa" * 32  # 已冻结,不覆盖
         assert row["size_bytes"] == 9  # size 更新语义不变
+
+
+# ================================================================ R33
+# scratch/ 隔离临时工作区(兼容 R36 scratch/<agent_id>/ 与旧目录零副作用)
+
+
+def test_r33_create_provisions_main_scratch_and_layout_remains_compat(tmp_path):
+    """新 engagement 幂等建 scratch/main/(0700),兼容 R36 按 agent_id 扩展,
+    且 scratch 不列入 LAYOUT(旧目录零破坏)。"""
+    import stat
+
+    assert "scratch" not in LAYOUT
+    eng = Engagement.create(
+        tmp_path / "engagements",
+        "R33 scratch test",
+        engagement_id="r33-eng",
+    )
+    scratch_root = eng.paths.scratch
+    main_dir = eng.paths.scratch_dir()
+    assert scratch_root == eng.paths.root / "scratch"
+    assert main_dir == scratch_root / "main"
+    assert scratch_root.is_dir() and main_dir.is_dir()
+    assert stat.S_IMODE(scratch_root.lstat().st_mode) == 0o700
+    assert stat.S_IMODE(main_dir.lstat().st_mode) == 0o700
+
+    # R36 扩展:按 agent_id 幂等建独立临时区,不抹已有文件
+    sub_dir = eng.ensure_scratch_dir("recon-1")
+    assert sub_dir == (scratch_root / "recon-1").resolve()
+    assert stat.S_IMODE(sub_dir.lstat().st_mode) == 0o700
+    marker = sub_dir / "probe.txt"
+    marker.write_text("TESTONLY-keep", encoding="utf-8")
+    assert eng.ensure_scratch_dir("recon-1") == sub_dir
+    assert marker.read_text(encoding="utf-8") == "TESTONLY-keep"
+    eng.close()
+
+
+def test_r33_legacy_engagement_without_scratch_opens_and_validates_zero_side_effect(
+    tmp_path,
+):
+    """旧无 scratch/ 的 engagement:open 与 validate 零副作用(不建 scratch/)。"""
+    import shutil
+
+    eng = Engagement.create(
+        tmp_path / "engagements",
+        "legacy without scratch",
+        engagement_id="legacy-no-scratch",
+    )
+    shutil.rmtree(eng.paths.scratch)
+    assert not eng.paths.scratch.exists()
+    eng.close()
+
+    reopened = Engagement.open(tmp_path / "engagements" / "legacy-no-scratch")
+    assert reopened.validate() == []
+    assert not reopened.paths.scratch.exists()
+    reopened.close()
+
+
+async def test_r33_scratch_rejects_traversal_and_symlink_escape(tmp_path):
+    """scratch/ 严禁 agent_id 路径穿越或符号链接逃逸;界内 scratch 文件可作
+    evidence_refs 或 state_add_loot 来源,界外一律拒绝。"""
+    import shutil
+
+    eng = Engagement.create(
+        tmp_path / "engagements",
+        "R33 traversal guard",
+        engagement_id="r33-guard",
+    )
+    for bad in ("", ".", "..", "../escape", "a/b", r"a\b", ".hidden", "sub/../../x"):
+        with pytest.raises(ValueError, match="agent_id"):
+            eng.paths.scratch_dir(bad)
+        with pytest.raises(ValueError, match="agent_id"):
+            eng.ensure_scratch_dir(bad)
+
+    outside = tmp_path / "outside-dir"
+    outside.mkdir()
+    outside_file = outside / "secret.txt"
+    outside_file.write_text("TESTONLY-OUTSIDE", encoding="utf-8")
+
+    # scratch/main 界内常规文件可作为 evidence_refs 与 state_add_loot 来源
+    poc = eng.paths.scratch_dir("main") / "poc.txt"
+    poc.write_text("TESTONLY-POC", encoding="utf-8")
+    escape_link = eng.paths.scratch_dir("main") / "escape.txt"
+    escape_link.symlink_to(outside_file)
+    with StateTool(eng) as tool:
+        ok_vuln = await tool.dispatch(
+            "state_add_vuln",
+            {
+                "host": "192.0.2.10",
+                "kind": "sqli",
+                "title": "TESTONLY scratch evidence",
+                "evidence_refs": ["scratch/main/poc.txt"],
+            },
+        )
+        assert ok_vuln["added"] is True
+        bad_trav = await tool.dispatch(
+            "state_add_vuln",
+            {
+                "host": "192.0.2.10",
+                "kind": "sqli",
+                "title": "TESTONLY escape",
+                "evidence_refs": ["scratch/main/../../../outside-dir/secret.txt"],
+            },
+        )
+        assert bad_trav["added"] is False
+        bad_sym = await tool.dispatch(
+            "state_add_loot", {"path": "scratch/main/escape.txt"}
+        )
+        assert bad_sym["added"] is False
+
+    # 将 scratch/ 替换为指向外部的符号链接 -> ensure_scratch_dir 必须拒绝
+    shutil.rmtree(eng.paths.scratch)
+    eng.paths.scratch.symlink_to(outside)
+    with pytest.raises(ValueError, match="符号链接|目录"):
+        eng.ensure_scratch_dir("main")
+    eng.close()

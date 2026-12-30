@@ -1009,7 +1009,9 @@ def _verify_files(
         if has_hash_claim:
             checked += 1
 
-    # 盘上存在但无任何记录的文件(outputs//loot/ 扫描)——unknown,不判罚
+    # 盘上存在但无任何记录的文件(outputs//loot/ 扫描)——unknown,不判罚。
+    # R33:scratch/ 为非审计临时工作区,不参与 outputs//loot/ 未登记告警;
+    # outputs/ 与 loot/ 保持零放宽(未登记仍 unknown,篡改仍 fail)。
     unrecorded: list[str] = []
     for sub in ("outputs", "loot"):
         base = root / sub

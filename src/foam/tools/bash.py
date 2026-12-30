@@ -243,6 +243,7 @@ class BashTool:
         default_output_budget_bytes: int = DEFAULT_OUTPUT_BUDGET_BYTES,
         ring_buffer_bytes: int = DEFAULT_RING_BUFFER_BYTES,
         executor: ToolExecutor | None = None,
+        scratch_dir: str | Path | None = None,
     ) -> None:
         if default_timeout_seconds is not None and default_timeout_seconds <= 0:
             raise ValueError("默认超时必须为正数或 None(不限时)")
@@ -253,7 +254,21 @@ class BashTool:
         self._default_timeout = default_timeout_seconds
         self._default_budget = default_output_budget_bytes
         self._ring_bytes = ring_buffer_bytes
-        self.executor = executor or ToolExecutor()
+        if executor is None:
+            self.executor = ToolExecutor(scratch_dir=scratch_dir)
+        else:
+            if scratch_dir is not None:
+                if executor.boundary is not None:
+                    raise ValueError("protected 模式禁止注入宿主机 scratch_dir")
+                resolved = Path(scratch_dir).resolve()
+                if (
+                    executor.scratch_dir is not None
+                    and executor.scratch_dir != resolved
+                ):
+                    raise ValueError(
+                        "BashTool scratch_dir 与传入 executor.scratch_dir 冲突"
+                    )
+            self.executor = executor
         self._jobs: dict[str, _Job] = {}
         # R03 统一关闭:_closed 置位后 run_command 拒绝新命令(停止派发兜底);
         # _close_result 非 None 即 aclose 已完成,二次调用短路返回同一结果。

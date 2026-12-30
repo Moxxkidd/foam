@@ -1428,3 +1428,236 @@ def test_write_manifest_all_terminal_states(
         assert manifest["end_reason"]["kill_reason"] == kill_reason
     assert json_path.name == f"manifest-st-{status}.json"
     engagement.close()
+
+
+def test_r33_cli_run_uses_scratch_and_verify_passes(tmp_path, capsys):
+    """R33-AC01:模型在默认 cwd(scratch/main/)与 $FOAM_SCRATCH_DIR 读写临时文件,
+    战利品写入 loot/ 并经 state_add_loot 登记,scratch 文件可作 evidence_refs,
+    foam verify 返回全维 pass(零 files=unknown 误报)。"""
+    from foam.evidence import verify_engagement
+
+    backend = FakeBackend(
+        [
+            [
+                ToolCall(
+                    "tc-1",
+                    "run_command",
+                    {
+                        "command": (
+                            "echo TESTONLY-tmp > probe.txt && "
+                            "mkdir -p sub && "
+                            "echo TESTONLY-poc > \"$FOAM_SCRATCH_DIR/sub/poc.py\" && "
+                            "printf 'TESTONLY-FLAG' > ../../loot/flag.txt"
+                        )
+                    },
+                ),
+                Usage(3, 2),
+            ],
+            [
+                ToolCall(
+                    "tc-2",
+                    "state_add_loot",
+                    {
+                        "path": "loot/flag.txt",
+                        "kind": "dump",
+                        "note": "TESTONLY 合成战利品",
+                    },
+                ),
+                ToolCall(
+                    "tc-3",
+                    "state_add_vuln",
+                    {
+                        "host": "127.0.0.1",
+                        "kind": "sqli",
+                        "title": "TESTONLY scratch poc ref",
+                        "evidence_refs": ["scratch/main/sub/poc.py"],
+                    },
+                ),
+                Usage(3, 2),
+            ],
+            FINISH,
+        ]
+    )
+    rc, workdir = run_cli_once(tmp_path, backend)
+    assert rc == 0
+    assert (workdir / "scratch" / "main" / "probe.txt").is_file()
+    assert (workdir / "scratch" / "main" / "sub" / "poc.py").is_file()
+    assert (workdir / "loot" / "flag.txt").is_file()
+
+    result = verify_engagement(workdir)
+    assert result.dimensions["chain"].status == "pass"
+    assert result.dimensions["files"].status == "pass", result.dimensions["files"]
+    assert result.dimensions["references"].status == "pass"
+    assert result.dimensions["coverage"].status == "pass"
+    assert result.overall == "pass"
+    assert result.dimensions["files"].extra["unrecorded_on_disk"] == []
+
+    rc = cli_main(["verify", str(workdir)])
+    assert rc == 0
+    assert "总判定:pass" in capsys.readouterr().out
+
+
+def test_r33_verify_mutation_controls_zero_relaxation(tmp_path):
+    """R33-AC02 失败对照突变自检:outputs/ 与 loot/ 校验零放宽,
+    references 对 scratch 缺失与界外穿越保持严格判定。"""
+    from foam.evidence import verify_engagement
+    from foam.state.index import Index
+
+    backend = FakeBackend(
+        [
+            [
+                ToolCall(
+                    "tc-1",
+                    "run_command",
+                    {
+                        "command": (
+                            "echo TESTONLY-scratch > tmp.txt && "
+                            "echo TESTONLY-poc > poc.txt && "
+                            "printf 'TESTONLY-LOOT-V1' > ../../loot/secret.txt"
+                        )
+                    },
+                ),
+                Usage(2, 2),
+            ],
+            [
+                ToolCall(
+                    "tc-2",
+                    "state_add_loot",
+                    {"path": "loot/secret.txt", "kind": "dump"},
+                ),
+                ToolCall(
+                    "tc-3",
+                    "state_add_vuln",
+                    {
+                        "host": "127.0.0.1",
+                        "kind": "config",
+                        "title": "TESTONLY ref",
+                        "evidence_refs": ["scratch/main/poc.txt"],
+                    },
+                ),
+                Usage(2, 2),
+            ],
+            FINISH,
+        ]
+    )
+    rc, workdir = run_cli_once(tmp_path, backend)
+    assert rc == 0
+    assert verify_engagement(workdir).overall == "pass"
+
+    # 突变 1:直接往 outputs/ 写未登记文件 → files=unknown
+    unreg_out = workdir / "outputs" / "unregistered.tmp"
+    unreg_out.write_text("TESTONLY-UNREG", encoding="utf-8")
+    r1 = verify_engagement(workdir)
+    assert r1.dimensions["files"].status == "unknown"
+    unrecorded_1 = r1.dimensions["files"].extra["unrecorded_on_disk"]
+    assert "outputs/unregistered.tmp" in unrecorded_1
+    assert r1.overall == "unknown"
+    unreg_out.unlink()
+
+    # 突变 2:直接往 loot/ 写未登记文件 → files=unknown
+    unreg_loot = workdir / "loot" / "unregistered.dump"
+    unreg_loot.write_text("TESTONLY-UNREG-LOOT", encoding="utf-8")
+    r2 = verify_engagement(workdir)
+    assert r2.dimensions["files"].status == "unknown"
+    unrecorded_2 = r2.dimensions["files"].extra["unrecorded_on_disk"]
+    assert "loot/unregistered.dump" in unrecorded_2
+    assert r2.overall == "unknown"
+    unreg_loot.unlink()
+
+    # 突变 3:篡改已登记 loot 文件 → files=fail
+    loot_file = workdir / "loot" / "secret.txt"
+    orig_loot = loot_file.read_bytes()
+    loot_file.write_bytes(b"TESTONLY-TAMPERED-LOOT")
+    r3 = verify_engagement(workdir)
+    assert r3.dimensions["files"].status == "fail"
+    assert r3.overall == "fail"
+    assert any(
+        f.status == "fail"
+        and f.subject == "loot/secret.txt"
+        and "hash 不符" in f.detail
+        for f in r3.dimensions["files"].findings
+    )
+    loot_file.write_bytes(orig_loot)
+
+    # 突变 4:篡改受管 outputs/*.log → files=fail
+    log_file = next((workdir / "outputs").glob("*.log"))
+    orig_log = log_file.read_bytes()
+    log_file.write_bytes(b"TESTONLY-TAMPERED-OUTPUT")
+    r4 = verify_engagement(workdir)
+    assert r4.dimensions["files"].status == "fail"
+    assert r4.overall == "fail"
+    log_file.write_bytes(orig_log)
+
+    # 突变 5:删除被引用的 scratch 证据文件 → references=fail
+    poc_file = workdir / "scratch" / "main" / "poc.txt"
+    orig_poc = poc_file.read_bytes()
+    poc_file.unlink()
+    r5 = verify_engagement(workdir)
+    assert r5.dimensions["references"].status == "fail"
+    assert r5.overall == "fail"
+    poc_file.write_bytes(orig_poc)
+
+    # 突变 6:索引被写入 scratch 路径穿越 → references=unknown,不跟随不判罚
+    outside = tmp_path / "outside-r33.txt"
+    outside.write_text("TESTONLY-OUTSIDE", encoding="utf-8")
+    with Index(workdir / "index.sqlite") as idx:
+        idx.add_vuln(
+            "127.0.0.1",
+            "config",
+            "TESTONLY traversal ref",
+            evidence_refs=["scratch/main/../../../outside-r33.txt"],
+        )
+    r6 = verify_engagement(workdir)
+    assert r6.dimensions["references"].status == "unknown"
+    assert r6.dimensions["files"].status == "pass"
+    assert r6.overall == "unknown"
+
+
+def test_r33_legacy_engagement_without_scratch_verify_replay_resume_compat(
+    tmp_path, capsys
+):
+    """R33-AC03:旧无 scratch/ 的 engagement 可零副作用 verify/replay,
+    resume 启动新 run 时自动幂等补建 scratch/main/(0700) 且 verify 仍 pass。"""
+    import shutil
+
+    rc, workdir = run_cli_once(tmp_path, FakeBackend([FINISH]))
+    assert rc == 0
+    shutil.rmtree(workdir / "scratch")
+    assert not (workdir / "scratch").exists()
+
+    # 只读 verify 与 replay 绝不建 scratch/
+    assert cli_main(["verify", str(workdir)]) == 0
+    assert "总判定:pass" in capsys.readouterr().out
+    assert not (workdir / "scratch").exists()
+
+    assert cli_main(["replay", str(workdir)]) == 0
+    capsys.readouterr()
+    assert not (workdir / "scratch").exists()
+
+    # 写者 resume 幂等补建 scratch/main/(0700) 并投入使用
+    resume_backend = FakeBackend(
+        [
+            [
+                ToolCall(
+                    "tc-r",
+                    "run_command",
+                    {"command": "echo TESTONLY-RESUMED > ./resumed.txt"},
+                ),
+                Usage(2, 2),
+            ],
+            FINISH,
+        ]
+    )
+    rc = cli_main(
+        ["resume", str(workdir), "--execution-mode", "legacy"],
+        backend_factory=lambda _args: resume_backend,
+    )
+    assert rc == 0
+    main_scratch = workdir / "scratch" / "main"
+    assert main_scratch.is_dir()
+    assert stat.S_IMODE(main_scratch.lstat().st_mode) == 0o700
+    assert (main_scratch / "resumed.txt").read_text(encoding="utf-8").strip() == (
+        "TESTONLY-RESUMED"
+    )
+    assert cli_main(["verify", str(workdir)]) == 0
+    assert "总判定:pass" in capsys.readouterr().out

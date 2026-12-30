@@ -18,6 +18,11 @@ R31(2026-12-17)快照更新(有意行为,见 docs/items/R31.md):「授权声明�
 R32-A(2026-12-21)快照更新(有意行为,见 docs/items/R32.md):「工具使用纪律」
 工作笔记 bullet 同步列出新增自动入库工具 `ffuf/nuclei/netexec/nxc/crackmapexec`,
 不新增任何攻击 playbook 或固定策略指令。
+
+R33(2026-12-30)快照更新(有意行为,见 docs/items/R33.md):「工具使用纪律」
+末尾 engagement 目录 bullet 明确受控临时工作区 `scratch/main/` 与
+`outputs/`/`loot/` 子目录分工(临时文件写 `scratch/`,不得直写未登记文件到
+`outputs/`,战利品写 `loot/` 后须调 `state_add_loot`),保持零品牌字面量。
 """
 
 from __future__ import annotations
@@ -110,8 +115,12 @@ _EXPECTED_HEAD = """# 角色
   去重,重复登记证据并集追加;证据文件须先落盘到 engagement 目录再引用;
   验证状态只能标 unverified,「已验证」由独立验证流程判定);杂项发现
   仍写进本文件或 state_add_note。
-- engagement 目录:/eng/demo ——工具原始输出在其 outputs/ 子目录。所有产物
-  只写进 engagement 目录,不往别处写。
+- engagement 目录:/eng/demo ——所有产物只写进 engagement 目录,不往别处写;
+  严格遵守子目录分工:
+  1) 临时工作区:/eng/demo/scratch/main(命令默认工作目录)——临时脚本、payload、
+     字典与中间探测输出一律写这里;
+  2) outputs/ 仅由 harness 自动落盘工具原始输出,不得直接写入未登记文件;
+  3) loot/ 仅存放最终战利品文件,写入后必须立即调用 state_add_loot 登记。
 
 # 工具地图
 
@@ -402,3 +411,38 @@ def test_r30b_protected_prompt_reflects_bound_hosts_and_preserves_default():
         **FIXED,
     )
     assert "scope 仅支持 CIDR" in without_hosts
+
+
+def test_r33_system_prompt_workspace_division_and_custom_scratch_dir():
+    """R33:两种模式明确 scratch/outputs/loot 目录分工,支持 R36 按代理定制
+    scratch_dir,并严守零品牌字面量契约。"""
+    for guard_enabled in (True, False):
+        prompt = build_system_prompt(guard_enabled=guard_enabled, **FIXED)
+        assert "/eng/demo/scratch/main" in prompt
+        assert "不得直接写入未登记文件" in prompt
+        assert "写入后必须立即调用 state_add_loot 登记" in prompt
+        assert __app_name__ not in prompt
+        assert __app_name__.lower() not in prompt.lower()
+        assert "kali" not in prompt.lower()
+
+    sub_prompt = build_system_prompt(
+        scratch_dir="/eng/demo/scratch/recon-1", **FIXED
+    )
+    assert "/eng/demo/scratch/recon-1" in sub_prompt
+    assert "/eng/demo/scratch/main" not in sub_prompt
+    assert __app_name__.lower() not in sub_prompt.lower()
+
+
+def test_r33_protected_prompt_does_not_expose_host_scratch_dir():
+    """R33 失败对照:protected 模式绝不将宿主机 scratch_dir 暴露为执行工作目录。"""
+    host_scratch = "/host/private/eng/scratch/main"
+    prompt = build_system_prompt(
+        execution_mode="protected",
+        scratch_dir=host_scratch,
+        **FIXED,
+    )
+    assert host_scratch not in prompt
+    assert "/eng/demo/scratch/main" not in prompt
+    assert "$HOME/$TMPDIR" in prompt
+    assert "不挂载宿主机目录" in prompt
+    assert __app_name__.lower() not in prompt.lower()

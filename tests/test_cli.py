@@ -3354,3 +3354,96 @@ def test_r30b_cli_resume_protected_requires_reconfirm_and_shows_ip_drift(
     hb = [r["payload"] for r in recs if r["kind"] == KIND_HOST_BINDINGS_CONFIRMED]
     assert len(hb) == 2
     assert verify(workdir / "audit.jsonl")
+
+
+def test_r33_cli_protected_never_exposes_host_scratch_and_legacy_sets_it(
+    tmp_path, monkeypatch
+):
+    """R33:CLI protected 装配不注入宿主机 scratch_dir 且 prompt 不暴露宿主机路径;
+    legacy 装配将默认工作目录与 FOAM_SCRATCH_DIR 绑定到 scratch/main/。"""
+    from foam.guard.network import NetworkBoundary, NetworkPolicy
+    from foam.tools.execution import ToolExecutor
+
+    seen_executors: list[ToolExecutor] = []
+    real_init = ToolExecutor.__init__
+
+    def spy_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        seen_executors.append(self)
+
+    monkeypatch.setattr(ToolExecutor, "__init__", spy_init)
+
+    boundary_work = tmp_path / "isolated-work"
+    boundary_work.mkdir()
+
+    class Boundary:
+        boundary_id = "fb999999999999"
+        epoch = 1
+        workdir = boundary_work
+
+        def __init__(self, policy):
+            self.callback_ports = policy.callback_ports
+            self.host_bindings = policy.host_bindings
+            self.effective_cidrs = policy.cidrs
+
+        def capabilities(self):
+            return {"boundary_id": self.boundary_id, "epoch": self.epoch}
+
+        def aclose(self):
+            return {"cleanup_status": "clean", "remaining_resources": [], "errors": []}
+
+    monkeypatch.setattr(
+        NetworkBoundary,
+        "create",
+        lambda scope, **kw: Boundary(NetworkPolicy.from_scope(scope, **kw)),
+    )
+    scope_file = write_scope(tmp_path, "198.51.100.0/24\n")
+
+    # 1) protected: executor.scratch_dir 必为 None,
+    #    system prompt 绝不出现宿主机 scratch/main
+    prot_dir = tmp_path / "eng-prot"
+    prot_backend = FakeBackend([FINISH])
+    rc = cli_main(
+        [
+            "run",
+            "--protected",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "TESTONLY R33 protected",
+            "--workdir",
+            str(prot_dir),
+        ],
+        backend_factory=lambda _a: prot_backend,
+    )
+    assert rc == 0
+    prot_exec = seen_executors[-1]
+    assert prot_exec.boundary is not None
+    assert prot_exec.scratch_dir is None
+    prot_prompt = prot_backend.calls[0][0].content
+    assert str(prot_dir / "scratch" / "main") not in prot_prompt
+    assert "$HOME/$TMPDIR" in prot_prompt
+
+    # 2) legacy: executor.scratch_dir 指向 scratch/main/,system prompt 明确暴露该路径
+    leg_dir = tmp_path / "eng-leg"
+    leg_backend = FakeBackend([FINISH])
+    rc = cli_main(
+        [
+            "run",
+            "--execution-mode",
+            "legacy",
+            "--scope",
+            str(scope_file),
+            "--objective",
+            "TESTONLY R33 legacy",
+            "--workdir",
+            str(leg_dir),
+        ],
+        backend_factory=lambda _a: leg_backend,
+    )
+    assert rc == 0
+    leg_exec = seen_executors[-1]
+    assert leg_exec.boundary is None
+    assert leg_exec.scratch_dir == (leg_dir / "scratch" / "main").resolve()
+    leg_prompt = leg_backend.calls[0][0].content
+    assert str((leg_dir / "scratch" / "main").resolve()) in leg_prompt

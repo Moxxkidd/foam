@@ -96,8 +96,7 @@ _SYSTEM_TEMPLATE = """\
   去重,重复登记证据并集追加;证据文件须先落盘到 engagement 目录再引用;
   验证状态只能标 unverified,「已验证」由独立验证流程判定);杂项发现
   仍写进本文件或 state_add_note。
-- engagement 目录:{workdir} ——工具原始输出在其 outputs/ 子目录。所有产物
-  只写进 engagement 目录,不往别处写。
+{workspace_guidance}
 
 {tool_map_section}
 
@@ -174,8 +173,7 @@ _TARGET_SYSTEM_TEMPLATE = """\
   去重,重复登记证据并集追加;证据文件须先落盘到 engagement 目录再引用;
   验证状态只能标 unverified,「已验证」由独立验证流程判定);杂项发现
   仍写进本文件或 state_add_note。
-- engagement 目录:{workdir} ——工具原始输出在其 outputs/ 子目录。所有产物
-  只写进 engagement 目录,不往别处写。
+{workspace_guidance}
 
 {tool_map_section}
 
@@ -284,6 +282,39 @@ def render_target_section(
     return "\n".join(parts)
 
 
+def _render_workspace_guidance(
+    workdir: Path,
+    *,
+    execution_mode: str,
+    scratch_dir: str | Path | None,
+) -> str:
+    """渲染 engagement 目录与子目录分工指引(R33;protected 绝不暴露宿主机临时区)。"""
+    if execution_mode == "protected":
+        scratch_line = (
+            "  1) 临时工作区:隔离边界内默认工作目录($HOME/$TMPDIR)"
+            "——临时脚本、payload、\n"
+            "     字典与中间探测输出一律写这里(不挂载宿主机目录);"
+        )
+    else:
+        effective_scratch = (
+            Path(scratch_dir)
+            if scratch_dir is not None
+            else workdir / "scratch" / "main"
+        )
+        scratch_line = (
+            f"  1) 临时工作区:{effective_scratch}(命令默认工作目录)"
+            "——临时脚本、payload、\n"
+            "     字典与中间探测输出一律写这里;"
+        )
+    return (
+        f"- engagement 目录:{workdir} ——所有产物只写进 engagement 目录,不往别处写;\n"
+        "  严格遵守子目录分工:\n"
+        f"{scratch_line}\n"
+        "  2) outputs/ 仅由 harness 自动落盘工具原始输出,不得直接写入未登记文件;\n"
+        "  3) loot/ 仅存放最终战利品文件,写入后必须立即调用 state_add_loot 登记。"
+    )
+
+
 def build_system_prompt(
     *,
     workdir: str | Path,
@@ -294,6 +325,7 @@ def build_system_prompt(
     instruction: str = "",
     callback_ports: Sequence[int] = (),
     host_bindings: Sequence[Any] = (),
+    scratch_dir: str | Path | None = None,
 ) -> str:
     """构造 system prompt。
 
@@ -353,10 +385,15 @@ def build_system_prompt(
             f"{inbound_line}"
             f"{scope_line}"
         )
+    workspace_guidance = _render_workspace_guidance(
+        workdir,
+        execution_mode=execution_mode,
+        scratch_dir=scratch_dir,
+    )
     if not guard_enabled:
         return _TARGET_SYSTEM_TEMPLATE.format(
             engagement_path=workdir / ENGAGEMENT_FILENAME,
-            workdir=workdir,
+            workspace_guidance=workspace_guidance,
             tool_map_section=tool_map_section,
             target_declaration=render_target_section(
                 targets, instruction=instruction
@@ -368,7 +405,7 @@ def build_system_prompt(
         )
     return _SYSTEM_TEMPLATE.format(
         engagement_path=workdir / ENGAGEMENT_FILENAME,
-        workdir=workdir,
+        workspace_guidance=workspace_guidance,
         tool_map_section=tool_map_section,
     )
 

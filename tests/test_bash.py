@@ -737,3 +737,29 @@ async def test_exit_event_not_fired_without_callback(tmp_path):
     assert job.status == "completed"
     assert job.error is None
     await plain.aclose()
+
+
+async def test_r33_bash_tool_scratch_dir_convenience_and_protected_rejection(tmp_path):
+    """BashTool 支持独立传 scratch_dir 并禁止在 protected 上叠加宿主机目录。"""
+    from foam.tools.execution import ToolExecutor
+
+    scratch = tmp_path / "scratch" / "agent-a"
+    scratch.mkdir(parents=True)
+    tool = BashTool(tmp_path / "outputs", scratch_dir=scratch)
+    try:
+        res = await tool.run_command(
+            "echo TESTONLY-SCRATCH > payload.txt && printf '%s' \"$FOAM_SCRATCH_DIR\""
+        )
+        assert res["exit_code"] == 0
+        assert res["output_view"] == str(scratch.resolve())
+        assert (scratch / "payload.txt").read_text(encoding="utf-8").strip() == (
+            "TESTONLY-SCRATCH"
+        )
+        assert not (tmp_path / "outputs" / "payload.txt").exists()
+    finally:
+        await tool.aclose()
+
+    fake_boundary = SimpleNamespace(boundary_id="b-1", epoch=1, workdir=tmp_path)
+    protected_exec = ToolExecutor(boundary=fake_boundary)
+    with pytest.raises(ValueError, match="protected"):
+        BashTool(tmp_path / "outputs", executor=protected_exec, scratch_dir=scratch)

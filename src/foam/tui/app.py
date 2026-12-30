@@ -367,8 +367,8 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
     """
     config = ctx.config
     engagement = ctx.engagement
-    executor = ToolExecutor()
     boundary = None
+    scratch_dir: Path | None = None
     if config.execution_mode == "protected":
         if config.scope is None:
             raise BoundaryError("protected 启动前必须冻结 scope")
@@ -386,6 +386,9 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             create_kwargs["allow_url_ip_hosts"] = True
         boundary = NetworkBoundary.create(config.scope, **create_kwargs)
         executor = ToolExecutor(boundary=boundary)
+    else:
+        scratch_dir = engagement.ensure_scratch_dir()
+        executor = ToolExecutor(scratch_dir=scratch_dir)
     try:
         bash = BashTool(engagement.paths.outputs, executor=executor)
         session = SessionTool(engagement.paths.outputs / "sessions", executor=executor)
@@ -403,6 +406,7 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             instruction=config.instruction,
             callback_ports=config.callback_ports,
             host_bindings=config.host_bindings,
+            scratch_dir=scratch_dir,
         )
         heartbeat = HeartbeatWriter(
             engagement.paths.root, run_id="", entry="tui"

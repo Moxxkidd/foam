@@ -1366,7 +1366,7 @@ def _assemble_runtime(
                 "guard_mode": "scope_guard" if scope is not None else "target_only",
             },
         )
-    executor = ToolExecutor()
+    scratch_dir: Path | None = None
     if args.execution_mode == "protected":
         if scope is None or scope_digest is None:
             raise BoundaryError(
@@ -1424,6 +1424,9 @@ def _assemble_runtime(
                     "url_ip_hosts": url_ip_hosts,
                 },
             )
+    else:
+        scratch_dir = engagement.ensure_scratch_dir()
+        executor = ToolExecutor(scratch_dir=scratch_dir)
     bash = BashTool(engagement.paths.outputs, executor=executor)
     runtime.bash = bash
     session = SessionTool(engagement.paths.outputs / "sessions", executor=executor)
@@ -1446,6 +1449,7 @@ def _assemble_runtime(
         instruction=cleaned_inst,
         callback_ports=callback_ports,
         host_bindings=host_bindings,
+        scratch_dir=scratch_dir,
     )
     loop_kwargs: dict[str, Any] = {}
     if args.max_context_tokens is not None:

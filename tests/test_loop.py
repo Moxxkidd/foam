@@ -4883,3 +4883,416 @@ async def test_wall_time_budget_expand_reschedules_inflight_watchdog(tmp_path):
 
     assert result.status == "finished"
     assert "扩容后完成" in result.summary
+
+
+# ---------------------------------------------------------------------------
+# R33:预算软收尾证据与 loot 登记单次提醒(防刷屏 + 有界 + 预算充裕零副作用)
+# ---------------------------------------------------------------------------
+
+
+async def test_r33_wrapup_reminder_triggers_once_on_last_two_rounds(tmp_path):
+    """R33-AC03:剩余 <= 2 轮且未完成关键证据/loot 登记时精确注入一次有界提醒,
+    后续剩余 1 轮绝不重复刷屏。"""
+    from foam import __app_name__
+    from foam.state.files import Engagement
+    from foam.tools.state import TOOL_SCHEMAS as STATE_TOOL_SCHEMAS
+    from foam.tools.state import StateTool
+
+    engagement = Engagement.create(
+        tmp_path / "engs", "R33 wrapup rounds", engagement_id="r33-rounds"
+    )
+    state = StateTool(engagement)
+    env = make_loop(
+        engagement.paths.root,
+        [
+            [ToolCall("tc-1", "run_command", {"command": "echo r1"}), Usage(2, 1)],
+            [ToolCall("tc-2", "run_command", {"command": "echo r2"}), Usage(2, 1)],
+            [ToolCall("tc-3", "run_command", {"command": "echo r3"}), Usage(2, 1)],
+            [ToolCall("tc-4", "run_command", {"command": "echo r4"}), Usage(2, 1)],
+            [TextDelta("已完成收敛。"), Usage(2, 1)],
+        ],
+        register=lambda reg: reg.register_module(STATE_TOOL_SCHEMAS, state.dispatch),
+        loop_kw={
+            "max_rounds": 5,
+            "engagement": engagement,
+            "index": state.index,
+        },
+    )
+    try:
+        result = await env.loop.run("R33 最后 2 轮提醒")
+    finally:
+        await env.bash.aclose()
+        state.close()
+        engagement.close()
+        env.audit.close()
+
+    assert result.status == "finished"
+    # 前 3 轮(rounds=0,1,2 -> 剩 5,4,3 轮)零提醒
+    for call_idx in (0, 1, 2):
+        assert not any(
+            m.role == "user" and "state_add_loot" in m.content
+            for m in env.backend.calls[call_idx]
+        )
+    # 第 4 轮(rounds=3/5, 剩 2 轮)精确注入 1 次
+    r4_reminders = [
+        m
+        for m in env.backend.calls[3]
+        if m.role == "user" and "state_add_loot" in m.content
+    ]
+    assert len(r4_reminders) == 1
+    msg = r4_reminders[0].content
+    assert "state_add_vuln" in msg
+    assert "outputs/" in msg
+    assert len(msg.encode("utf-8")) <= 512
+    assert __app_name__.lower() not in msg.lower()
+    assert "kali" not in msg.lower()
+
+    # 第 5 轮(rounds=4/5, 剩 1 轮)不得再叠加任何预算/收尾提醒
+    r5_all_budget_msgs = [
+        m
+        for m in env.backend.calls[4]
+        if m.role == "user"
+        and ("预算提醒" in m.content or "state_add_loot" in m.content)
+    ]
+    assert len(r5_all_budget_msgs) == 1
+
+    warnings = [
+        r["payload"]
+        for r in audit_records(env)
+        if r["kind"] == "budget_warning"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0]["stage"] == "wrapup_evidence"
+    assert "rounds" in warnings[0]["dimensions"]
+    assert "loot" in warnings[0]["missing"]
+
+
+async def test_r33_wrapup_reminder_triggers_once_at_15_percent_tokens_and_wall_time(
+    tmp_path,
+):
+    """R33-AC03:剩余 <= 15% total_tokens 与 wall_time 各精确触发一次不刷屏。"""
+    from foam.agent.budget import BudgetLimits
+
+    # 1) total_tokens: 100 上限 -> 50(剩50% 无) -> 85(剩15% 触发1次) -> 90(剩10% 不重复)
+    env_tok = make_loop(
+        tmp_path / "tok",
+        [
+            [ToolCall("t1", "run_command", {"command": "echo 1"}), Usage(30, 20)],
+            [ToolCall("t2", "run_command", {"command": "echo 2"}), Usage(25, 10)],
+            [ToolCall("t3", "run_command", {"command": "echo 3"}), Usage(3, 2)],
+            [TextDelta("收尾。"), Usage(2, 1)],
+        ],
+        loop_kw={"max_total_tokens": 100},
+    )
+    res_tok = await env_tok.loop.run("token 15% 收尾")
+    await env_tok.bash.aclose()
+    env_tok.audit.close()
+    assert res_tok.status == "finished"
+    assert not any(
+        m.role == "user" and "state_add_loot" in m.content
+        for m in env_tok.backend.calls[1]
+    )
+    tok_msgs_r3 = [
+        m
+        for m in env_tok.backend.calls[2]
+        if m.role == "user" and "state_add_loot" in m.content
+    ]
+    tok_msgs_r4 = [
+        m
+        for m in env_tok.backend.calls[3]
+        if m.role == "user" and "state_add_loot" in m.content
+    ]
+    assert len(tok_msgs_r3) == 1
+    assert len(tok_msgs_r4) == 1  # 未追加第二条
+    tok_warnings = [
+        r["payload"]
+        for r in audit_records(env_tok)
+        if r["kind"] == "budget_warning"
+    ]
+    assert len(tok_warnings) == 1
+    assert tok_warnings[0]["stage"] == "wrapup_evidence"
+    assert "total_tokens" in tok_warnings[0]["dimensions"]
+
+    # 2) wall_time: 100s 上限 -> 50s(无) -> 86s(剩14% 触发1次) -> 92s(不重复)
+    now = [0.0]
+    budget = BudgetLedger(
+        BudgetLimits(wall_time_seconds=100.0), monotonic=lambda: now[0]
+    )
+
+    async def step1(_msgs):
+        now[0] = 50.0
+        return [ToolCall("w1", "run_command", {"command": "echo w1"}), Usage(1, 1)]
+
+    async def step2(_msgs):
+        now[0] = 86.0
+        return [ToolCall("w2", "run_command", {"command": "echo w2"}), Usage(1, 1)]
+
+    async def step3(_msgs):
+        now[0] = 92.0
+        return [ToolCall("w3", "run_command", {"command": "echo w3"}), Usage(1, 1)]
+
+    async def step4(_msgs):
+        now[0] = 95.0
+        return [TextDelta("墙钟收尾。"), Usage(1, 1)]
+
+    env_wall = make_loop(
+        tmp_path / "wall",
+        [step1, step2, step3, step4],
+        loop_kw={"budget": budget},
+    )
+    res_wall = await env_wall.loop.run("wall_time 15% 收尾")
+    await env_wall.bash.aclose()
+    env_wall.audit.close()
+    assert res_wall.status == "finished"
+    assert not any(
+        m.role == "user" and "state_add_loot" in m.content
+        for m in env_wall.backend.calls[1]
+    )
+    assert (
+        sum(
+            1
+            for m in env_wall.backend.calls[3]
+            if m.role == "user" and "state_add_loot" in m.content
+        )
+        == 1
+    )
+    wall_warnings = [
+        r["payload"]
+        for r in audit_records(env_wall)
+        if r["kind"] == "budget_warning"
+    ]
+    assert len(wall_warnings) == 1
+    assert wall_warnings[0]["stage"] == "wrapup_evidence"
+    assert "wall_time" in wall_warnings[0]["dimensions"]
+
+
+async def test_r33_wrapup_reminder_skips_when_evidence_and_loot_registered(tmp_path):
+    """关键证据(vuln/cred)与 loot 均已登记且 loot/ 无未登记文件时,
+    不注入收尾证据提醒。"""
+    from foam.state.files import Engagement
+    from foam.tools.state import TOOL_SCHEMAS as STATE_TOOL_SCHEMAS
+    from foam.tools.state import StateTool
+
+    engagement = Engagement.create(
+        tmp_path / "engs", "R33 already registered", engagement_id="r33-done"
+    )
+    loot_file = engagement.paths.loot / "flag.txt"
+    loot_file.write_text("TESTONLY-FLAG", encoding="utf-8")
+    state = StateTool(engagement)
+    assert (
+        state.state_add_loot("loot/flag.txt", kind="dump")["added"] is True
+    )
+    assert (
+        state.state_add_vuln(
+            "127.0.0.1", "sqli", "TESTONLY registered vuln"
+        )["added"]
+        is True
+    )
+
+    # max_rounds=8: 跑 6 轮后剩 2 轮(75% < 80%, 命中最后 2 轮但已完成登记 -> 零注入)
+    env = make_loop(
+        engagement.paths.root,
+        [
+            *[
+                [
+                    ToolCall(f"tc-{i}", "run_command", {"command": f"echo {i}"}),
+                    Usage(1, 1),
+                ]
+                for i in range(6)
+            ],
+            [TextDelta("证据早已齐全。"), Usage(1, 1)],
+        ],
+        register=lambda reg: reg.register_module(STATE_TOOL_SCHEMAS, state.dispatch),
+        loop_kw={
+            "max_rounds": 8,
+            "engagement": engagement,
+            "index": state.index,
+        },
+    )
+    try:
+        result = await env.loop.run("已完成证据登记")
+    finally:
+        await env.bash.aclose()
+        state.close()
+        engagement.close()
+        env.audit.close()
+
+    assert result.status == "finished"
+    assert not any(
+        m.role == "user" and "state_add_loot" in m.content
+        for m in env.backend.calls[-1]
+    )
+    assert not any(
+        r["kind"] == "budget_warning"
+        and r["payload"].get("stage") == "wrapup_evidence"
+        for r in audit_records(env)
+    )
+
+
+async def test_r33_wrapup_reminder_detects_unregistered_loot_files_on_disk(tmp_path):
+    """即便已登记过一条 loot 与 vuln,只要 loot/ 存在未登记磁盘文件,
+    进入收尾阈值时仍精确提醒一次且消息有界。"""
+    from foam.state.files import Engagement
+    from foam.tools.state import TOOL_SCHEMAS as STATE_TOOL_SCHEMAS
+    from foam.tools.state import StateTool
+
+    engagement = Engagement.create(
+        tmp_path / "engs", "R33 unreg loot", engagement_id="r33-unreg"
+    )
+    (engagement.paths.loot / "reg.txt").write_text("TESTONLY-REG", encoding="utf-8")
+    for idx in range(5):
+        (engagement.paths.loot / f"unreg-{idx}.dump").write_text(
+            f"TESTONLY-{idx}", encoding="utf-8"
+        )
+    state = StateTool(engagement)
+    state.state_add_loot("loot/reg.txt", kind="dump")
+    state.state_add_vuln("127.0.0.1", "config", "TESTONLY vuln")
+
+    env = make_loop(
+        engagement.paths.root,
+        [
+            [ToolCall("tc-1", "run_command", {"command": "echo 1"}), Usage(1, 1)],
+            [ToolCall("tc-2", "run_command", {"command": "echo 2"}), Usage(1, 1)],
+            [ToolCall("tc-3", "run_command", {"command": "echo 3"}), Usage(1, 1)],
+            [TextDelta("已补登记。"), Usage(1, 1)],
+        ],
+        register=lambda reg: reg.register_module(STATE_TOOL_SCHEMAS, state.dispatch),
+        loop_kw={
+            "max_rounds": 4,
+            "engagement": engagement,
+            "index": state.index,
+        },
+    )
+    try:
+        result = await env.loop.run("检测未登记 loot 文件")
+    finally:
+        await env.bash.aclose()
+        state.close()
+        engagement.close()
+        env.audit.close()
+
+    assert result.status == "finished"
+    reminders = [
+        m.content
+        for m in env.backend.calls[-1]
+        if m.role == "user" and "state_add_loot" in m.content
+    ]
+    assert len(reminders) == 1
+    assert "loot/unreg-0.dump" in reminders[0]
+    assert len(reminders[0].encode("utf-8")) <= 512
+    warnings = [
+        r["payload"]
+        for r in audit_records(env)
+        if r["kind"] == "budget_warning"
+    ]
+    assert len(warnings) == 1
+    assert "unregistered_loot_files" in warnings[0]["missing"]
+    assert warnings[0]["unregistered_loot_count"] == 5
+
+
+async def test_r33_wrapup_reminder_configurable_and_ample_budget_zero_injection(
+    tmp_path,
+):
+    """预算充裕零注入;阈值可配置(自定义轮数/禁用);非法阈值拒绝。"""
+    # 预算充裕(max_rounds=10, 仅跑 2 轮):零注入、零 budget_warning
+    ample = make_loop(
+        tmp_path / "ample",
+        [
+            [ToolCall("a1", "run_command", {"command": "echo ok"}), Usage(1, 1)],
+            [TextDelta("早早完成。"), Usage(1, 1)],
+        ],
+        loop_kw={"max_rounds": 10},
+    )
+    res_ample = await ample.loop.run("预算充裕")
+    await ample.bash.aclose()
+    ample.audit.close()
+    assert res_ample.status == "finished"
+    assert not any(r["kind"] == "budget_warning" for r in audit_records(ample))
+    assert not any(
+        m.role == "user" and "state_add_loot" in m.content
+        for call in ample.backend.calls
+        for m in call
+    )
+
+    # 显式禁用(ratio=0, rounds=0):即使剩 1 轮也不发 wrapup_evidence 提醒
+    disabled = make_loop(
+        tmp_path / "disabled",
+        [
+            [ToolCall("d1", "run_command", {"command": "echo 1"}), Usage(1, 1)],
+            [ToolCall("d2", "run_command", {"command": "echo 2"}), Usage(1, 1)],
+            [TextDelta("禁用收尾。"), Usage(1, 1)],
+        ],
+        loop_kw={
+            "max_rounds": 4,
+            "wrapup_remaining_ratio": 0.0,
+            "wrapup_remaining_rounds": 0,
+        },
+    )
+    res_disabled = await disabled.loop.run("禁用收尾")
+    await disabled.bash.aclose()
+    disabled.audit.close()
+    assert res_disabled.status == "finished"
+    assert not any(
+        m.role == "user" and "state_add_loot" in m.content
+        for call in disabled.backend.calls
+        for m in call
+    )
+
+    # 非法阈值 fail-closed 拒绝
+    with pytest.raises(ValueError):
+        make_loop(tmp_path / "bad1", [], loop_kw={"wrapup_remaining_ratio": 1.0})
+    with pytest.raises(ValueError):
+        make_loop(tmp_path / "bad2", [], loop_kw={"wrapup_remaining_rounds": -1})
+
+
+async def test_r33_budget_reminder_never_pushes_context_over_limit(tmp_path):
+    """回归防线:当 context 紧贴上限时,预算/收尾提醒不得把消息顶破
+    max_context_tokens 触发 context_still_too_large。"""
+    from foam.agent.prompts import build_engagement_message
+
+    # 先测量真实单轮 run_command 后的上下文估算量,再将上限设在“容得下对话
+    # 但容不下百字节提醒”的精确窗口内
+    probe_env = make_loop(tmp_path / "probe", [])
+    probe_env.loop._ensure_engagement_file()
+    probe_res = await probe_env.bash.run_command("echo hi")
+    probe_json = json.dumps(probe_res, ensure_ascii=False)
+    base_msgs = [
+        Message.system(probe_env.loop._system_prompt),
+        Message.system(
+            build_engagement_message(probe_env.loop._read_engagement())
+        ),
+        Message.user("紧贴上下文上限"),
+        Message.assistant(
+            "A" * 200, [ToolCall("t1", "run_command", {"command": "echo hi"})]
+        ),
+        Message.tool_result("t1", probe_json),
+    ]
+    tight_limit = estimate_tokens(base_msgs) + 15
+    await probe_env.bash.aclose()
+    probe_env.audit.close()
+
+    env = make_loop(
+        tmp_path / "tight",
+        [
+            [
+                TextDelta("A" * 200),
+                ToolCall("t1", "run_command", {"command": "echo hi"}),
+                Usage(2, 1),
+            ],
+            [TextDelta("正常收尾。"), Usage(2, 1)],
+        ],
+        loop_kw={
+            "max_rounds": 2,
+            "max_context_tokens": tight_limit,
+            "keep_recent_messages": 6,
+        },
+    )
+    try:
+        result = await env.loop.run("紧贴上下文上限")
+    finally:
+        await env.bash.aclose()
+        env.audit.close()
+
+    assert result.status == "finished", result.error
+    assert result.stop_reason is None
+    assert not any(r["kind"] == "budget_warning" for r in audit_records(env))

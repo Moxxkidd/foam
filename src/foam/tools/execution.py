@@ -26,11 +26,25 @@ class ExecutionPaused(RuntimeError):
     """scope 换代或执行层关闭期间拒绝创建新工具进程。"""
 
 
+#: R33:向 legacy 子进程暴露当前代理受控临时工作区的环境变量名。
+SCRATCH_DIR_ENV = "FOAM_SCRATCH_DIR"
+
+
 class ToolExecutor:
     """统一 legacy/protected spawn，不暴露特权管理命令给工具调用方。"""
 
-    def __init__(self, *, boundary: Any | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        boundary: Any | None = None,
+        scratch_dir: str | Path | None = None,
+    ) -> None:
+        if boundary is not None and scratch_dir is not None:
+            raise ValueError("protected 模式禁止注入宿主机 scratch_dir")
         self.boundary = boundary
+        self.scratch_dir: Path | None = (
+            Path(scratch_dir).resolve() if scratch_dir is not None else None
+        )
         self._accepting = True
         self._closed = False
         self._generation_lock = asyncio.Lock()
@@ -115,9 +129,22 @@ class ToolExecutor:
             kwargs["preexec_fn"] = preexec_fn
         if self.boundary is None:
             spawn_argv = argv
-            kwargs["env"] = (
-                None if term is None else {**os.environ, "TERM": term}
-            )
+            if self.scratch_dir is not None:
+                if self.scratch_dir.is_symlink():
+                    raise ValueError(
+                        f"受控临时区路径不得为符号链接: {self.scratch_dir}"
+                    )
+                self.scratch_dir.mkdir(parents=True, exist_ok=True)
+                env = dict(os.environ)
+                env[SCRATCH_DIR_ENV] = str(self.scratch_dir)
+                if term is not None:
+                    env["TERM"] = term
+                kwargs["env"] = env
+                kwargs["cwd"] = self.scratch_dir
+            else:
+                kwargs["env"] = (
+                    None if term is None else {**os.environ, "TERM": term}
+                )
         else:
             spawn_argv = self.boundary.tool_argv(argv)
             kwargs["env"] = self.boundary.tool_env(term)

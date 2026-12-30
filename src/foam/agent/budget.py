@@ -13,6 +13,9 @@ from typing import Any
 from foam.agent.backends.base import Usage
 
 DEFAULT_CONTEXT_TOKEN_LIMIT = 120_000
+#: R33:预算软收尾证据提醒的默认触发阈值(剩余 <=15% 或最后 2 轮)。
+DEFAULT_WRAPUP_REMAINING_RATIO = 0.15
+DEFAULT_WRAPUP_REMAINING_ROUNDS = 2
 _MEASUREMENT_STATUSES = frozenset({"measured", "estimated", "unknown"})
 _ROUND_OUTCOMES = frozenset({"completed", "malformed"})
 _LIMIT_FIELDS = {
@@ -64,6 +67,30 @@ class BudgetLimits:
             "rounds": self.rounds,
             "wall_time_seconds": self.wall_time_seconds,
         }
+
+
+def validate_wrapup_thresholds(
+    remaining_ratio: float, remaining_rounds: int
+) -> tuple[float, int]:
+    """校验 R33 软收尾提醒阈值:ratio ∈ [0, 1) 有限数值,rounds 为非负整数。"""
+    if (
+        isinstance(remaining_ratio, bool)
+        or not isinstance(remaining_ratio, (int, float))
+        or not math.isfinite(remaining_ratio)
+        or not (0.0 <= float(remaining_ratio) < 1.0)
+    ):
+        raise ValueError(
+            "wrapup_remaining_ratio 必须是 [0, 1) 范围内的有限数值(0 表示禁用)"
+        )
+    if (
+        isinstance(remaining_rounds, bool)
+        or not isinstance(remaining_rounds, int)
+        or remaining_rounds < 0
+    ):
+        raise ValueError(
+            "wrapup_remaining_rounds 必须是非负整数(0 表示禁用)"
+        )
+    return float(remaining_ratio), remaining_rounds
 
 
 def _optional_number(value: Any) -> Any:
@@ -369,6 +396,50 @@ class BudgetLedger:
             field = _LIMIT_FIELDS[dimension]
             limit = getattr(self._limits, field)
             if used is not None and limit is not None and 0.8 * limit <= used < limit:
+                dimensions.append(dimension)
+        return dimensions
+
+    def wrapup_dimensions(
+        self,
+        *,
+        remaining_ratio: float = DEFAULT_WRAPUP_REMAINING_RATIO,
+        remaining_rounds: int = DEFAULT_WRAPUP_REMAINING_ROUNDS,
+    ) -> list[str]:
+        """R33:返回触达软收尾阈值(剩余 <= remaining_ratio 或最后
+        remaining_rounds 轮)的累计预算维度(total_tokens/rounds/wall_time)。
+
+        仅在已执行至少 1 轮(``self._rounds > 0``)且对应维度尚未耗尽时触发,
+        避免第 1 轮尚未动作就被提前打断;context 属可压缩滑动窗口,不纳入本阈值。
+        """
+        ratio, rem_rounds = validate_wrapup_thresholds(
+            remaining_ratio, remaining_rounds
+        )
+        if self._rounds <= 0 or (ratio == 0.0 and rem_rounds == 0):
+            return []
+        snapshot = self.snapshot()
+        dimensions: list[str] = []
+        values = {
+            "total_tokens": snapshot["total_tokens"],
+            "rounds": self._rounds,
+            "wall_time": (
+                snapshot["wall_time_seconds"]
+                if snapshot["wall_time_status"] == "measured"
+                else None
+            ),
+        }
+        for dimension, used in values.items():
+            field = _LIMIT_FIELDS[dimension]
+            limit = getattr(self._limits, field)
+            if used is None or limit is None or used <= 0 or used >= limit:
+                continue
+            remaining = limit - used
+            hit_ratio = ratio > 0.0 and remaining <= limit * ratio + 1e-9
+            hit_rounds = (
+                dimension == "rounds"
+                and rem_rounds > 0
+                and remaining <= rem_rounds
+            )
+            if hit_ratio or hit_rounds:
                 dimensions.append(dimension)
         return dimensions
 

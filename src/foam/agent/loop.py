@@ -66,8 +66,11 @@ from foam.agent.backends.base import (
 )
 from foam.agent.budget import (
     DEFAULT_CONTEXT_TOKEN_LIMIT,
+    DEFAULT_WRAPUP_REMAINING_RATIO,
+    DEFAULT_WRAPUP_REMAINING_ROUNDS,
     BudgetLedger,
     BudgetLimits,
+    validate_wrapup_thresholds,
 )
 from foam.agent.prompts import (
     ENGAGEMENT_FILENAME,
@@ -142,6 +145,8 @@ DEFAULT_FINISH_GRACE_SECONDS = 5.0
 FACT_ANCHOR_MAX_BYTES = 1536
 #: R32-B:事实锚点 system 消息固定标题(用于原地识别与刷新,不重复插入)。
 FACT_ANCHOR_HEADER = "# 结构化事实锚点(index.sqlite 免压缩摘要)"
+#: R33:预算收尾证据提醒的单条 UTF-8 字节硬上界(有界防膨胀)。
+WRAPUP_REMINDER_MAX_BYTES = 512
 _VULN_CONFIDENCE_RANK = {
     "critical": 0,
     "high": 1,
@@ -793,9 +798,17 @@ class AgentLoop:
         wait_on_finish: bool = False,
         budget: BudgetLedger | None = None,
         fallback: FallbackTarget | None = None,
+        wrapup_remaining_ratio: float = DEFAULT_WRAPUP_REMAINING_RATIO,
+        wrapup_remaining_rounds: int = DEFAULT_WRAPUP_REMAINING_ROUNDS,
     ) -> None:
         if first_event_timeout <= 0:
             raise ValueError("首事件超时必须为正(默认 30s,见 K3 实测)")
+        (
+            self._wrapup_remaining_ratio,
+            self._wrapup_remaining_rounds,
+        ) = validate_wrapup_thresholds(
+            wrapup_remaining_ratio, wrapup_remaining_rounds
+        )
         if budget is None:
             budget = BudgetLedger(
                 BudgetLimits(
@@ -879,6 +892,9 @@ class AgentLoop:
         self._total_input = 0
         self._total_output = 0
         self._budget_guidance_emitted = False
+        self._wrapup_reminder_emitted = False
+        self._recorded_loot = False
+        self._recorded_finding = False
         # tool_call_id → (output_path, sha256):压缩占位要用的落盘线索
         self._result_hints: dict[str, tuple[str, str]] = {}
         # R32-B:首次触发两阶段压缩且绑定 Index 后置 True,每轮原地刷新免压缩锚点
@@ -1817,6 +1833,11 @@ class AgentLoop:
             # R07:会话五工具逐条 session_op 审计(成功/失败/取消)
             return await self._execute_session_tool(call)
         result = await self._registry.dispatch(call.name, call.arguments)
+        if isinstance(result, dict) and result.get("added") is True:
+            if call.name == "state_add_loot":
+                self._recorded_loot = True
+            elif call.name in ("state_add_vuln", "state_add_cred"):
+                self._recorded_finding = True
         if call.name == "run_command":
             result = dict(result)
             failure = self._protected_capability_error(command, result)
@@ -2424,12 +2445,182 @@ class AgentLoop:
             error=self._kill_reason or None,
         )
 
+    def _list_unregistered_loot_files(self) -> list[str]:
+        """扫描 loot/ 下尚未在索引登记的常规文件(只读、不跟随符号链接)。"""
+        root = (
+            self._engagement.paths.root
+            if self._engagement is not None
+            else self._workdir
+        )
+        loot_dir = (
+            self._engagement.paths.loot
+            if self._engagement is not None
+            else self._workdir / "loot"
+        )
+        if not loot_dir.is_dir():
+            return []
+        try:
+            root_res = root.resolve()
+        except OSError:
+            return []
+        disk_files: list[str] = []
+        try:
+            for path in sorted(loot_dir.rglob("*")):
+                if not path.is_file() or path.is_symlink():
+                    continue
+                try:
+                    resolved = path.resolve()
+                except OSError:
+                    continue
+                if resolved.is_relative_to(root_res):
+                    disk_files.append(str(resolved.relative_to(root_res)))
+        except OSError:
+            return []
+        if not disk_files:
+            return []
+        if self._index is None:
+            return [] if self._recorded_loot else disk_files
+        registered: set[str] = set()
+        try:
+            offset = 0
+            while True:
+                page = self._index.query("loot", limit=500, offset=offset)
+                rows = page.get("rows") or []
+                for row in rows:
+                    raw = str(row.get("path") or "")
+                    if not raw:
+                        continue
+                    try:
+                        cand = (
+                            Path(raw) if Path(raw).is_absolute() else root / raw
+                        ).resolve()
+                        if cand.is_relative_to(root_res):
+                            registered.add(str(cand.relative_to(root_res)))
+                    except OSError:
+                        registered.add(raw)
+                if not page.get("truncated") or not rows:
+                    break
+                offset += len(rows)
+        except sqlite3.Error:
+            return []
+        return [rel for rel in disk_files if rel not in registered]
+
+    def _pending_evidence_gaps(self) -> tuple[list[str], list[str]]:
+        """判定是否尚未完成关键证据/战利品登记(R33)。
+
+        返回 ``(missing_kinds, unregistered_loot_files)``;前者为空表示已覆盖。
+        """
+        unreg_loot = self._list_unregistered_loot_files()
+        missing: list[str] = []
+        if unreg_loot:
+            missing.append("unregistered_loot_files")
+        if self._index is not None:
+            try:
+                counts = self._index.counts()
+            except sqlite3.Error:
+                return missing, unreg_loot
+            if counts.get("loot", 0) == 0:
+                missing.append("loot")
+            if counts.get("vulns", 0) == 0 and counts.get("creds", 0) == 0:
+                missing.append("findings")
+        else:
+            if not self._recorded_loot:
+                missing.append("loot")
+            if not self._recorded_finding:
+                missing.append("findings")
+        return missing, unreg_loot
+
+    @staticmethod
+    def _render_wrapup_reminder(
+        dimensions: Sequence[str],
+        snapshot: dict[str, Any],
+        missing: Sequence[str],
+        unreg_loot: Sequence[str],
+    ) -> str:
+        """渲染有界(<= WRAPUP_REMINDER_MAX_BYTES UTF-8)、零品牌字面量的收尾提醒。"""
+        limits = snapshot.get("limits") or {}
+        dim_parts: list[str] = []
+        for dim in dimensions:
+            if dim == "rounds" and limits.get("rounds"):
+                rem = max(0, int(limits["rounds"]) - int(snapshot.get("rounds") or 0))
+                dim_parts.append(f"rounds 剩 {rem} 轮")
+            else:
+                dim_parts.append(dim)
+        gap_parts: list[str] = []
+        if "loot" in missing:
+            gap_parts.append("loot=0")
+        if "findings" in missing:
+            gap_parts.append("尚无 vuln/cred 登记")
+        if unreg_loot:
+            sample = ", ".join(cap_summary(p, limit=40) for p in unreg_loot[:2])
+            suffix = f" 等共 {len(unreg_loot)} 项" if len(unreg_loot) > 2 else ""
+            gap_parts.append(f"未登记文件: {sample}{suffix}")
+        text = (
+            "【预算提醒】剩余预算紧张（"
+            + ", ".join(dim_parts)
+            + "），尚未完成证据/战利品登记（"
+            + "；".join(gap_parts)
+            + "）。请立即收敛：战利品写入 loot/ 后调用 state_add_loot 登记，"
+            "关键发现经 state_add_vuln / state_add_cred 落库，"
+            "勿将临时文件直写 outputs/，随后整理结论。"
+        )
+        if len(text.encode("utf-8")) > WRAPUP_REMINDER_MAX_BYTES:
+            text = cap_summary(text, limit=WRAPUP_REMINDER_MAX_BYTES)
+        return text
+
+    def _fits_context_budget(self, extra_message: Message) -> bool:
+        """检查追加提示消息后是否仍不突破 context 上限(防提醒反手顶爆上下文)。"""
+        projected = estimate_tokens([*self._messages, extra_message])
+        return projected <= self._max_context_tokens
+
     def _maybe_guide_budget(self) -> None:
-        if self._budget_guidance_emitted:
+        if self._budget_guidance_emitted and self._wrapup_reminder_emitted:
             return
         context_tokens = estimate_tokens(self._messages)
+        if not self._wrapup_reminder_emitted:
+            wrapup_dims = self._budget.wrapup_dimensions(
+                remaining_ratio=self._wrapup_remaining_ratio,
+                remaining_rounds=self._wrapup_remaining_rounds,
+            )
+            if wrapup_dims:
+                missing, unreg_loot = self._pending_evidence_gaps()
+                if missing:
+                    snapshot = self._budget.snapshot(context_tokens=context_tokens)
+                    reminder = Message.user(
+                        self._render_wrapup_reminder(
+                            wrapup_dims, snapshot, missing, unreg_loot
+                        )
+                    )
+                    if not self._fits_context_budget(reminder):
+                        return
+                    # R33:精确注入一次有界收尾证据/loot 提醒,并同步置位防刷屏
+                    self._wrapup_reminder_emitted = True
+                    self._budget_guidance_emitted = True
+                    self._audit.append(
+                        KIND_BUDGET_WARNING,
+                        {
+                            "dimensions": wrapup_dims,
+                            "stage": "wrapup_evidence",
+                            "missing": missing,
+                            "unregistered_loot_count": len(unreg_loot),
+                            "budget": snapshot,
+                            "run_id": self._run_id,
+                        },
+                    )
+                    self._messages.append(reminder)
+                    return
+        if self._budget_guidance_emitted:
+            return
         dimensions = self._budget.approaching(context_tokens=context_tokens)
         if not dimensions:
+            return
+        guidance = Message.user(
+            "【预算提醒】当前用量接近上限（"
+            + ", ".join(dimensions)
+            + "）。请优先保存进展并收敛到现有发现，不要扩大动作；"
+            "如需继续但无法完成，请明确说明剩余项。"
+        )
+        if not self._fits_context_budget(guidance):
             return
         self._budget_guidance_emitted = True
         snapshot = self._budget.snapshot(context_tokens=context_tokens)
@@ -2437,14 +2628,7 @@ class AgentLoop:
             KIND_BUDGET_WARNING,
             {"dimensions": dimensions, "budget": snapshot, "run_id": self._run_id},
         )
-        self._messages.append(
-            Message.user(
-                "【预算提醒】当前用量接近上限（"
-                + ", ".join(dimensions)
-                + "）。请优先保存进展并收敛到现有发现，不要扩大动作；"
-                "如需继续但无法完成，请明确说明剩余项。"
-            )
-        )
+        self._messages.append(guidance)
 
     def _raise_budget_stop(self, *, context: bool = False) -> None:
         stop = self._budget.exhaustion(

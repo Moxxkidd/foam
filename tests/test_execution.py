@@ -250,3 +250,89 @@ async def test_pty_spawn_and_registration_complete_before_generation_transition(
             await asyncio.wait_for(transition_task, timeout=2)
         await open_task
         await sessions.aclose()
+
+
+async def test_r33_legacy_spawn_with_scratch_dir_sets_cwd_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    async def fake_spawn(*args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(pid=456)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    scratch = tmp_path / "scratch" / "main"
+    scratch.mkdir(parents=True)
+    executor = ToolExecutor(scratch_dir=scratch)
+    await executor.spawn(["bash", "-c", "pwd"], term="xterm-256color")
+    args, kwargs = calls[0]
+    assert args == ("bash", "-c", "pwd")
+    assert kwargs["cwd"] == scratch.resolve()
+    assert kwargs["env"]["FOAM_SCRATCH_DIR"] == str(scratch.resolve())
+    assert kwargs["env"]["TERM"] == "xterm-256color"
+
+
+async def test_r33_protected_executor_rejects_host_scratch_dir_and_never_leaks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host_scratch = tmp_path / "host-eng" / "scratch" / "main"
+    host_scratch.mkdir(parents=True)
+    boundary_work = tmp_path / "boundary-work"
+    boundary_work.mkdir()
+    boundary = CaptureBoundary(boundary_work)
+
+    # 失败对照:protected 显式拒绝注入宿主机 scratch_dir
+    with pytest.raises(ValueError, match="protected"):
+        ToolExecutor(boundary=boundary, scratch_dir=host_scratch)
+
+    calls = []
+
+    async def fake_spawn(*args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(pid=789)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setenv("FOAM_SCRATCH_DIR", str(host_scratch))
+    executor = ToolExecutor(boundary=boundary)
+    await executor.spawn(["bash", "-c", "pwd"])
+    _args, kwargs = calls[0]
+    assert kwargs["cwd"] == boundary_work
+    assert "FOAM_SCRATCH_DIR" not in kwargs["env"]
+    assert str(host_scratch) not in str(kwargs)
+
+
+async def test_r33_legacy_bash_and_pty_share_scratch_dir_and_env(
+    tmp_path: Path,
+) -> None:
+    scratch = tmp_path / "scratch" / "main"
+    scratch.mkdir(parents=True)
+    executor = ToolExecutor(scratch_dir=scratch)
+    bash = BashTool(tmp_path / "outputs", executor=executor)
+    sessions = SessionTool(tmp_path / "outputs" / "sessions", executor=executor)
+    try:
+        res = await bash.run_command(
+            "pwd && printf '%s\\n' \"$FOAM_SCRATCH_DIR\" && echo TESTONLY > note.tmp"
+        )
+        assert res["exit_code"] == 0
+        lines = res["output_view"].strip().splitlines()
+        expected = str(scratch.resolve())
+        assert lines == [expected, expected]
+        assert (scratch / "note.tmp").read_text(encoding="utf-8").strip() == "TESTONLY"
+        assert not (tmp_path / "outputs" / "note.tmp").exists()
+
+        opened = await sessions.session_open(
+            "printf 'PTY_SCRATCH=%s|%s\\n' \"$(pwd)\" \"$FOAM_SCRATCH_DIR\""
+        )
+        session_id = opened["session_id"]
+        target_line = f"PTY_SCRATCH={expected}|{expected}"
+        for _ in range(100):
+            read = await sessions.session_read(session_id)
+            if target_line in read["new_output"]:
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail(f"PTY 未共享 scratch_dir/FOAM_SCRATCH_DIR: {read}")
+    finally:
+        await bash.aclose()
+        await sessions.aclose()
