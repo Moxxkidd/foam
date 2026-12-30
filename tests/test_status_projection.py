@@ -681,7 +681,10 @@ async def test_scope_confirmation_preserves_activity_visibility(
 
         # 确认卡开启期间，侧栏仍同时展示「确认态」与「正在运行/最近工具」
         await wait_for(
-            lambda: "run_command" in str(main.query_one("#side-activity").render())
+            lambda: (
+                "run_command" in (s := str(main.query_one("#side-activity").render()))
+                and "确认" in s
+            )
         )
         side_during = str(main.query_one("#side-activity").render())
         assert "确认" in side_during
@@ -694,6 +697,8 @@ async def test_scope_confirmation_preserves_activity_visibility(
             lambda: (
                 main.status_projection.snapshot().tool_activity is not None
                 and main.status_projection.snapshot().tool_activity.state == "completed"
+                and "确认" in (s := str(main.query_one("#side-activity").render()))
+                and "run_command" in s
             )
         )
         side_after_tool = str(main.query_one("#side-activity").render())

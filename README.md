@@ -126,7 +126,7 @@ Python 或源码目录代替:
 
 ```bash
 sudo python3 -m venv /opt/foam
-sudo /opt/foam/bin/pip install /path/to/foam-0.4.0-py3-none-any.whl
+sudo /opt/foam/bin/pip install /path/to/foam-0.4.1-py3-none-any.whl
 ```
 
 `/opt`、`/opt/foam`、venv 解释器的解析路径以及安装后的 helper 源路径必须
@@ -226,7 +226,7 @@ key/token/secret 字样的键一律剔除、不落盘。
 
 ## 文档
 
-- 当前发布、迁移/回退与发布证据:`docs/releases/v0.4.0.md`
+- 当前发布、迁移/回退与发布证据:`docs/releases/v0.4.1.md`(前版 `docs/releases/v0.4.0.md`)
 - 后端支持矩阵(区分离线/live/未验证):`docs/backend-support-matrix.md`
 - R 条目规格与逐条验收:`docs/items/README.md`
 - 战绩表与证据说明:`docs/track-record.md`
@@ -237,6 +237,17 @@ key/token/secret 字样的键一律剔除、不落盘。
 - 历史 WP 规格与核销:`docs/work-packages/`、`docs/spec-verification.md`
 
 ## 项目状态
+
+**[v0.4.1 已发布](https://github.com/Moxxkidd/foam/releases/tag/v0.4.1)**
+(2026-12-30):在 `v0.4.0` 基础上收口真 Kali 实测根修的 6 项缺陷(`ffuf`/`nxc`/
+`whatweb` 解析与 ANSI 脱污染、`--max-wall-time` 在途看门狗与 `expand_budget`
+重排、`parse.py` 前置 `cd` 剥离与 `-oX`/`-o` 回退、`DEFAULT_OPENAI_MODEL`
+切至 `deepseek-flash`)并交付 **R33**(受控 `scratch/main/` 临时工作区与
+`FOAM_SCRATCH_DIR`、`protected` 零宿主机路径暴露、预算软收尾证据/`loot` 单次
+有界提醒,且 `foam verify` 对 `outputs/`/`loot/` 零放宽);真 Kali 隔离网
+`juice-shop` 2 场实弹复验 `foam verify` 2/2 `pass`(零 `files=unknown`,
+`r33-live-2` 补齐 9 件 `loot` 登记)。详细验收记录、资产校验与公开边界见
+`docs/releases/v0.4.1.md` 与 `docs/track-record.md`。
 
 **[v0.4.0 已发布](https://github.com/Moxxkidd/foam/releases/tag/v0.4.0)**
 (2026-12-29):涵盖 `scope_guard` 下 `session_open` 参数级护栏对齐(R31)、

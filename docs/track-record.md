@@ -45,3 +45,12 @@
      - **缺陷③（Trials 2–3）**：真 Kali `whatweb` 默认带 ANSI 颜色转义，触发 `parse_fallback(no_match)` 安全退回通用视图；已补 `_strip_ansi` 最小根修与离线回归并用 T3 真实输出复验通过。
   3. **R09 证据目录纪律与护栏行为观察**：T2/T3 中全部 Foam 受管产物（`54/54`、`66/66`）sha256 零篡改且 `chain`/`references`/`coverage` 全 `pass`，但模型习惯将临时脚本/重定向文件直接写入 `outputs/` 及在 `loot/` 落盘后未及时 `state_add_loot`，导致 `foam verify` 严格报 `files=unknown`（绝不削弱 R09 校验；留作后续提示词/工作流改进输入）。`scope_guard` 3 场共拒绝 7 次越界语法（含 URL 中未展开 shell 变量与 `for` 循环中形似域名的 `.bak`/`.kdbx`/`.gg`/`.pyc` 文件名），模型 7/7 均自主改写命令继续，护栏零放宽。
   4. **R32-B 压缩观测（诚实边界）**：3 次实弹（11–20 轮，单轮峰值 `prompt_tokens` `24,094` / `28,731` / `34,145`）均未触达默认 `120,000` context 压缩阈值，**未触发 `context_compressed`（`count=0`）**；`R32-B` 长程压缩与 token 节省效果仍标为**未验证**，待更长链路或更低 context 上限实弹补测。
+
+## R33 真 Kali 复验（2026-12-30，`juice-shop` × 2 场，`9933b37`）
+
+- **环境与固定口径**：同一真 Kali 与固定镜像 digest `bkimminich/juice-shop@sha256:73c53fbf442e8337b3ea3d98c7e8550308854701ebdfce4cc39768f36b75430e`、`172.30.220.11:3000`、`legacy:scope_guard`、`deepseek-flash`，每场经 `tests/e2e/lab.py` 独立启停并验证 `residue=[]`；两场成败样本均如实保留。
+
+| Run | 预算 | 状态 / 耗时 / 轮数 | Token（in / out） | `scratch/main/` 文件 | 软收尾触发 | `foam verify` | 索引（`hosts/ports/creds/vulns/loot`） | 关键观察与残余缺口 |
+|---|---|---|---|---|---|---|---|---|
+| `r33-live-1` | `15r / 300s / 150k tok` | `stopped(total_tokens)` / `59.4s` / `10` 轮 | `161,211` / `5,781` | `5` | 第 9 轮 1 次（`145k/150k`，`loot/findings`） | **`pass`**（`files=pass` 30/30，0 未登记） | `1 / 1 / 0 / 0 / 0` | `scratch/` 彻底消除 `files=unknown`；第 10 轮模型收到提醒后立即响应登记，但 `150k` token 上限过紧于工具派发前截停（`166,992/150,000`） |
+| `r33-live-2` | `15r / 300s / 450k tok` | `stopped(rounds)` / `56.8s` / `15` 轮 | `274,579` / `7,669` | `13` | 第 13 轮 1 次（剩 2 轮，检出 `6` 未登记 loot 文件） | **`pass`**（`files=pass` **54/54**，0 未登记） | `1 / 1 / 0 / 0 / 9` | `scratch/` + 软收尾提醒双向生效：最后 2 轮模型将 9 件战利品（含 `users-admin-dump.json`、`login-sqli-admin-jwt.json` 等）全部 `state_add_loot` 落库，独立标记 `Users`/`admin@juice-sh.op` 全命中，`foam verify` 2/2 `pass`；诚实缺口：15 轮达限时未及补调 `state_add_vuln`（R22 五项 `4/5` 通过） |
