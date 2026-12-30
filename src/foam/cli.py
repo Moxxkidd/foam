@@ -244,7 +244,13 @@ from foam.tools.bash import TOOL_SCHEMAS as BASH_TOOL_SCHEMAS
 from foam.tools.bash import BashTool
 from foam.tools.board import TOOL_SCHEMAS as BOARD_TOOL_SCHEMAS
 from foam.tools.board import BoardTool
+from foam.tools.browser import (
+    BROWSER_TOOL_SCHEMAS,
+    BrowserTool,
+    is_playwright_available,
+)
 from foam.tools.execution import ToolExecutor
+from foam.tools.http_proxy import HTTP_PROXY_TOOL_SCHEMAS, HttpEvidenceProxy
 from foam.tools.session import TOOL_SCHEMAS as SESSION_TOOL_SCHEMAS
 from foam.tools.session import SessionTool, mask_call_arguments
 from foam.tools.state import TOOL_SCHEMAS as STATE_TOOL_SCHEMAS
@@ -512,6 +518,13 @@ def _add_loop_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="等 LLM 首事件的超时秒数(默认 30,实测最慢 16.24s)",
+    )
+    parser.add_argument(
+        "--http-proxy",
+        action="store_true",
+        default=False,
+        help="可选(仅 legacy 模式): 启用纯 Python HTTP 证据代理,绑定本机回环随机端口并"
+        "自动注入工具/浏览器,实时过 Scope 校验并拦截 3xx/云元数据 SSRF",
     )
 
 
@@ -1484,11 +1497,41 @@ def _assemble_runtime(
     board = BoardTool(
         state.index, agent_id="main", event_bus=event_bus, audit=audit
     )
+    http_proxy: HttpEvidenceProxy | None = None
+    if getattr(args, "http_proxy", False):
+        if args.execution_mode == "protected":
+            raise BoundaryError(
+                "protected 模式禁止启用宿主机 --http-proxy"
+                "(严禁借宿主机代理逃逸隔离 netns)"
+            )
+        http_proxy = HttpEvidenceProxy(
+            engagement.paths.root,
+            index=state.index,
+            scope=scope,
+            audit=audit,
+            event_bus=event_bus,
+        )
+        runtime.http_proxy = http_proxy
+    browser: BrowserTool | None = None
+    if args.execution_mode != "protected" and is_playwright_available():
+        browser = BrowserTool(
+            engagement.paths.root,
+            index=state.index,
+            scope=scope,
+            audit=audit,
+            event_bus=event_bus,
+            proxy_provider=(lambda: http_proxy.proxy_url) if http_proxy else None,
+        )
+        runtime.browser = browser
     registry = ToolRegistry()
     registry.register_module(BASH_TOOL_SCHEMAS, bash.dispatch)
     registry.register_module(SESSION_TOOL_SCHEMAS, session.dispatch)
     registry.register_module(STATE_TOOL_SCHEMAS, state.dispatch)
     registry.register_module(BOARD_TOOL_SCHEMAS, board.dispatch)
+    if http_proxy is not None:
+        registry.register_module(HTTP_PROXY_TOOL_SCHEMAS, http_proxy.dispatch)
+    if browser is not None:
+        registry.register_module(BROWSER_TOOL_SCHEMAS, browser.dispatch)
     # WP-08 / R35-A / R35-B 接线:意图结构化解析 + 初始看板播种 + 场景加权 Top 25 地图
     objective_text = (
         getattr(args, "objective", "")
@@ -1561,11 +1604,17 @@ def _assemble_runtime(
         budget=effective_budget,
         fallback=fallback,
         intent=intent,
+        http_proxy=http_proxy,
+        browser=browser,
         rate_limiter=orchestrator.rate_limiter,
         orchestrator=orchestrator,
         **loop_kwargs,
     )
     event_bus.run_id = loop._run_id
+    if http_proxy is not None:
+        http_proxy.set_scope_provider(lambda: loop._scope)
+    if browser is not None:
+        browser.set_scope_provider(lambda: loop._scope)
     heartbeat.run_id = loop._run_id
     heartbeat.start()
     runtime.loop = loop
@@ -1640,6 +1689,11 @@ async def _drive(
     running_loop.add_signal_handler(signal.SIGINT, _on_sigint)
     result: RunResult | None = None
     try:
+        if runtime.http_proxy is not None:
+            proxy_url = await runtime.http_proxy.start()
+            if runtime.bash is not None:
+                runtime.bash.executor.set_proxy_url(proxy_url)
+            print(f"[http-proxy] listening={proxy_url}", flush=True)
         result = await loop.run(objective)
     finally:
         running_loop.remove_signal_handler(signal.SIGINT)

@@ -168,7 +168,13 @@ from foam.tasks import (
 from foam.tools.bash import TOOL_SCHEMAS, BashTool
 from foam.tools.board import TOOL_SCHEMAS as BOARD_TOOL_SCHEMAS
 from foam.tools.board import BoardTool
+from foam.tools.browser import (
+    BROWSER_TOOL_SCHEMAS,
+    BrowserTool,
+    is_playwright_available,
+)
 from foam.tools.execution import ToolExecutor
+from foam.tools.http_proxy import HTTP_PROXY_TOOL_SCHEMAS, HttpEvidenceProxy
 from foam.tools.output import format_io_error
 from foam.tools.session import TOOL_SCHEMAS as SESSION_TOOL_SCHEMAS
 from foam.tools.session import SessionTool
@@ -347,6 +353,7 @@ class TUIConfig:
     pending_host_confirm: bool = False
     theme: str | None = None
     intent_confirmation_gate: bool = False
+    http_proxy: bool = False
 
     @property
     def home_path(self) -> Path:
@@ -377,6 +384,8 @@ class RunHandle:
     event_bus: Any | None = None  # R34-B/R36:EventBus
     engagement: Engagement | None = None
     state: Any | None = None  # R03:StateTool;统一关闭要关其 Index 连接
+    http_proxy: Any | None = None  # R37-A:可选 HTTP 证据代理
+    browser: Any | None = None  # R37-B:可选 Playwright 无头浏览器
     boundary: Any | None = None
     heartbeat: Any | None = None  # R13-C:默认 factory 的心跳写入端
 
@@ -423,11 +432,39 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
         board = BoardTool(
             state.index, agent_id="main", event_bus=event_bus, audit=ctx.audit
         )
+        http_proxy: HttpEvidenceProxy | None = None
+        if config.http_proxy:
+            if config.execution_mode == "protected":
+                raise BoundaryError(
+                    "protected 模式禁止启用宿主机 --http-proxy"
+                    "(严禁借宿主机代理逃逸隔离 netns)"
+                )
+            http_proxy = HttpEvidenceProxy(
+                engagement.paths.root,
+                index=state.index,
+                scope=config.scope,
+                audit=ctx.audit,
+                event_bus=event_bus,
+            )
+        browser: BrowserTool | None = None
+        if config.execution_mode != "protected" and is_playwright_available():
+            browser = BrowserTool(
+                engagement.paths.root,
+                index=state.index,
+                scope=config.scope,
+                audit=ctx.audit,
+                event_bus=event_bus,
+                proxy_provider=(lambda: http_proxy.proxy_url) if http_proxy else None,
+            )
         registry = ToolRegistry()
         registry.register_module(TOOL_SCHEMAS, bash.dispatch)
         registry.register_module(SESSION_TOOL_SCHEMAS, session.dispatch)
         registry.register_module(STATE_TOOL_SCHEMAS, state.dispatch)
         registry.register_module(BOARD_TOOL_SCHEMAS, board.dispatch)
+        if http_proxy is not None:
+            registry.register_module(HTTP_PROXY_TOOL_SCHEMAS, http_proxy.dispatch)
+        if browser is not None:
+            registry.register_module(BROWSER_TOOL_SCHEMAS, browser.dispatch)
         intent = parse_objective_intent(
             ctx.objective,
             targets=config.targets,
@@ -488,10 +525,16 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             wait_on_finish=config.wait_on_finish,
             budget=ctx.budget,
             intent=intent,
+            http_proxy=http_proxy,
+            browser=browser,
             rate_limiter=orchestrator.rate_limiter,
             orchestrator=orchestrator,
         )
         event_bus.run_id = loop._run_id
+        if http_proxy is not None:
+            http_proxy.set_scope_provider(lambda: loop._scope)
+        if browser is not None:
+            browser.set_scope_provider(lambda: loop._scope)
         heartbeat.run_id = loop._run_id
         heartbeat.start()
         return RunHandle(
@@ -502,6 +545,8 @@ def default_loop_factory(ctx: RunContext) -> RunHandle:
             event_bus=event_bus,
             engagement=engagement,
             state=state,
+            http_proxy=http_proxy,
+            browser=browser,
             boundary=boundary,
             heartbeat=heartbeat,
         )
@@ -3628,6 +3673,8 @@ class TuiApp(App[None]):
             session=handle.sessions,
             orchestrator=handle.orchestrator,
             event_bus=handle.event_bus,
+            browser=handle.browser,
+            http_proxy=handle.http_proxy,
             state=handle.state,
             engagement=engagement,
             audit=audit,
@@ -3824,6 +3871,10 @@ class TuiApp(App[None]):
     async def _run_to_end(self, handle: RunHandle, objective: str) -> None:
         fatal: str | None = None
         try:
+            if handle.http_proxy is not None:
+                proxy_url = await handle.http_proxy.start()
+                if handle.bash is not None:
+                    handle.bash.executor.set_proxy_url(proxy_url)
             result = await handle.loop.run(objective)
         except asyncio.CancelledError:
             raise  # 退出路径:如实向上
@@ -4475,6 +4526,7 @@ def main(args) -> int:
         pending_host_confirm=pending_host_confirm,
         theme=getattr(args, "theme", None),
         intent_confirmation_gate=True,
+        http_proxy=bool(getattr(args, "http_proxy", False)),
         **kwargs,
     )
     return run_tui(config)

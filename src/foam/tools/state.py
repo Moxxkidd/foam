@@ -236,7 +236,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "poc_spec_json": {
                     "type": ["string", "object"],
-                    "description": "确定性独立 PoC 复验描述 JSON(可缺省)。",
+                    "description": (
+                        "确定性独立 PoC 复验描述 JSON(可缺省);须同时含 "
+                        "exploit_probe、等价无害 negative_control/baseline 与 "
+                        "结构化 assertions(禁止任意 shell 或破坏性写操作);"
+                        "提供后由 harness 脱离模型上下文自动差分重放,"
+                        "仅正例命中且负对照不命中时升为 verified。"
+                    ),
                 },
             },
             "required": ["host", "kind", "title"],

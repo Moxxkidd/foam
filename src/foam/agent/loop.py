@@ -903,6 +903,9 @@ class AgentLoop:
         wrapup_remaining_ratio: float = DEFAULT_WRAPUP_REMAINING_RATIO,
         wrapup_remaining_rounds: int = DEFAULT_WRAPUP_REMAINING_ROUNDS,
         intent: ParsedIntent | None = None,
+        http_proxy: Any = None,
+        browser: Any = None,
+        poc_verifier: Any = None,
         is_subagent: bool = False,
         parent_run_id: str | None = None,
         role: str | None = None,
@@ -966,6 +969,9 @@ class AgentLoop:
             self._session.on_prompt = self._audit_session_prompt
         self._engagement = engagement
         self._index = index
+        self._http_proxy = http_proxy
+        self._browser = browser
+        self._poc_verifier = poc_verifier
         self._is_subagent = bool(is_subagent)
         self._role = str(role or "").strip() or None
         self._rate_limiter = rate_limiter
@@ -2111,6 +2117,15 @@ class AgentLoop:
                 self._recorded_loot = True
             elif call.name in ("state_add_vuln", "state_add_cred"):
                 self._recorded_finding = True
+            if (
+                call.name == "state_add_vuln"
+                and call.arguments.get("poc_spec_json") is not None
+                and self._index is not None
+            ):
+                result = dict(result)
+                result["poc_verification"] = await self._run_poc_verification(
+                    result, call.arguments.get("poc_spec_json")
+                )
         if call.name == "run_command":
             result = dict(result)
             failure = self._protected_capability_error(command, result)
@@ -2149,6 +2164,44 @@ class AgentLoop:
             self._audit.append(KIND_EXEC_RESULT_META, payload)
         return result
 
+    async def _run_poc_verification(
+        self, add_result: dict[str, Any], poc_spec: Any
+    ) -> dict[str, Any]:
+        """R37-C: 脱离模型上下文自动运行确定性独立 PoC 差分复验器。"""
+        from foam.agent.poc_verifier import DeterministicPocVerifier
+
+        rec_id = str(add_result.get("record_id") or "")
+        vuln_id = 0
+        if "/" in rec_id:
+            try:
+                vuln_id = int(rec_id.rsplit("/", 1)[1])
+            except ValueError:
+                vuln_id = 0
+        if vuln_id <= 0 or self._index is None:
+            return {
+                "verified": False,
+                "reason": "invalid_vuln_id",
+                "detail": f"无法解析漏洞 ID: {rec_id!r}",
+            }
+        verifier = self._poc_verifier
+        if verifier is None:
+            root = (
+                self._engagement.paths.root
+                if self._engagement is not None
+                else self._workdir
+            )
+            verifier = DeterministicPocVerifier(
+                root,
+                index=self._index,
+                scope_provider=lambda: self._scope,
+                audit=self._audit,
+                event_bus=self._event_bus,
+                agent_id=self._agent_id,
+                executor=self._executor,
+                browser=self._browser,
+            )
+        outcome = await verifier.verify_vuln(vuln_id, poc_spec)
+        return outcome.to_tool_summary()
 
     def _record_ownership_denied(
         self,
@@ -2701,6 +2754,22 @@ class AgentLoop:
                     remaining.extend(report.get("remaining_resources", []))
                     errors.extend(report.get("errors", []))
                 # 旧式 None 返回(测试桩)按 ok 处理
+                sub[label] = report or {"cleanup_status": "ok"}
+            # R37: 仅主代理收割共享无头浏览器与 HTTP 证据代理(浏览器先于代理关闭)
+            for label, tool in (
+                ("browser", self._browser),
+                ("http_proxy", self._http_proxy),
+            ):
+                if tool is None:
+                    continue
+                try:
+                    report = await tool.aclose()
+                except Exception as exc:
+                    report = {"error": f"{label} 收割异常: {exc!r}"}
+                    errors.append(report["error"])
+                if report:
+                    remaining.extend(report.get("remaining_resources", []))
+                    errors.extend(report.get("errors", []))
                 sub[label] = report or {"cleanup_status": "ok"}
         return {
             "cleanup_status": "partial" if (remaining or errors) else "ok",
