@@ -1721,3 +1721,10 @@ WP-13(整合)依赖全部
 - **R32-B 诚实观测（[R32.md](items/R32.md)）**：3 次实弹（11–20 轮，单轮峰值 `prompt_tokens` `24k`–`34k` < 默认 `120k`）均未触发 `context_compressed`（`count=0`），**`R32-B` 长程压缩与 token 节省效果仍标为未验证**。
 - **清理与剩余未验证边界**：Kali 已清空全部 `foam.e2e.run` 容器/网络（0 残留）与 `/tmp/foam-r22-live`（`TMP_EXISTS=NO`），既有 19 个无关容器、5 个无关网络与 `scopes/htb-*.scope` 零变动；仍未验证项包括 `sqlmap-wizard`/`metasploitable2`/`modern-multitool`（未装 `nuclei`）真 Kali 实弹、`protected` 实弹、裸 CLI 同口径对照、`R32-B` 长程压缩实弹效果、`nuclei` 真机实采与多后端横向 live 对照（`deepseek-v4-pro`/Kimi/Claude/GLM/OpenRouter）。
 - **下一步入口**：等待用户裁定后续方向（如围绕 Trial 2/3 暴露的 `outputs/` 未登记产物与 20 轮内 `state_add_loot` 收尾工作流做最小体验优化、开启 `sqlmap-wizard`/`metasploitable2` 或低 context 上限长程实弹验证 `R32-B`、或规划 `v0.4.1` 收口真机补丁）；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。
+
+## 当前状态（2026-12-30：完成 v0.4.1 与 v0.5.0 轮次架构、版本清单与 R33–R38 规格定案）
+
+- **纯文档规划定案（基于 `43a6f71`，零产品代码改动、未新跑产品测试）**：
+  - 结合 `v0.4.0` 后真 Kali 实弹遥测与用户 16 项架构裁定，已落盘 [v0.4.1 → v0.5.0 轮次架构设计](roadmap/2026-12-30-v0.5.0-architecture.md)、维护版清单 [v0.4.1](releases/v0.4.1.md)、主线版清单 [v0.5.0](releases/v0.5.0.md)、[R33](items/R33.md)–[R38](items/R38.md) 规格及 [R24](items/R24.md) 升格修订（同步更新 [items/README.md](items/README.md) 与 [v0.4.x.md](releases/v0.4.x.md)）。
+  - **既定关键契约**：`v0.5.0` 主攻现代 Web/API 实战底座（~70%）并扎实覆盖企业内网（~30%）；默认 2 KB 工具地图收拢为 Top 25 高壁垒工具（修 `impacket-*`/`bloodhound-python`，`foam doctor` 保留扩展盘点，冻结边缘 `parse.py` 正则）；单进程异步单层扇出子代理池（**不设并发硬上限与子配额**、全局总预算硬兜底 + 429 指数退避 + 分级暂停/插话/Kill）+ SQLite v5 双向共同看板 + 严格分区隔离（`scratch/<agent_id>/`、`ENGAGEMENT.md` 仅主代理可写、PTY 归属与移交）；纯 Python HTTP 证据代理 + 可选 Playwright 无头浏览/截图（零核心重依赖）+ 确定性独立 PoC 复验器（`source=harness_poc_verifier` 升 `verified`，硬禁 LLM 自证）；4 级统一事件协议直通 TUI 多视图与未来 `v0.6.0` GUI App（桌面交互截图留 `v0.6.0`）；`R24` 升格并入 `v0.5.0` 提供同源只读 HTML + 增强 MD 专业报告。
+- **下一步入口**：按轮次从 **Wave 0（[v0.4.1](releases/v0.4.1.md) / [R33](items/R33.md)）** 开工——先复核并落地 `scratch/` 隔离工作区与预算收尾 `loot` 提醒，再推进 Wave 1（[R34](items/R34.md)、[R35](items/R35.md)）→ Wave 2（[R36](items/R36.md)、[R37](items/R37.md)、[R38](items/R38.md)）→ Wave 3（[R24](items/R24.md) 与 `v0.5.0` 发布验收）；根目录未跟踪文件 `kimi-debug-session_-20261104-034209.zip` 继续排除在所有 `git add` 之外。
