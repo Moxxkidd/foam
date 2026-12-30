@@ -28,6 +28,8 @@ class ExecutionPaused(RuntimeError):
 
 #: R33:向 legacy 子进程暴露当前代理受控临时工作区的环境变量名。
 SCRATCH_DIR_ENV = "FOAM_SCRATCH_DIR"
+#: R37-A:向 legacy 子进程暴露 HTTP 证据代理地址的环境变量名。
+HTTP_PROXY_ENV = "FOAM_HTTP_PROXY"
 
 
 def _prepare_scratch_dir(
@@ -51,16 +53,31 @@ class ToolExecutor:
         *,
         boundary: Any | None = None,
         scratch_dir: str | Path | None = None,
+        proxy_url: str | None = None,
     ) -> None:
         if boundary is not None and scratch_dir is not None:
             raise ValueError("protected 模式禁止注入宿主机 scratch_dir")
+        if boundary is not None and proxy_url is not None:
+            raise ValueError("protected 模式禁止注入宿主机 HTTP 代理")
         self.boundary = boundary
         self.scratch_dir: Path | None = (
             Path(scratch_dir).resolve() if scratch_dir is not None else None
         )
+        self.proxy_url: str | None = (
+            str(proxy_url).strip() if proxy_url and str(proxy_url).strip() else None
+        )
         self._accepting = True
         self._closed = False
         self._generation_lock = asyncio.Lock()
+
+    def set_proxy_url(self, proxy_url: str | None) -> None:
+        """为 legacy 模式动态绑定/清除本机 HTTP 证据代理地址(protected 严禁注入)。"""
+        cleaned = (
+            str(proxy_url).strip() if proxy_url and str(proxy_url).strip() else None
+        )
+        if self.boundary is not None and cleaned is not None:
+            raise ValueError("protected 模式禁止注入宿主机 HTTP 代理")
+        self.proxy_url = cleaned
 
     @property
     def boundary_id(self) -> str | None:
@@ -146,17 +163,22 @@ class ToolExecutor:
         if self.boundary is None:
             spawn_argv = argv
             effective_scratch = _prepare_scratch_dir(scratch_dir, self.scratch_dir)
+            env: dict[str, str] | None = None
             if effective_scratch is not None:
                 env = dict(os.environ)
                 env[SCRATCH_DIR_ENV] = str(effective_scratch)
-                if term is not None:
-                    env["TERM"] = term
-                kwargs["env"] = env
                 kwargs["cwd"] = effective_scratch
-            else:
-                kwargs["env"] = (
-                    None if term is None else {**os.environ, "TERM": term}
-                )
+            if self.proxy_url is not None:
+                env = dict(os.environ) if env is None else env
+                env["HTTP_PROXY"] = self.proxy_url
+                env["HTTPS_PROXY"] = self.proxy_url
+                env["http_proxy"] = self.proxy_url
+                env["https_proxy"] = self.proxy_url
+                env[HTTP_PROXY_ENV] = self.proxy_url
+            if term is not None:
+                env = dict(os.environ) if env is None else env
+                env["TERM"] = term
+            kwargs["env"] = env
         else:
             spawn_argv = self.boundary.tool_argv(argv)
             kwargs["env"] = self.boundary.tool_env(term)

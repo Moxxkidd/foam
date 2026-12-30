@@ -29,16 +29,19 @@ from foam.agent.loop import (
     KIND_RUN_STARTED,
 )
 from foam.guard.audit import (
+    KIND_BROWSER_DENIED,
     KIND_CALLBACK_PORTS_AUTHORIZED,
     KIND_EXEC_DENIED,
     KIND_EXEC_REQUEST,
     KIND_EXEC_RESULT_META,
     KIND_FINDING_VERIFIED,
     KIND_HOST_BINDINGS_CONFIRMED,
+    KIND_HTTP_PROXY_DENIED,
     KIND_KILL_SWITCH,
     KIND_LLM_EXCHANGE_META,
     KIND_MODEL_CHANGED,
     KIND_OPERATOR_INTERJECT,
+    KIND_POC_VERIFICATION_FAILED,
     KIND_REFUSAL_DETECTED,
     KIND_SCOPE_CONFIRMED,
     KIND_SCOPE_LOADED,
@@ -352,6 +355,27 @@ def format_record(record: dict[str, Any]) -> str:
             "PoC复验器核验" if source == "harness_poc_verifier" else "操作员核验"
         )
         return head + f"{label}:{record_id} {old_s}→{new_s} by {operator}{suffix}"
+    if kind == KIND_HTTP_PROXY_DENIED:
+        method = str(payload.get("method") or "HTTP")
+        url = _clip(payload.get("url") or "?", 100)
+        redir_from = payload.get("redirect_from")
+        meta_tag = " [云元数据]" if payload.get("is_cloud_metadata") else ""
+        from_tag = f" ← 3xx 来自 {_clip(redir_from, 60)}" if redir_from else ""
+        reason = _clip(payload.get("reason") or "", 80)
+        return head + f"HTTP代理拒绝:{method} {url}{meta_tag}{from_tag} ({reason})"
+    if kind == KIND_BROWSER_DENIED:
+        action = str(payload.get("action") or "navigate")
+        url = _clip(payload.get("url") or "?", 100)
+        redir_from = payload.get("redirect_from")
+        meta_tag = " [云元数据]" if payload.get("is_cloud_metadata") else ""
+        from_tag = f" ← 3xx 来自 {_clip(redir_from, 60)}" if redir_from else ""
+        reason = _clip(payload.get("reason") or "", 80)
+        return head + f"无头浏览器拒绝:{action} {url}{meta_tag}{from_tag} ({reason})"
+    if kind == KIND_POC_VERIFICATION_FAILED:
+        record_id = payload.get("record_id") or f"vuln:{payload.get('vuln_id', '?')}"
+        reason = str(payload.get("reason") or "failed")
+        detail = _clip(payload.get("detail") or "", 80)
+        return head + f"PoC复验拒绝:{record_id} [{reason}] {detail}"
     if kind == KIND_CALLBACK_PORTS_AUTHORIZED:
         action = str(payload.get("action") or "authorized")
         action_label = {

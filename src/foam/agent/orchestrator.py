@@ -949,6 +949,12 @@ class SubagentOrchestrator:
         registry.register_module(STATE_TOOL_SCHEMAS, self._state.dispatch)
         board_view = self._board.for_agent(agent_id)
         registry.register_module(BOARD_TOOL_SCHEMAS, board_view.dispatch)
+        # R37-A: 主环启用 HTTP 证据代理时向子代理开放只读 http_history_query
+        http_proxy = getattr(self._main_loop, "_http_proxy", None)
+        if http_proxy is not None:
+            from foam.tools.http_proxy import HTTP_PROXY_TOOL_SCHEMAS
+
+            registry.register_module(HTTP_PROXY_TOOL_SCHEMAS, http_proxy.dispatch)
         # 结构性红线断言:子代理工具表永久不含任何派生/编排工具(硬禁递归派生)
         forbidden = set(registry.names()) & ORCHESTRATOR_TOOL_NAMES
         if forbidden:  # pragma: no cover - 结构不变量防线

@@ -45,6 +45,8 @@ class RunRuntime:
     session: Any = None  # SessionTool
     orchestrator: Any = None  # R36-B SubagentOrchestrator
     event_bus: Any = None  # R34-B/R36 EventBus
+    browser: Any = None  # R37-B BrowserTool(可选 Playwright 插件)
+    http_proxy: Any = None  # R37-A HttpEvidenceProxy
     boundary: Any = None  # R11 NetworkBoundary;None = legacy
     state: Any = None  # StateTool
     engagement: Any = None  # Engagement
@@ -101,11 +103,13 @@ async def _close_run_impl(
     remaining: list[dict[str, Any]] = []
     errors: list[str] = []
 
-    # 1. 收割子代理池与本 run 进程(各自有界;幂等)
+    # 1. 收割子代理池、本 run 进程、可选浏览器与代理(各自有界;幂等)
     for label, tool in (
         ("orchestrator", runtime.orchestrator),
         ("bash", runtime.bash),
         ("session", runtime.session),
+        ("browser", runtime.browser),
+        ("http_proxy", runtime.http_proxy),
     ):
         if tool is None:
             continue

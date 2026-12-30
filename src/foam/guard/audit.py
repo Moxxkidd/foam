@@ -78,6 +78,12 @@ KIND_BOARD_OP = "board_op"
 KIND_OWNERSHIP_DENIED = "ownership_denied"
 # R36-B: 异步子代理生命周期事件(派生/暂停/恢复/插话/终止/退避)。
 KIND_SUBAGENT_LIFECYCLE = "subagent_lifecycle"
+# R37-A: HTTP 证据代理实时拦截越界目标/3xx 重定向/云元数据 SSRF 事件。
+KIND_HTTP_PROXY_DENIED = "http_proxy_denied"
+# R37-B: 无头浏览器插件实时拦截越界导航/子资源/3xx 重定向事件。
+KIND_BROWSER_DENIED = "browser_denied"
+# R37-C: 确定性独立 PoC 复验拒绝升级/失败事件(缺负对照、正负同命中假阳性、越界等)。
+KIND_POC_VERIFICATION_FAILED = "poc_verification_failed"
 
 KNOWN_KINDS = frozenset(
     {
@@ -102,6 +108,9 @@ KNOWN_KINDS = frozenset(
         KIND_BOARD_OP,
         KIND_OWNERSHIP_DENIED,
         KIND_SUBAGENT_LIFECYCLE,
+        KIND_HTTP_PROXY_DENIED,
+        KIND_BROWSER_DENIED,
+        KIND_POC_VERIFICATION_FAILED,
     }
 )
 
