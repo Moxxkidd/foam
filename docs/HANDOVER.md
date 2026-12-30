@@ -5,16 +5,16 @@
 
 ## 当前基线（2026-12-30）
 
-- **代码基线**：`origin/main` 已包含 `v0.4.0`（`f635c04`）、发版后 6 项真 Kali 修复（`43a6f71`）、[R33](items/R33.md)（`9933b37`，含真 Kali 2 场 `juice-shop` 复验：`foam verify` 2/2 `pass`、`r33-live-2` 补齐 9 件 `loot` 登记）及 `0.4.1` 发版候选收口。
-- **本机最近一次完整门禁**：`.venv/bin/python -m pytest -q` = `1232 passed, 48 skipped`；`.venv/bin/ruff check .` 与 `git diff --check` 全绿。
-- **已发布不可变 tag**：`v0.1.0`、`v0.2.0`、`v0.3.0`、`v0.4.0`（待随本轮新增 `v0.4.1`）——**永不修改已发布 tag**。
+- **代码基线**：`origin/main` 已正式发布 **`v0.4.1`**（annotated tag `v0.4.1` → `0f899f6`，GitHub Release `latest`），包含 `v0.4.0` 后 6 项真 Kali 修复（`43a6f71`）、[R33](items/R33.md)（`9933b37`，真 Kali 2 场 `juice-shop` 复验 `foam verify` 2/2 `pass`、`r33-live-2` 补齐 9 件 `loot`）与 `test_status_projection.py` CI 竞态修复。
+- **最近一次完整门禁（`0f899f6`）**：本机 `.venv/bin/python -m pytest -q` = `1232 passed, 48 skipped`、`.venv/bin/ruff check .` 与 `git diff --check` 全绿；GitHub Actions CI run `52712646235`（attempt 2）5/5 job 全绿。
+- **已发布不可变 tag**：`v0.1.0`、`v0.2.0`、`v0.3.0`、`v0.4.0`、`v0.4.1`（GitHub Release `latest`）——**永不修改已发布 tag**。
 
 ## 活跃版本与轮次排期
 
 总蓝图：[docs/roadmap/2026-12-30-v0.5.0-architecture.md](roadmap/2026-12-30-v0.5.0-architecture.md)
 
-1. **Wave 0 · [v0.4.1](releases/v0.4.1.md)**：[R33](items/R33.md) AC01–AC04 全量核销 → **当前：完成 `0.4.1` 打包、CI 全绿与 tag/Release 后即切入 Wave 1**。
-2. **Wave 1 · [v0.5.0](releases/v0.5.0.md)**：[R34](items/R34.md)（SQLite v5 + 4 级统一事件总线）、[R35](items/R35.md)（Top 25 分层工具目录 + 目标意图解析与结项门）与 [R39](items/R39.md)（TUI 浅色主题与系统明暗自适应底座）。
+1. **Wave 0 · [v0.4.1](releases/v0.4.1.md)**：已完成并正式发布（`0f899f6` / `v0.4.1`）。
+2. **Wave 1 · [v0.5.0](releases/v0.5.0.md)**：[R34](items/R34.md)（SQLite v5 + 4 级统一事件总线）、[R35](items/R35.md)（Top 25 分层工具目录 + 目标意图解析与结项门）与 [R39](items/R39.md)（TUI 浅色主题与系统明暗自适应底座）（**当前下一步入口**）。
 3. **Wave 2 · [v0.5.0](releases/v0.5.0.md)**：[R36](items/R36.md)（单进程异步子代理池 + 双向共同看板；**不设并发上限与子配额**、全局总预算硬兜底 + 429 退避 + 分级控制）、[R37](items/R37.md)（纯 Python HTTP 证据代理 + 可选 Playwright 无头浏览/截图 + 确定性 PoC 复验器）、[R38](items/R38.md)（TUI 渐进式多视图，为 `v0.6.0` GUI 零重写复用事件流）。
 4. **Wave 3 · [v0.5.0](releases/v0.5.0.md)**：[R24](items/R24.md)（同源只读单文件静态 HTML + 增强 Markdown 专业报告）与全量/真 Kali 发布验收。
 
