@@ -280,6 +280,11 @@ class EngagementPaths:
         return self.root / "audit.jsonl"
 
     @property
+    def events_jsonl(self) -> Path:
+        """R34-B:4 级统一结构化事件流落盘路径(不在 LAYOUT,旧目录零破坏)。"""
+        return self.root / "events.jsonl"
+
+    @property
     def outputs(self) -> Path:
         """WP-01 输出层的 output_root(见模块 docstring「outputs/ 契约」)。"""
         return self.root / "outputs"

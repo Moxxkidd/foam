@@ -47,7 +47,10 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from foam.events import EventBus
 
 from foam.agent.backends.base import (
     BackendError,
@@ -860,6 +863,8 @@ class AgentLoop:
         system_prompt: str,
         registry: ToolRegistry | None = None,
         observer: LoopObserver | None = None,
+        event_bus: EventBus | None = None,
+        agent_id: str = "main",
         session: SessionTool | None = None,
         engagement: Engagement | None = None,
         index: Index | None = None,  # WP-11:解析层 facts 入库;None = 只换视图
@@ -909,7 +914,16 @@ class AgentLoop:
             registry = ToolRegistry()
             registry.register_module(TOOL_SCHEMAS, bash.dispatch)
         self._registry = registry
-        self._observer = observer or LoopObserver()
+        self._agent_id = str(agent_id or "main").strip() or "main"
+        self._event_bus = event_bus
+        if event_bus is not None:
+            from foam.events import EventBusLoopObserver
+
+            self._observer = EventBusLoopObserver(
+                event_bus, agent_id=self._agent_id, downstream=observer
+            )
+        else:
+            self._observer = observer or LoopObserver()
         self._session = session
         # R07-B:会话提示检测落链(audit 为构造必传,恒在场;session 缺省=
         # 纯 bash 环境,不接线)。session.py 不 import audit,保持 WP-05 分层。
